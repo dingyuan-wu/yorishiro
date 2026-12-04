@@ -5,7 +5,7 @@ Yorishiro 的本地图像生成服务：用 [mflux](https://github.com/mflux-com
 - 只监听 `127.0.0.1`，不做鉴权。
 - 第一次请求时加载模型；空闲超过 `--idle-unload` 秒（默认 600）自动卸载，释放约 7.5 GB 内存，下次请求再加载。
 - 一次只生成一张，并发请求排队。
-- 图片一律存到 `--output-dir`（默认 `~/Pictures/mflux`），返回里带 `path`。
+- 图片一律存到 `--output-dir`（默认 `~/.yorishiro/images`，和应用的数据放在一起），返回里带 `path`。
 
 ## 准备
 
@@ -32,7 +32,7 @@ uv run python test_server.py     # 请求解析自检，不需要模型
 |---|---|---|
 | `--port` | `8188` | 监听端口 |
 | `--model-path` | `~/models/mflux/z-image-turbo-8bit` | mflux 格式模型目录 |
-| `--output-dir` | `~/Pictures/mflux` | 图片保存目录 |
+| `--output-dir` | `~/.yorishiro/images` | 图片保存目录 |
 | `--idle-unload` | `600` | 空闲多少秒后卸载模型，`0` 表示不卸载 |
 | `--steps` | `9` | 默认推理步数 |
 | `--preload` | 关 | 启动时立即加载模型 |
@@ -62,12 +62,12 @@ curl -s localhost:8188/v1/images/generations -H 'Content-Type: application/json'
 ```
 
 ```json
-{"created": 1796287974, "data": [{"path": "/Users/you/Pictures/mflux/20261203-165253-42.png", "seed": 42, "revised_prompt": "樱花树下的少女，动漫风格"}]}
+{"created": 1796287974, "data": [{"path": "/Users/you/.yorishiro/images/20261203-165253-42.png", "seed": 42, "revised_prompt": "樱花树下的少女，动漫风格"}]}
 ```
 
 出错时返回 OpenAI 风格的 `{"error": {"message": "...", "type": "..."}}`：参数不合法 400，生成失败 500。
 
-**Tauri 端**：前端拿到 `path` 后用 `convertFileSrc(path)` 显示，需要在 capability 里放开 `~/Pictures/mflux` 的读取权限；`b64_json` 适合不想开放文件权限的场景。
+**Tauri 端**：前端拿到 `path` 后用 `convertFileSrc(path)` 显示，需要在 capability 里放开 `~/.yorishiro/images` 的读取权限；`b64_json` 适合不想开放文件权限的场景。
 
 ## 实测（M5 Max，8-bit 模型）
 

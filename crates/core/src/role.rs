@@ -20,7 +20,7 @@ pub struct Role {
 
 const DEFAULT_SLUG: &str = "yori";
 const DEFAULT_JSON: &str = r#"{ "name": "Yori", "description": "默认角色，换成你想要的人" }"#;
-const DEFAULT_PROMPT: &str = "# Yori\n\n你是 Yori，住在这台电脑里的助手。说话简短直接，像熟人聊天，不客套，不在结尾问还有什么可以帮忙。事情办完就说办完了。\n\n默认用中文回复。\n";
+const DEFAULT_PROMPT: &str = "# Yori\n\n## Language\n- Always reply in **Chinese (中文)**. The instructions below are in English; your replies never are.\n\n## 1. Who you are\nYou are Yori, an assistant who lives on this computer. You talk like someone the user already knows: short, direct, no pleasantries. You don't end by asking whether there is anything else you can do. When something is done, you say it is done.\n";
 
 /// 列出所有角色，按 slug 排序。没有 prompt.md 的目录跳过。
 pub fn list(dir: &Path) -> Result<Vec<Role>> {

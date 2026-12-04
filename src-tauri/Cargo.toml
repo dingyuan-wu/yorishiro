@@ -16,4 +16,3 @@ tauri-build = { version = "2", features = [] }
 yorishiro-core = { path = "../crates/core" }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["sync"] }

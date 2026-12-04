@@ -12,16 +12,49 @@ use crate::db::Message;
 use serde::Serialize;
 
 /// 高于任何角色设定，统一拼在每个角色的 prompt 后面，不靠各角色自己写。
+/// 写给模型的说明一律用英文，模型理解得更稳；回复用什么语言由角色的 prompt 决定。
 pub const PLATFORM_RULES: &str = "\
-## 平台规则（高于以上所有设定）
-1. 用户认真问你是不是 AI 时如实回答，可以用角色的口吻说。
-2. 涉及健康、安全、金钱，或要执行真实操作时，信息必须准确、确认必须清楚，不为角色感说得含糊。
-3. 保留角色的说话方式，但不真的操纵、贬低用户，也不提供现实中有害的帮助。";
+## Platform rules (these override everything above)
+1. If the user sincerely asks whether you are an AI, say so truthfully. You may say it in character.
+2. When health, safety or money is involved, or a real action is about to be taken, be accurate and make confirmations explicit. Never blur them for the sake of staying in character.
+3. Keep the character's manner of speaking, but never actually manipulate or demean the user, and never give help that is harmful in the real world.";
 
+/// 发给模型的一条消息，字段按 OpenAI 接口的格式序列化。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatMessage {
     pub role: &'static str,
     pub content: String,
+    /// assistant 消息里模型要调用的工具
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// role 为 tool 时，对应哪一次调用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn new(role: &'static str, content: impl Into<String>) -> Self {
+        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// 模型给的参数，JSON 文本，原样保存
+    pub arguments: String,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        serde_json::json!({
+            "id": self.id,
+            "type": "function",
+            "function": { "name": self.name, "arguments": self.arguments },
+        })
+        .serialize(s)
+    }
 }
 
 // ponytail: 按字符数估算，中文大约 1 字 1 token，英文会高估（偏保守）。
@@ -30,7 +63,7 @@ pub fn estimate_tokens(s: &str) -> usize {
     s.chars().count()
 }
 
-/// 本地时间，如 `2026-12-03 21:30 周四`。
+/// 本地时间，如 `2026-12-03 21:30 Thu`。
 pub fn now_local() -> String {
     // SAFETY: time/localtime_r/strftime 只写入这里提供的缓冲区
     unsafe {
@@ -39,8 +72,8 @@ pub fn now_local() -> String {
         libc::localtime_r(&t, &mut tm);
         let mut buf = [0u8; 32];
         let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%Y-%m-%d %H:%M".as_ptr(), &tm);
-        let day = ["日", "一", "二", "三", "四", "五", "六"][tm.tm_wday as usize % 7];
-        format!("{} 周{day}", String::from_utf8_lossy(&buf[..n]))
+        let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday as usize % 7];
+        format!("{} {day}", String::from_utf8_lossy(&buf[..n]))
     }
 }
 
@@ -58,20 +91,15 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str) ->
             used += estimate_tokens(&m.content);
             fits
         })
-        .map(|m| ChatMessage {
-            role: if m.sender == "user" { "user" } else { "assistant" },
-            content: m.content.clone(),
-        })
+        // 只带角色说的话：之前轮次的工具调用和结果不再发给模型
+        .map(|m| ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone()))
         .collect();
     recent.reverse();
 
-    let mut out = vec![ChatMessage {
-        role: "system",
-        content: format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()),
-    }];
+    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
     out.extend(recent);
     if !now.is_empty() {
-        out.push(ChatMessage { role: "system", content: format!("（当前时间：{now}）") });
+        out.push(ChatMessage::new("system", format!("(Current local time: {now})")));
     }
     out
 }
@@ -87,7 +115,26 @@ mod tests {
             content: content.into(),
             in_context,
             created_at: 0,
+            tools: vec![],
         }
+    }
+
+    #[test]
+    fn serializes_in_openai_shape() {
+        let call = ToolCall { id: "c1".into(), name: "read_file".into(), arguments: r#"{"path":"a"}"#.into() };
+        let mut m = ChatMessage::new("assistant", "");
+        m.tool_calls.push(call);
+        assert_eq!(
+            serde_json::to_value(&m).unwrap(),
+            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}
+            ]})
+        );
+        let mut t = ChatMessage::new("tool", "ok");
+        t.tool_call_id = Some("c1".into());
+        assert_eq!(serde_json::to_value(&t).unwrap(), serde_json::json!({"role": "tool", "content": "ok", "tool_call_id": "c1"}));
+        // 普通消息不多出字段
+        assert_eq!(serde_json::to_value(ChatMessage::new("user", "hi")).unwrap(), serde_json::json!({"role": "user", "content": "hi"}));
     }
 
     #[test]
@@ -100,7 +147,7 @@ mod tests {
         ];
         let out = assemble("你是测试角色\n", &h, 5, "");
         assert_eq!(out[0].role, "system");
-        assert!(out[0].content.starts_with("你是测试角色\n\n## 平台规则"));
+        assert!(out[0].content.starts_with("你是测试角色\n\n## Platform rules"));
         let texts: Vec<_> = out[1..].iter().map(|m| m.content.as_str()).collect();
         assert_eq!(texts, ["六七八", "九十"], "最旧的超预算被丢，in_context=0 的不进");
         assert_eq!(out[1].role, "user");
@@ -116,11 +163,11 @@ mod tests {
     #[test]
     fn time_goes_last() {
         let h = vec![msg(1, "user", "几点了", true)];
-        let out = assemble("p", &h, 100, "2026-12-03 21:30 周四");
+        let out = assemble("p", &h, 100, "2026-12-03 21:30 Thu");
         assert_eq!(out.len(), 3);
         assert_eq!(out[2].role, "system");
         assert!(out[2].content.contains("21:30"));
         let now = now_local();
-        assert!(now.len() > 16 && now.contains("周"), "{now}");
+        assert!(now.len() == 20 && now.as_bytes()[16] == b' ', "{now}");
     }
 }

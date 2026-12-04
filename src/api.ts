@@ -6,6 +6,17 @@ export interface Role {
   description: string;
 }
 
+/** 一条回复在生成过程中调用过的一次工具 */
+export interface ToolRecord {
+  name: string;
+  /** 模型给的参数，JSON 文本 */
+  args: string;
+  result: string;
+  status: "ok" | "error" | "cancelled";
+  /** 工具产出的图片的路径 */
+  image: string | null;
+}
+
 export interface Message {
   id: number;
   sender: "user" | "assistant";
@@ -13,6 +24,7 @@ export interface Message {
   in_context: boolean;
   /** unix 秒 */
   created_at: number;
+  tools: ToolRecord[];
 }
 
 export interface Config {
@@ -21,6 +33,8 @@ export interface Config {
   api_key: string;
   history_budget: number;
   image: { url: string; command: string[]; autostart: boolean };
+  /** 办事（调用工具）相关。model 为空表示办事也用对话的模型 */
+  agent: { base_url: string; model: string; api_key: string; allowed_dirs: string[] };
 }
 
 /** 只写给出的键，其余不动 */
@@ -29,7 +43,12 @@ export interface ConfigPatch {
   model?: string;
   api_key?: string;
   history_budget?: number;
+  image_url?: string;
   image_autostart?: boolean;
+  agent_base_url?: string;
+  agent_model?: string;
+  agent_api_key?: string;
+  agent_allowed_dirs?: string[];
 }
 
 /** [相对路径, 内容] */
@@ -37,6 +56,10 @@ export type RoleFile = [string, string];
 
 export type StreamEvent =
   | { type: "delta"; text: string }
+  /** 工具调用的进度 */
+  | { type: "tool"; name: string; status: "start" | "ok" | "error" | "cancelled" }
+  /** 工具刚产出的图片，PNG 的 base64 */
+  | { type: "image"; b64: string }
   | { type: "done"; message: Message };
 
 /** 本地生图服务状态。managed：由本应用拉起，只有这种能在应用里停止 */
@@ -79,6 +102,8 @@ export const api = {
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
   cancel: () => invoke<void>("cancel"),
+  /** 读历史消息里工具产出的图片 */
+  toolImage: (path: string) => invoke<ArrayBuffer>("tool_image", { path }),
   /** on=false：这条消息保留但不再发给模型（「不像她」） */
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
   history: (role: string) => invoke<Message[]>("history", { role }),

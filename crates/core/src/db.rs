@@ -26,7 +26,32 @@ CREATE TABLE message(
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX message_thread ON message(thread_id, id);
+", "
+-- 一条回复在生成过程中调用过的工具。只给人看和排查用，不再发给模型
+CREATE TABLE tool_call(
+  id         INTEGER PRIMARY KEY,
+  message_id INTEGER NOT NULL REFERENCES message(id),
+  name       TEXT    NOT NULL,
+  args       TEXT    NOT NULL,
+  result     TEXT    NOT NULL,
+  status     TEXT    NOT NULL CHECK (status IN ('ok', 'error', 'cancelled')),
+  -- 工具产出的图片的路径
+  image      TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX tool_call_message ON tool_call(message_id, id);
 "];
+
+/// 一次工具调用的记录
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolRecord {
+    pub name: String,
+    pub args: String,
+    pub result: String,
+    /// ok / error / cancelled
+    pub status: String,
+    pub image: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Message {
@@ -35,6 +60,8 @@ pub struct Message {
     pub content: String,
     pub in_context: bool,
     pub created_at: i64,
+    /// 这条回复调用过的工具，按先后顺序
+    pub tools: Vec<ToolRecord>,
 }
 
 pub struct Db(Connection);
@@ -90,8 +117,33 @@ impl Db {
             "SELECT id, sender, content, in_context, created_at
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
-        let rows = stmt.query_map([thread], row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
+        let mut stmt = self.0.prepare(
+            "SELECT t.message_id, t.name, t.args, t.result, t.status, t.image
+             FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.thread_id = ?1 ORDER BY t.id",
+        )?;
+        let calls = stmt.query_map([thread], |r| {
+            Ok((r.get::<_, i64>(0)?, ToolRecord { name: r.get(1)?, args: r.get(2)?, result: r.get(3)?, status: r.get(4)?, image: r.get(5)? }))
+        })?;
+        for call in calls {
+            let (id, record) = call?;
+            if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
+                m.tools.push(record);
+            }
+        }
+        Ok(messages)
+    }
+
+    /// 把一轮里的工具调用挂到刚保存的那条回复上。
+    pub fn add_tool_calls(&self, message: i64, calls: &[ToolRecord]) -> Result<()> {
+        for c in calls {
+            self.0.execute(
+                "INSERT INTO tool_call(message_id, name, args, result, status, image) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![message, c.name, c.args, c.result, c.status, c.image],
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -102,12 +154,25 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         content: r.get(2)?,
         in_context: r.get(3)?,
         created_at: r.get(4)?,
+        tools: vec![],
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_existing_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("{} PRAGMA user_version = 1;", MIGRATIONS[0])).unwrap();
+        conn.execute("INSERT INTO thread(role) VALUES ('rem')", []).unwrap();
+        conn.execute("INSERT INTO message(thread_id, sender, content) VALUES (1, 'user', '旧消息')", []).unwrap();
+        let db = Db::init(conn).unwrap();
+        let h = db.history(1).unwrap();
+        assert_eq!(h[0].content, "旧消息");
+        db.add_tool_calls(h[0].id, &[]).unwrap();
+    }
 
     #[test]
     fn one_main_thread_per_role_and_ordered_history() {
@@ -127,5 +192,13 @@ mod tests {
         db.set_in_context(h[1].id, false).unwrap();
         assert!(!db.history(a).unwrap()[1].in_context);
         assert!(db.set_in_context(9999, false).is_err());
+
+        // 调用记录挂在回复上，按顺序取回；status 受约束
+        let rec = |name: &str, status: &str| ToolRecord { name: name.into(), args: "{}".into(), result: "r".into(), status: status.into(), image: None };
+        db.add_tool_calls(h[1].id, &[rec("read_file", "ok"), rec("fetch_url", "error")]).unwrap();
+        let h = db.history(a).unwrap();
+        assert!(h[0].tools.is_empty());
+        assert_eq!(h[1].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read_file", "fetch_url"]);
+        assert!(db.add_tool_calls(h[1].id, &[rec("x", "weird")]).is_err());
     }
 }

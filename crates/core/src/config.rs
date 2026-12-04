@@ -31,17 +31,43 @@ pub struct Config {
     pub history_budget: usize,
     #[serde(default)]
     pub image: crate::image::ImageConfig,
+    #[serde(default)]
+    pub agent: AgentConfig,
+}
+
+/// 办事（调用工具）相关的配置，都可以不写。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// 单独的办事模型。`model` 为空表示不单独配，办事也用对话的模型
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    /// 文件类工具能访问的目录。为空就没有文件工具
+    pub allowed_dirs: Vec<String>,
+}
+
+impl Config {
+    /// 配了单独的办事模型时，返回指向它的配置。地址留空则沿用对话模型的地址。
+    pub fn worker(&self) -> Option<Config> {
+        (!self.agent.model.is_empty()).then(|| Config {
+            base_url: if self.agent.base_url.is_empty() { self.base_url.clone() } else { self.agent.base_url.clone() },
+            model: self.agent.model.clone(),
+            api_key: self.agent.api_key.clone(),
+            ..self.clone()
+        })
+    }
 }
 
 fn default_history_budget() -> usize {
     24000
 }
 
-/// `~/Library/Application Support/Yorishiro`，可用 `YORISHIRO_HOME` 覆盖。
+/// `~/.yorishiro`：放在主目录的隐藏目录里，配置、角色、对话都在这一处。可用 `YORISHIRO_HOME` 覆盖。
 pub fn data_dir() -> PathBuf {
     std::env::var_os("YORISHIRO_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_dir().unwrap_or_default().join("Yorishiro"))
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".yorishiro"))
 }
 
 /// 读 config.toml；不存在时先写一份模板。
@@ -61,7 +87,12 @@ pub struct Patch {
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub history_budget: Option<usize>,
+    pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
+    pub agent_base_url: Option<String>,
+    pub agent_model: Option<String>,
+    pub agent_api_key: Option<String>,
+    pub agent_allowed_dirs: Option<Vec<String>>,
 }
 
 /// 只改 `patch` 里给出的键，文件里其余的键原样保留。
@@ -75,12 +106,21 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     set("model", patch.model.clone().map(Into::into));
     set("api_key", patch.api_key.clone().map(Into::into));
     set("history_budget", patch.history_budget.map(|n| (n as i64).into()));
-    if let Some(on) = patch.image_autostart {
-        let image = t.entry("image").or_insert_with(|| toml::Table::new().into());
-        image
+    let nested: [(&str, &str, Option<toml::Value>); 6] = [
+        ("image", "url", patch.image_url.clone().map(Into::into)),
+        ("image", "autostart", patch.image_autostart.map(Into::into)),
+        ("agent", "base_url", patch.agent_base_url.clone().map(Into::into)),
+        ("agent", "model", patch.agent_model.clone().map(Into::into)),
+        ("agent", "api_key", patch.agent_api_key.clone().map(Into::into)),
+        ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),
+    ];
+    for (section, k, v) in nested {
+        let Some(v) = v else { continue };
+        t.entry(section)
+            .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
-            .ok_or_else(|| crate::Error::Msg("config.toml 里的 image 不是一个表".into()))?
-            .insert("autostart".into(), on.into());
+            .ok_or_else(|| crate::Error::Msg(format!("config.toml 里的 {section} 不是一个表")))?
+            .insert(k.into(), v);
     }
     let body = toml::to_string(&t).map_err(|e| crate::Error::Msg(e.to_string()))?;
     let tmp = dir.join("config.toml.tmp");
@@ -107,6 +147,14 @@ mod tests {
         assert_eq!((c.base_url.as_str(), c.api_key.as_str()), ("http://a/v1", "k"), "没给的键不动");
         assert_eq!(c.image.url, "http://127.0.0.1:9000", "设置页不管的键保留");
         assert!(!c.image.autostart);
+
+        // 办事模型：没配时没有；配了以后地址留空就沿用对话模型的
+        assert!(c.worker().is_none() && c.agent.allowed_dirs.is_empty());
+        let patch = super::Patch { agent_model: Some("deepseek".into()), agent_allowed_dirs: Some(vec!["~/Documents".into()]), ..Default::default() };
+        let c = super::save(&d, &patch).unwrap();
+        let w = c.worker().unwrap();
+        assert_eq!((w.model.as_str(), w.base_url.as_str()), ("deepseek", "http://a/v1"));
+        assert_eq!(c.agent.allowed_dirs, ["~/Documents"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

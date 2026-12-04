@@ -1,11 +1,13 @@
 //! Yorishiro 内核。界面层（src-tauri）只做转发，逻辑都在这里，方便脱离界面测试。
 
+pub mod agent;
 pub mod config;
 pub mod context;
 pub mod db;
 pub mod image;
 pub mod llm;
 pub mod role;
+pub mod tool;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {

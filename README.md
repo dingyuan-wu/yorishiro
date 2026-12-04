@@ -2,6 +2,8 @@
 
 依り代（よりしろ）：神灵降临时依附的载体。这里是一个住着不同角色的本地个人助手——应用是载体，角色是住进来的人。
 
+**怎么读**：yo-ri-shi-ro，四个音节，每个一样长，没有重音。中文近似“哟-哩-西-洛”。`ri` 的 r 是轻轻弹一下舌，介于 l 和 r 之间；`shi` 接近“西”，不是“史”。
+
 macOS 桌面应用，Tauri 2 + Rust 内核 + React 前端，数据都留在本机。
 
 ## 现状
@@ -23,7 +25,7 @@ pnpm install
 pnpm tauri dev
 ```
 
-首次启动会在 `~/Library/Application Support/Yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上：
+首次启动会在 `~/.yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上：
 
 ```toml
 base_url = "http://localhost:11434/v1"

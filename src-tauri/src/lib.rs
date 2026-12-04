@@ -4,12 +4,13 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
-use tokio::sync::Notify;
 use tauri::{Manager, RunEvent, State};
+use yorishiro_core::agent::{self, Cancel};
 use yorishiro_core::db::{Db, Message};
 use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
+use yorishiro_core::tool::Tools;
 use yorishiro_core::{config, context, llm, role};
 
 struct App {
@@ -17,13 +18,17 @@ struct App {
     db: Mutex<Db>,
     images: ImageServer,
     /// 停止当前这次生成。同一时间只有一次生成，所以一个信号就够
-    cancel: Notify,
+    cancel: Cancel,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum StreamEvent {
     Delta { text: String },
+    /// 工具调用的进度。status：start / ok / error / cancelled
+    Tool { name: String, status: String },
+    /// 工具产出的图片（PNG 的 base64），生成完立刻显示
+    Image { b64: String },
     Done { message: Message },
 }
 
@@ -84,10 +89,21 @@ fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
     app.db.lock().map_err(err)?.set_in_context(id, on).map_err(err)
 }
 
-/// 没有生成在进行时什么都不会发生（notify_waiters 不留存信号）
+/// 没有生成在进行时也无妨：下一轮开始前会清掉
 #[tauri::command]
 fn cancel(app: State<App>) {
-    app.cancel.notify_waiters();
+    app.cancel.cancel();
+}
+
+/// 读工具产出的图片，给历史消息显示用。只能读数据目录下 images/ 里的文件。
+#[tauri::command]
+fn tool_image(app: State<App>, path: String) -> Result<Response, String> {
+    let root = app.dir.join("images").canonicalize().map_err(err)?;
+    let real = PathBuf::from(&path).canonicalize().map_err(err)?;
+    if !real.starts_with(root) {
+        return Err(format!("不允许读取 {path}"));
+    }
+    std::fs::read(real).map(Response::new).map_err(err)
 }
 
 #[tauri::command]
@@ -122,22 +138,42 @@ async fn send(
         (thread, context::assemble(&role.prompt, &history, cfg.history_budget, &context::now_local()))
     };
 
-    let reply = llm::stream(&cfg, &messages, app.cancel.notified(), |t| {
-        let _ = on_event.send(StreamEvent::Delta { text: t.into() });
-    })
+    app.cancel.reset();
+    let tools = Tools { cfg: &cfg, images: &app.images };
+    let definitions = tools.definitions();
+    let outcome = agent::respond(
+        &cfg,
+        messages,
+        &definitions,
+        &app.cancel,
+        tools,
+        |event| {
+            let _ = match event {
+                agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
+                agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into() }),
+                agent::Event::ToolEnd { record, image } => {
+                    if let Some(image) = image {
+                        let _ = on_event.send(StreamEvent::Image { b64: image.b64.clone() });
+                    }
+                    on_event.send(StreamEvent::Tool { name: record.name.clone(), status: record.status.clone() })
+                }
+            };
+        },
+    )
     .await
     .map_err(err)?;
-    // 一个字都没收到就被停止：不存，也不发 Done
-    if reply.is_empty() {
+    // 一个字都没说就被停止：不存，也不发 Done
+    if outcome.text.is_empty() {
         return Ok(());
     }
 
-    let message = app
-        .db
-        .lock()
-        .map_err(err)?
-        .append(thread, "assistant", &reply)
-        .map_err(err)?;
+    let message = {
+        let db = app.db.lock().map_err(err)?;
+        let mut message = db.append(thread, "assistant", &outcome.text).map_err(err)?;
+        db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
+        message.tools = outcome.calls;
+        message
+    };
     on_event.send(StreamEvent::Done { message }).map_err(err)
 }
 
@@ -176,7 +212,7 @@ pub fn run() {
             dir,
             db: Mutex::new(db),
             images,
-            cancel: Notify::new(),
+            cancel: Cancel::default(),
         })
         .invoke_handler(tauri::generate_handler![
             list_roles,
@@ -192,6 +228,7 @@ pub fn run() {
             send,
             cancel,
             set_in_context,
+            tool_image,
             open_data_dir,
             image_status,
             image_start,

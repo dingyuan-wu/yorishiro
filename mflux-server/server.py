@@ -4,6 +4,7 @@
 接口兼容 OpenAI 的 POST /v1/images/generations，只监听 127.0.0.1，不做鉴权。
 """
 
+import os
 import argparse
 import base64
 import gc
@@ -199,7 +200,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8188)
     ap.add_argument("--model-path", type=Path, default=Path("~/models/mflux/z-image-turbo-8bit").expanduser())
-    ap.add_argument("--output-dir", type=Path, default=Path("~/Pictures/mflux").expanduser())
+    # 和应用的数据目录放在一起；YORISHIRO_HOME 改了数据目录时跟着走
+    home = Path(os.environ.get("YORISHIRO_HOME", "~/.yorishiro")).expanduser()
+    ap.add_argument("--output-dir", type=Path, default=home / "images")
     ap.add_argument("--idle-unload", type=int, default=600, help="空闲多少秒后卸载模型，0 表示不卸载")
     ap.add_argument("--steps", type=int, default=9, help="默认推理步数")
     ap.add_argument("--preload", action="store_true", help="启动时立即加载模型，而不是等第一次请求")

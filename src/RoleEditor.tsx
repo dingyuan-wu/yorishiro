@@ -1,0 +1,457 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, Role } from "./api";
+import { check, Files, isBinary, nameOf, newRoleFiles } from "./roleFiles";
+
+interface Props {
+  roles: Role[];
+  /** 正在对话的角色 */
+  slug?: string;
+  /** 对话正在生成：这时不让切换或删除角色 */
+  busy: boolean;
+  onSwitch: (slug: string) => void;
+  reloadRoles: () => Promise<void>;
+  toast: (text: string) => void;
+}
+
+type Editing = { mode: "new" } | { mode: "edit"; slug: string };
+
+/** 危险操作要点两次：第一次变成确认字样，3 秒不点就恢复 */
+function useArmed() {
+  const [armed, setArmed] = useState<string | null>(null);
+  const timer = useRef<number>();
+  const arm = (key: string, fn: () => void) => {
+    clearTimeout(timer.current);
+    if (armed === key) {
+      setArmed(null);
+      fn();
+    } else {
+      setArmed(key);
+      timer.current = window.setTimeout(() => setArmed(null), 3000);
+    }
+  };
+  return [armed, arm] as const;
+}
+
+type Row =
+  | { kind: "dir"; dir: string; depth: number; label: string; note: string; shut: boolean }
+  | { kind: "file"; path: string; depth: number; label: string; note: string; empty: boolean };
+
+export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, toast }: Props) {
+  const [editing, setEditing] = useState<Editing | null>(null);
+  /** 文本文件的当前内容 */
+  const [files, setFiles] = useState<Files>({});
+  /** 盘上的内容，用来算哪些文件改过 */
+  const [saved, setSaved] = useState<Files>({});
+  /** 图片等不在文本框里编辑的文件 */
+  const [binaries, setBinaries] = useState<string[]>([]);
+  const [current, setCurrent] = useState("prompt.md");
+  const [avatar, setAvatar] = useState<string>();
+  const [newName, setNewName] = useState("");
+  const [newSlug, setNewSlug] = useState("");
+  const [armed, arm] = useArmed();
+  const fail = (e: unknown) => toast(String(e));
+
+  // 文件下拉
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [shut, setShut] = useState<Set<string>>(new Set());
+  const [active, setActive] = useState(0);
+  const [adding, setAdding] = useState<string | null>(null);
+  const picker = useRef<HTMLDivElement>(null);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+
+  const dirty = Object.keys(files).filter((p) => files[p] !== saved[p]);
+  const isNew = editing?.mode === "new";
+  const slugBad = newSlug !== "" && !/^[a-z0-9][a-z0-9-]*$/.test(newSlug);
+
+  useEffect(() => () => void (avatar && URL.revokeObjectURL(avatar)), [avatar]);
+
+  async function openRole(slug: string) {
+    try {
+      const paths = await api.roleFiles(slug);
+      const decoder = new TextDecoder();
+      const texts = await Promise.all(
+        paths
+          .filter((p) => !isBinary(p))
+          .map(async (p) => [p, decoder.decode(await api.readRoleFile(slug, p))] as const),
+      );
+      const loaded = Object.fromEntries(texts);
+      setFiles(loaded);
+      setSaved(loaded);
+      setBinaries(paths.filter(isBinary));
+      setCurrent("prompt.md" in loaded ? "prompt.md" : paths[0]);
+      setAvatar(
+        paths.includes("avatar.png")
+          ? URL.createObjectURL(new Blob([await api.readRoleFile(slug, "avatar.png")], { type: "image/png" }))
+          : undefined,
+      );
+      setEditing({ mode: "edit", slug });
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  function openNew() {
+    setFiles(newRoleFiles());
+    setSaved({});
+    setBinaries([]);
+    setCurrent("prompt.md");
+    setAvatar(undefined);
+    setNewName("");
+    setNewSlug("");
+    setEditing({ mode: "new" });
+  }
+
+  async function save() {
+    if (!editing) return;
+    try {
+      if (editing.mode === "new") {
+        if (!newName.trim() || !newSlug || slugBad) return toast("先填名字和目录名");
+        await api.createRole(newSlug, Object.entries(files));
+        await reloadRoles();
+        setSaved(files);
+        setEditing({ mode: "edit", slug: newSlug });
+        toast("已创建");
+      } else {
+        if (!dirty.length) return toast("没有改动");
+        await api.saveRoleFiles(editing.slug, dirty.map((p) => [p, files[p]]));
+        setSaved(files);
+        await reloadRoles();
+        toast("已保存");
+      }
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function remove(slug: string) {
+    try {
+      await api.deleteRole(slug);
+      await reloadRoles();
+      toast("已移到废纸篓");
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  // ---- 文件下拉：从路径生成树，任意层子目录都行
+  const paths = useMemo(() => [...Object.keys(files), ...binaries].sort(), [files, binaries]);
+  const rows = useMemo<Row[]>(() => {
+    const filled = (p: string) => isBinary(p) || !!files[p].trim();
+    const note = (p: string) => (isBinary(p) ? "图片" : filled(p) ? files[p].trim().split("\n").length + " 行" : "空");
+    const file = (p: string, depth: number, label: string): Row => ({
+      kind: "file", path: p, depth, label, note: note(p), empty: !filled(p),
+    });
+    const q = query.trim().toLowerCase();
+    if (q) return paths.filter((p) => p.toLowerCase().includes(q)).map((p) => file(p, 0, p));
+    const out: Row[] = [];
+    const seen = new Set<string>();
+    // 根目录的文件在前，子目录在后
+    for (const p of [...paths.filter((p) => !p.includes("/")), ...paths.filter((p) => p.includes("/"))]) {
+      const parts = p.split("/");
+      let hidden = false;
+      for (let k = 0; k < parts.length - 1 && !hidden; k++) {
+        const dir = parts.slice(0, k + 1).join("/") + "/";
+        if (!seen.has(dir)) {
+          seen.add(dir);
+          const n = paths.filter((x) => x.startsWith(dir)).length;
+          out.push({ kind: "dir", dir, depth: k, label: parts[k] + "/", note: n + " 个", shut: shut.has(dir) });
+        }
+        hidden = shut.has(dir);
+      }
+      if (!hidden) out.push(file(p, parts.length - 1, parts[parts.length - 1]));
+    }
+    return out;
+  }, [paths, files, query, shut]);
+
+  function togglePicker(next: boolean) {
+    setOpen(next);
+    setAdding(null);
+    if (next) {
+      setQuery("");
+      setActive(Math.max(0, rows.findIndex((r) => r.kind === "file" && r.path === current)));
+    }
+  }
+  function pick(row?: Row) {
+    if (!row) return;
+    if (row.kind === "dir") {
+      const next = new Set(shut);
+      next.has(row.dir) ? next.delete(row.dir) : next.add(row.dir);
+      setShut(next);
+    } else {
+      setCurrent(row.path);
+      togglePicker(false);
+      pickerButton.current?.focus();
+    }
+  }
+  function addFile() {
+    const p = (adding ?? "").trim().replace(/^\/+/, "");
+    if (!p) return setAdding(null);
+    if (p.endsWith("/") || p.split("/").some((seg) => !seg || seg.startsWith("."))) return toast("路径不合法");
+    if (isBinary(p)) return toast("这里只能新建文本文件");
+    if (!(p in files)) setFiles({ ...files, [p]: "" });
+    setCurrent(p);
+    togglePicker(false);
+  }
+  // 点在下拉外面就关掉
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => {
+      if (picker.current && !e.composedPath().includes(picker.current)) togglePicker(false);
+    };
+    document.addEventListener("click", close);
+    return () => document.removeEventListener("click", close);
+  }, [open]);
+
+  // ================= 角色列表 =================
+  if (!editing) {
+    return (
+      <div id="role-list">
+        <header>
+          <h2 className="h">ROLES</h2>
+          <p>每个角色是数据目录里的一个文件夹，直接编辑里面的文件。</p>
+        </header>
+        <ul className="roles">
+          {roles.map((r) => (
+            <li key={r.slug}>
+              <span className="av">{r.name.slice(0, 1)}</span>
+              <div>
+                <b>{r.name}</b>
+                <small>roles/{r.slug}{r.slug === slug && " · 当前"}</small>
+              </div>
+              {r.slug !== slug && (
+                <button className="btn" disabled={busy} onClick={() => onSwitch(r.slug)}>对话</button>
+              )}
+              <button className="btn" onClick={() => openRole(r.slug)}>编辑</button>
+              <button
+                className={armed === r.slug ? "btn warn" : "btn"}
+                disabled={roles.length < 2 || busy}
+                onClick={() => arm(r.slug, () => remove(r.slug))}
+              >
+                {armed === r.slug ? "确认删除" : "删除"}
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div className="row" style={{ marginTop: 14 }}>
+          <div>
+            <b>添加角色</b>
+            <small>新建目录并填入模板。删除的角色会移到废纸篓，对话记录保留。</small>
+          </div>
+          <button className="btn ink" onClick={openNew}>新建</button>
+        </div>
+      </div>
+    );
+  }
+
+  // ================= 文件编辑 =================
+  const binary = isBinary(current);
+  const cut = current.lastIndexOf("/");
+  const checks = check(files);
+  const title = (isNew ? newName.trim() : nameOf(files) || editing.slug) || "未命名";
+  const shownSlug = isNew ? newSlug || "…" : editing.slug;
+
+  return (
+    <div
+      id="role-edit"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+          e.preventDefault();
+          save();
+        }
+      }}
+    >
+      <div className="re-head">
+        <button
+          className={armed === "back" ? "btn warn" : "btn"}
+          onClick={() => (dirty.length && !isNew ? arm("back", () => setEditing(null)) : setEditing(null))}
+        >
+          {armed === "back" ? "放弃修改？" : "← 角色"}
+        </button>
+        <div className="re-title">
+          <b className={dirty.length && !isNew ? "dirty" : ""}>{title}</b>
+          <span className="mono">{isNew ? "NEW" : "EDIT"} · roles/{shownSlug}/{current}</span>
+        </div>
+        <button className="btn pri" onClick={save}>{isNew ? "创建" : "保存"}</button>
+      </div>
+
+      {isNew && (
+        <div className="re-new">
+          <div className="field">
+            <label htmlFor="name">名字</label>
+            <div className="in">
+              <input
+                id="name"
+                value={newName}
+                placeholder="比如：凛"
+                onChange={(e) => {
+                  setNewName(e.target.value);
+                  // 名字同步写进 role.json
+                  const json = (files["role.json"] ?? "").replace(
+                    /"name":\s*"[^"]*"/,
+                    `"name": ${JSON.stringify(e.target.value.trim())}`,
+                  );
+                  setFiles({ ...files, "role.json": json });
+                }}
+              />
+            </div>
+          </div>
+          <div className={slugBad ? "field bad" : "field"}>
+            <label htmlFor="slug">目录名</label>
+            <div className="in">
+              <input id="slug" value={newSlug} placeholder="rin" onChange={(e) => setNewSlug(e.target.value)} />
+            </div>
+            <span className="err">只能用小写字母、数字和连字符</span>
+          </div>
+        </div>
+      )}
+
+      <div
+        className="fp"
+        ref={picker}
+        onKeyDown={(e) => {
+          if (!open || adding !== null) return;
+          if (e.key === "Escape") {
+            e.stopPropagation(); // 只关下拉，不关设置窗口
+            togglePicker(false);
+            pickerButton.current?.focus();
+          } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            const step = e.key === "ArrowDown" ? 1 : -1;
+            setActive((active + step + rows.length) % Math.max(1, rows.length));
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            pick(rows[active]);
+          }
+        }}
+      >
+        <button
+          ref={pickerButton}
+          type="button"
+          className={!binary && !(files[current] ?? "").trim() ? "fp-btn empty" : "fp-btn"}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-label="选择文件"
+          onClick={() => togglePicker(!open)}
+        >
+          <i />
+          <span className="fp-path">
+            <span className="fp-dir">{current.slice(0, cut + 1)}</span>
+            <b className="fp-name">{current.slice(cut + 1)}</b>
+          </span>
+          <span className="fp-count mono">{paths.length} 个文件</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M6 9l6 6 6-6" />
+          </svg>
+        </button>
+        {open && (
+          <div className="fp-pop">
+            <input
+              id="fp-q"
+              autoFocus
+              value={query}
+              aria-label="筛选文件"
+              placeholder="筛选文件…"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setActive(0);
+              }}
+            />
+            <ul id="fp-list" className="scroll" role="listbox" aria-label="角色目录里的文件">
+              {rows.length === 0 && <li className="none"><i /><span>没有匹配的文件</span><small /></li>}
+              {rows.map((r, i) => {
+                const selected = r.kind === "file" && r.path === current;
+                const cls = [
+                  r.kind === "dir" ? (r.shut ? "dir shut" : "dir") : r.empty ? "file empty" : "file",
+                  i === active ? "on" : "",
+                ].join(" ");
+                return (
+                  <li
+                    key={r.kind === "dir" ? r.dir : r.path}
+                    className={cls}
+                    role={r.kind === "file" ? "option" : undefined}
+                    aria-selected={r.kind === "file" ? selected : undefined}
+                    style={{ paddingLeft: 12 + r.depth * 18 }}
+                    onClick={() => pick(r)}
+                  >
+                    <i />
+                    <span>{r.label}</span>
+                    <small>{r.note}</small>
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="fp-foot">
+              {adding === null ? (
+                <>
+                  <button className="btn" type="button" onClick={() => setAdding("")}>新建文件</button>
+                  <span className="mono">↑↓ 选择　⏎ 打开</span>
+                </>
+              ) : (
+                <>
+                  <input
+                    autoFocus
+                    value={adding}
+                    aria-label="新文件的路径"
+                    placeholder="可以带子目录，比如 research/07_notes.md"
+                    spellCheck={false}
+                    onChange={(e) => setAdding(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addFile();
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setAdding(null);
+                      }
+                    }}
+                  />
+                  <button className="btn ink" type="button" onClick={addFile}>添加</button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="re-body">
+        <label htmlFor="editor" className="sr">文件内容</label>
+        <textarea
+          id="editor"
+          className="scroll"
+          spellCheck={false}
+          readOnly={binary}
+          placeholder={binary ? "图片文件：在右侧预览" : ""}
+          value={binary ? "" : files[current] ?? ""}
+          onChange={(e) => setFiles({ ...files, [current]: e.target.value })}
+        />
+        <aside className="re-side scroll" aria-label="立绘与检查清单">
+          <div className="mini-slab">
+            {avatar ? (
+              <img src={avatar} alt="立绘" />
+            ) : (
+              <svg viewBox="0 0 92 62" aria-hidden="true">
+                <rect x="18" y="8" width="22" height="22" rx="3" fill="#F6F6F2" />
+                <rect x="52" y="8" width="22" height="22" rx="3" fill="#F6F6F2" />
+                <circle cx="29" cy="19" r="3" fill="var(--red)" />
+                <circle cx="63" cy="19" r="3" fill="var(--red)" />
+                <circle cx="38" cy="48" r="2.6" fill="#F6F6F2" />
+                <circle cx="46" cy="48" r="2.6" fill="#F6F6F2" />
+                <circle cx="54" cy="48" r="2.6" fill="#F6F6F2" />
+              </svg>
+            )}
+          </div>
+          <div className="score">
+            <span className="mono">CHECKS</span>
+            <b>{checks.filter((c) => c.ok).length} / {checks.length}</b>
+          </div>
+          <ul className="checks">
+            {checks.map((c) => (
+              <li key={c.key} className={c.ok ? "ok" : ""}><span>{c.text}</span></li>
+            ))}
+          </ul>
+        </aside>
+      </div>
+    </div>
+  );
+}
