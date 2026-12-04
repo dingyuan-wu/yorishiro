@@ -27,27 +27,35 @@ export interface Message {
   tools: ToolRecord[];
 }
 
-export interface Config {
+/** 一个可用的模型 */
+export interface Model {
+  /** 自己起的名字，配置里靠它引用，界面上显示它 */
+  name: string;
   base_url: string;
+  /** 服务端的模型名 */
   model: string;
   api_key: string;
+}
+
+export interface Config {
+  models: Model[];
+  /** 默认的主模型，models 里的一个名字 */
+  default_model: string;
   history_budget: number;
   image: { url: string; command: string[]; autostart: boolean };
-  /** 办事（调用工具）相关。model 为空表示办事也用对话的模型 */
-  agent: { base_url: string; model: string; api_key: string; allowed_dirs: string[] };
+  /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
+  agent: { model: string; allowed_dirs: string[] };
 }
 
 /** 只写给出的键，其余不动 */
 export interface ConfigPatch {
-  base_url?: string;
-  model?: string;
-  api_key?: string;
+  /** 整个模型列表，给了就整体替换 */
+  models?: Model[];
+  default_model?: string;
   history_budget?: number;
   image_url?: string;
   image_autostart?: boolean;
-  agent_base_url?: string;
   agent_model?: string;
-  agent_api_key?: string;
   agent_allowed_dirs?: string[];
 }
 
@@ -107,10 +115,10 @@ export const api = {
   /** on=false：这条消息保留但不再发给模型（「不像她」） */
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
   history: (role: string) => invoke<Message[]>("history", { role }),
-  /** 流式回复；出错时 reject，错误信息是字符串 */
-  send(role: string, text: string, onEvent: (e: StreamEvent) => void) {
+  /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
+  send(role: string, text: string, model: string | undefined, onEvent: (e: StreamEvent) => void) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("send", { role, text, onEvent: channel });
+    return invoke<void>("send", { role, text, model, onEvent: channel });
   },
 };

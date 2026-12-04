@@ -1,6 +1,6 @@
-import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
-import { api, Config, ConfigPatch, GeneratedImage, ImageStatus, Role } from "./api";
-import RoleEditor from "./RoleEditor";
+import { CSSProperties, ReactNode, useEffect, useState } from "react";
+import { api, Config, ConfigPatch, GeneratedImage, ImageStatus, Model, Role } from "./api";
+import RoleEditor, { useArmed } from "./RoleEditor";
 
 /** 只影响界面的偏好，存在 localStorage，不进 config.toml */
 export interface Prefs {
@@ -171,72 +171,138 @@ function isLocal(url: string) {
 }
 
 function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
-  const url = useRef<HTMLInputElement>(null);
-  const model = useRef<HTMLInputElement>(null);
-  const key = useRef<HTMLInputElement>(null);
-  const [reveal, setReveal] = useState(false);
-  const [budget, setBudget] = useState(cfg.history_budget);
-  const [test, setTest] = useState<{ state: "idle" | "busy" | "ok" | "fail"; text: string }>({
-    state: "idle",
-    text: "还没测过",
+  /** 正在编辑的列表；点「保存」才写进配置 */
+  const [draft, setDraft] = useState<Model[]>(cfg.models);
+  /** 展开编辑的是第几个。还没填模型名的那个默认展开 */
+  const [open, setOpen] = useState<number | null>(() => {
+    const i = cfg.models.findIndex((m) => !m.model);
+    return i < 0 ? null : i;
   });
-  const frac = (v: number) => Math.min(1, Math.max(0, (v - BUDGET.min) / (BUDGET.max - BUDGET.min)));
-  // 失去焦点时，值变了才保存
-  const onBlur = (field: "base_url" | "model" | "api_key") => (e: React.FocusEvent<HTMLInputElement>) => {
-    if (e.target.value !== cfg[field]) save({ [field]: e.target.value });
-  };
-  const commitBudget = (v = budget) => v !== cfg.history_budget && save({ history_budget: v });
-  const agentBlur = (field: "base_url" | "model" | "api_key") => (e: React.FocusEvent<HTMLInputElement>) => {
-    if (e.target.value !== cfg.agent[field]) save({ [`agent_${field}`]: e.target.value });
-  };
-  const remote = [cfg.base_url, cfg.agent.model ? cfg.agent.base_url : ""].filter((u) => !isLocal(u));
+  const [reveal, setReveal] = useState(false);
+  const [test, setTest] = useState<{ state: "idle" | "busy" | "ok" | "fail"; text: string }>({ state: "idle", text: "还没测过" });
+  const [budget, setBudget] = useState(cfg.history_budget);
+  const [armed, arm] = useArmed();
+  useEffect(() => setDraft(cfg.models), [cfg]);
 
-  async function runTest() {
+  const frac = (v: number) => Math.min(1, Math.max(0, (v - BUDGET.min) / (BUDGET.max - BUDGET.min)));
+  const commitBudget = (v = budget) => v !== cfg.history_budget && save({ history_budget: v });
+  const edit = (i: number, patch: Partial<Model>) => setDraft(draft.map((m, k) => (k === i ? { ...m, ...patch } : m)));
+  const toggle = (i: number | null) => {
+    setOpen(i);
+    setDraft(cfg.models); // 换一行或收起时，没保存的改动丢掉
+    setTest({ state: "idle", text: "还没测过" });
+    setReveal(false);
+  };
+
+  async function commit(i: number) {
+    const before = cfg.models[i]?.name;
+    const name = draft[i].name.trim();
+    const models = draft.map((m, k) => (k === i ? { ...m, name } : m));
+    // 改了名字，引用它的地方要跟着改
+    await save({
+      models,
+      ...(before === cfg.default_model && { default_model: name }),
+      ...(before && before === cfg.agent.model && { agent_model: name }),
+    });
+    setOpen(null);
+  }
+  async function runTest(m: Model) {
     setTest({ state: "busy", text: "连接中…" });
     try {
       // 用输入框里当前的值，不要求先保存
-      await api.testConnection(url.current!.value, model.current!.value, key.current!.value);
+      await api.testConnection(m.base_url, m.model, m.api_key);
       setTest({ state: "ok", text: "已连通" });
     } catch (e) {
       setTest({ state: "fail", text: String(e) });
     }
   }
+  function add() {
+    setDraft([...cfg.models, { name: "", base_url: "http://localhost:11434/v1", model: "", api_key: "" }]);
+    setOpen(cfg.models.length);
+    setTest({ state: "idle", text: "还没测过" });
+  }
+
+  const host = (url: string) => {
+    try {
+      return new URL(url).host;
+    } catch {
+      return url || "未填地址";
+    }
+  };
+  const remote = cfg.models.filter((m) => !isLocal(m.base_url)).map((m) => m.name);
 
   return (
     <section className="pane">
-      <header><h2 className="h">MODEL</h2><p>对话用的模型。任何 OpenAI 兼容接口都可以，改完直接生效。</p></header>
-      <div className="stack">
-        <div className="field">
-          <label htmlFor="a-url">BASE URL</label>
-          <div className="in"><input id="a-url" ref={url} defaultValue={cfg.base_url} onBlur={onBlur("base_url")} spellCheck={false} /></div>
-        </div>
-        <div className="two">
-          <div className="field">
-            <label htmlFor="a-model">MODEL</label>
-            <div className="in"><input id="a-model" ref={model} defaultValue={cfg.model} placeholder="必填" onBlur={onBlur("model")} spellCheck={false} /></div>
-          </div>
-          <div className="field">
-            <label htmlFor="a-key">API KEY</label>
-            <div className="in">
-              <input id="a-key" ref={key} type={reveal ? "text" : "password"} defaultValue={cfg.api_key} placeholder="本地模型可留空" onBlur={onBlur("api_key")} />
-              <button type="button" onClick={() => setReveal(!reveal)}>{reveal ? "隐藏" : "显示"}</button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <Row
-        title="测试连接"
-        note={
-          <span className="test-out">
-            {test.state !== "idle" && (
-              <i className={test.state === "busy" ? "led on" : "led"} style={test.state === "ok" ? { background: "var(--ink)" } : undefined} />
-            )}{" "}
-            {test.text}
-          </span>
-        }
-      >
-        <button className="btn ink" disabled={test.state === "busy"} onClick={runTest}>测试</button>
-      </Row>
+      <header><h2 className="h">MODELS</h2><p>可以配多个，任何 OpenAI 兼容接口都行。默认的那个是主模型，对话时可以在顶栏临时换。</p></header>
+      <ul className="roles">
+        {draft.map((m, i) => {
+          const saved = cfg.models[i];
+          const isDefault = saved?.name === cfg.default_model;
+          return (
+            <li key={i} className="model">
+              <div className="model-row">
+                <span className="av">{(m.name || "?").slice(0, 1).toUpperCase()}</span>
+                <div>
+                  <b>{m.name || "新模型"}</b>
+                  <small>{m.model || "未填模型名"} · {host(m.base_url)}{isDefault && " · 默认"}</small>
+                </div>
+                {saved && !isDefault && <button className="btn" onClick={() => save({ default_model: saved.name })}>设为默认</button>}
+                <button className="btn" onClick={() => toggle(open === i ? null : i)}>{open === i ? "收起" : "编辑"}</button>
+                {saved && (
+                  <button
+                    className={armed === `m${i}` ? "btn warn" : "btn"}
+                    disabled={cfg.models.length < 2}
+                    onClick={() => arm(`m${i}`, () => save({ models: cfg.models.filter((_, k) => k !== i) }).then(() => setOpen(null)))}
+                  >
+                    {armed === `m${i}` ? "确认删除" : "删除"}
+                  </button>
+                )}
+              </div>
+              {open === i && (
+                <div className="stack model-edit">
+                  <div className="two">
+                    <div className="field">
+                      <label htmlFor="m-name">名字</label>
+                      <div className="in"><input id="m-name" value={m.name} placeholder="自己起，比如 local" onChange={(e) => edit(i, { name: e.target.value })} spellCheck={false} /></div>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="m-model">MODEL</label>
+                      <div className="in"><input id="m-model" value={m.model} placeholder="服务端的模型名，必填" onChange={(e) => edit(i, { model: e.target.value })} spellCheck={false} /></div>
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="m-url">BASE URL</label>
+                    <div className="in"><input id="m-url" value={m.base_url} onChange={(e) => edit(i, { base_url: e.target.value })} spellCheck={false} /></div>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="m-key">API KEY</label>
+                    <div className="in">
+                      <input id="m-key" type={reveal ? "text" : "password"} value={m.api_key} placeholder="本地模型可留空" onChange={(e) => edit(i, { api_key: e.target.value })} />
+                      <button type="button" onClick={() => setReveal(!reveal)}>{reveal ? "隐藏" : "显示"}</button>
+                    </div>
+                  </div>
+                  <div className="model-acts">
+                    <span className="test-out">
+                      {test.state !== "idle" && (
+                        <i className={test.state === "busy" ? "led on" : "led"} style={test.state === "ok" ? { background: "var(--ink)" } : undefined} />
+                      )}{" "}
+                      {test.text}
+                    </span>
+                    <button className="btn" disabled={test.state === "busy"} onClick={() => runTest(m)}>测试连接</button>
+                    <button className="btn pri" disabled={!m.name.trim()} onClick={() => commit(i)}>保存</button>
+                  </div>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {draft.length === cfg.models.length && (
+        <Row title="添加模型" note="比如再加一个云端的，用来办事或对比效果">
+          <button className="btn ink" onClick={add}>添加</button>
+        </Row>
+      )}
+
       <div className="row" style={{ display: "block" }}>
         <div className="budget-head">
           <div><b>历史预算</b><small>每次发给模型的历史原文上限。</small></div>
@@ -268,23 +334,17 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
 
       <header style={{ marginTop: 26 }}>
         <h2 className="h">TOOLS</h2>
-        <p>角色办事时用的模型和能碰的范围。办事模型不填，就由上面的对话模型自己办。</p>
+        <p>角色办事时用哪个模型、能碰哪些地方。</p>
       </header>
+      <Row title="办事模型" note="单独指定后，由它不带人设地调用工具，再由主模型用角色的口吻转述">
+        <div className="seg wrap">
+          <button aria-pressed={!cfg.agent.model} onClick={() => save({ agent_model: "" })}>跟随主模型</button>
+          {cfg.models.map((m) => (
+            <button key={m.name} aria-pressed={cfg.agent.model === m.name} onClick={() => save({ agent_model: m.name })}>{m.name}</button>
+          ))}
+        </div>
+      </Row>
       <div className="stack">
-        <div className="field">
-          <label htmlFor="g-url">办事模型 · BASE URL</label>
-          <div className="in"><input id="g-url" defaultValue={cfg.agent.base_url} placeholder="留空则和对话模型用同一个地址" onBlur={agentBlur("base_url")} spellCheck={false} /></div>
-        </div>
-        <div className="two">
-          <div className="field">
-            <label htmlFor="g-model">办事模型 · MODEL</label>
-            <div className="in"><input id="g-model" defaultValue={cfg.agent.model} placeholder="留空则不单独配" onBlur={agentBlur("model")} spellCheck={false} /></div>
-          </div>
-          <div className="field">
-            <label htmlFor="g-key">办事模型 · API KEY</label>
-            <div className="in"><input id="g-key" type="password" defaultValue={cfg.agent.api_key} onBlur={agentBlur("api_key")} /></div>
-          </div>
-        </div>
         <div className="field">
           <label htmlFor="g-dirs">允许读取的目录（一行一个）</label>
           <textarea
@@ -302,7 +362,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
       </div>
       {remote.length > 0 && (
         <p className="notice">
-          <b>不在本机：</b>对话内容和工具读到的东西（文件、网页）会发到 {remote.join("、")}。
+          <b>不在本机：</b>{remote.join("、")}。用到它们时，对话内容和工具读到的东西（文件、网页）会发到对应的地址。
         </p>
       )}
     </section>

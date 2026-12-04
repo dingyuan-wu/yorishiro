@@ -124,10 +124,12 @@ async fn send(
     app: State<'_, App>,
     role: String,
     text: String,
+    // 这一轮用哪个主模型；不给就用默认的
+    model: Option<String>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let role = role::load(&app.dir, &role).map_err(err)?;
-    let cfg = config::load(&app.dir).map_err(err)?;
+    let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
 
     // 锁只在同步段内持有，不跨 await
     let (thread, messages) = {

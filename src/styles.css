@@ -364,3 +364,20 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 /* 应用挂在 #root 里，它也要撑满，#stage 的 100% 高度才有参照 */
 #root { height: 100%; }
+
+/* ---- 多个模型：顶栏的切换，和设置里的列表 */
+.model-pick { appearance: none; -webkit-appearance: none; min-height: 32px; max-width: 160px; padding: 0 26px 0 12px; border: 0; border-radius: 99px; color: var(--ink);
+  background: rgba(13,13,13,.08) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%230D0D0D' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") right 10px center no-repeat;
+  font: 500 11px var(--mono); letter-spacing: .06em; text-overflow: ellipsis; cursor: pointer; }
+.model-pick:hover { background-color: rgba(13,13,13,.14); }
+.model-pick:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.model-pick:disabled { opacity: .5; cursor: default; }
+.roles li.model { display: block; padding: 0; }
+.model-row { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 10px; }
+.model-row > div { flex: 1; min-width: 0; }
+.model-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-edit { margin: 0; padding: 6px 12px 12px; border-top: 1px dashed var(--line); }
+.model-acts { display: flex; align-items: center; gap: 8px; }
+.model-acts .test-out { flex: 1; min-width: 0; font-size: 12px; color: var(--mute); }
+.model-acts .btn, .model-row .btn { min-height: 36px; padding: 0 14px; font-size: 13px; }
+.seg.wrap { flex-wrap: wrap; border-radius: 22px; }

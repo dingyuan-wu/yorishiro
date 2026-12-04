@@ -1,17 +1,24 @@
 //! 数据目录与 config.toml。
 
-use crate::Result;
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const TEMPLATE: &str = r#"# Yorishiro 配置。改完直接生效，不用重启。
-# 任何 OpenAI 兼容接口都可以：Ollama / LiteLLM / OpenAI ...
-base_url = "http://localhost:11434/v1"
-model    = ""            # 必填
-api_key  = ""
+
+# 可以配多个模型，任何 OpenAI 兼容接口都可以：Ollama / LiteLLM / DeepSeek / OpenAI ...
+# default_model 是默认的主模型，对话时可以临时换成别的。
+default_model = "local"
 
 # 发给模型的历史原文上限（估算 token）。越小人设占比越高，越不容易漂。
 history_budget = 24000
+
+# 顶层的键都要写在 [[models]] 前面，写在后面会被算进那个模型里。
+[[models]]
+name     = "local"       # 自己起的名字，界面上显示它
+base_url = "http://localhost:11434/v1"
+model    = ""            # 必填：服务端的模型名
+api_key  = ""
 
 # 本地生图服务（仓库里的 mflux-server）。不写这一节就用下面的默认值。
 # [image]
@@ -20,13 +27,34 @@ history_budget = 24000
 # autostart = true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
 "#;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
+/// 一个可用的模型
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Model {
+    /// 自己起的名字，配置里靠它引用，界面上显示它
+    pub name: String,
     pub base_url: String,
+    /// 服务端的模型名
     pub model: String,
     // ponytail: 明文存在 config.toml，只适合本机自用；要分享配置时改存钥匙串
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// 当前这次调用用的模型的三项。`load` 填的是默认主模型，`with_model` 可以换。
+    /// 旧版配置把唯一的模型直接写在顶层，所以这三项也从文件里读，读到后并进 `models`。
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub models: Vec<Model>,
+    /// 默认的主模型，`models` 里的一个名字
+    #[serde(default)]
+    pub default_model: String,
     #[serde(default = "default_history_budget")]
     pub history_budget: usize,
     #[serde(default)]
@@ -35,32 +63,57 @@ pub struct Config {
     pub agent: AgentConfig,
 }
 
+fn default_history_budget() -> usize {
+    24000
+}
+
 /// 办事（调用工具）相关的配置，都可以不写。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// 单独的办事模型。`model` 为空表示不单独配，办事也用对话的模型
-    pub base_url: String,
+    /// 单独的办事模型，`models` 里的一个名字。为空表示办事也用主模型
     pub model: String,
-    pub api_key: String,
     /// 文件类工具能访问的目录。为空就没有文件工具
     pub allowed_dirs: Vec<String>,
 }
 
 impl Config {
-    /// 配了单独的办事模型时，返回指向它的配置。地址留空则沿用对话模型的地址。
-    pub fn worker(&self) -> Option<Config> {
-        (!self.agent.model.is_empty()).then(|| Config {
-            base_url: if self.agent.base_url.is_empty() { self.base_url.clone() } else { self.agent.base_url.clone() },
-            model: self.agent.model.clone(),
-            api_key: self.agent.api_key.clone(),
-            ..self.clone()
-        })
+    /// 把读进来的配置理顺：旧版顶层的模型并进列表，默认模型指向一个存在的名字，
+    /// 再把默认模型的三项填到顶层。
+    fn normalize(mut self) -> Self {
+        if self.models.is_empty() && (!self.model.is_empty() || !self.base_url.is_empty()) {
+            let name = if self.model.is_empty() { "default".into() } else { self.model.clone() };
+            self.models.push(Model { name, base_url: self.base_url.clone(), model: self.model.clone(), api_key: self.api_key.clone() });
+        }
+        if !self.models.iter().any(|m| m.name == self.default_model) {
+            self.default_model = self.models.first().map(|m| m.name.clone()).unwrap_or_default();
+        }
+        let name = self.default_model.clone();
+        self.select(&name);
+        self
     }
-}
 
-fn default_history_budget() -> usize {
-    24000
+    fn select(&mut self, name: &str) -> bool {
+        let Some(m) = self.models.iter().find(|m| m.name == name).cloned() else { return false };
+        (self.base_url, self.model, self.api_key) = (m.base_url, m.model, m.api_key);
+        true
+    }
+
+    /// 这一轮对话用哪个主模型。`None` 用默认的。
+    pub fn with_model(&self, name: Option<&str>) -> Result<Config> {
+        let mut cfg = self.clone();
+        match name {
+            Some(name) if !cfg.select(name) => Err(Error::Msg(format!("找不到模型 {name}，请在设置里检查"))),
+            _ => Ok(cfg),
+        }
+    }
+
+    /// 配了单独的办事模型、而且它不是当前的主模型时，返回指向它的配置。
+    pub fn worker(&self) -> Option<Config> {
+        let mut cfg = self.clone();
+        (cfg.select(&self.agent.model) && (cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str()))
+            .then_some(cfg)
+    }
 }
 
 /// `~/.yorishiro`：放在主目录的隐藏目录里，配置、角色、对话都在这一处。可用 `YORISHIRO_HOME` 覆盖。
@@ -77,41 +130,59 @@ pub fn load(dir: &Path) -> Result<Config> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(&path, TEMPLATE)?;
     }
-    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    Ok(toml::from_str::<Config>(&std::fs::read_to_string(path)?)?.normalize())
 }
 
 /// 设置页能改的字段，`None` 表示不动。
 #[derive(Debug, Default, Deserialize)]
 pub struct Patch {
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub api_key: Option<String>,
+    /// 整个模型列表。给了就整体替换
+    pub models: Option<Vec<Model>>,
+    pub default_model: Option<String>,
     pub history_budget: Option<usize>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
-    pub agent_base_url: Option<String>,
     pub agent_model: Option<String>,
-    pub agent_api_key: Option<String>,
     pub agent_allowed_dirs: Option<Vec<String>>,
+}
+
+fn check_models(models: &[Model]) -> Result<()> {
+    let err = |m: &str| Err(Error::Msg(m.into()));
+    if models.is_empty() {
+        return err("至少要留一个模型");
+    }
+    for (i, m) in models.iter().enumerate() {
+        if m.name.trim().is_empty() {
+            return err("模型要有名字");
+        }
+        if models[..i].iter().any(|other| other.name == m.name) {
+            return Err(Error::Msg(format!("有两个模型都叫 {}", m.name)));
+        }
+    }
+    Ok(())
 }
 
 /// 只改 `patch` 里给出的键，文件里其余的键原样保留。
 // ponytail: 注释会丢；要保留就换 toml_edit
 pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
-    load(dir)?; // 保证文件存在且当前内容合法
+    let current = load(dir)?; // 保证文件存在且当前内容合法
     let path = dir.join("config.toml");
     let mut t: toml::Table = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    let mut set = |k: &str, v: Option<toml::Value>| v.and_then(|v| t.insert(k.into(), v));
-    set("base_url", patch.base_url.clone().map(Into::into));
-    set("model", patch.model.clone().map(Into::into));
-    set("api_key", patch.api_key.clone().map(Into::into));
-    set("history_budget", patch.history_budget.map(|n| (n as i64).into()));
-    let nested: [(&str, &str, Option<toml::Value>); 6] = [
+    // 文件统一写成新格式：模型都在 models 里，顶层不再留旧版的三项
+    let models = patch.models.clone().unwrap_or(current.models);
+    check_models(&models)?;
+    for old in ["base_url", "model", "api_key"] {
+        t.remove(old);
+    }
+    t.insert("models".into(), toml::Value::try_from(&models).map_err(|e| Error::Msg(e.to_string()))?);
+    t.insert("default_model".into(), patch.default_model.clone().unwrap_or(current.default_model).into());
+    if let Some(n) = patch.history_budget {
+        t.insert("history_budget".into(), (n as i64).into());
+    }
+    let nested: [(&str, &str, Option<toml::Value>); 4] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
-        ("agent", "base_url", patch.agent_base_url.clone().map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
-        ("agent", "api_key", patch.agent_api_key.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),
     ];
     for (section, k, v) in nested {
@@ -119,10 +190,10 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
         t.entry(section)
             .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
-            .ok_or_else(|| crate::Error::Msg(format!("config.toml 里的 {section} 不是一个表")))?
+            .ok_or_else(|| Error::Msg(format!("config.toml 里的 {section} 不是一个表")))?
             .insert(k.into(), v);
     }
-    let body = toml::to_string(&t).map_err(|e| crate::Error::Msg(e.to_string()))?;
+    let body = toml::to_string(&t).map_err(|e| Error::Msg(e.to_string()))?;
     let tmp = dir.join("config.toml.tmp");
     std::fs::write(&tmp, format!("# Yorishiro 配置，由设置页写入。可以手改，但注释不会保留。\n{body}"))?;
     std::fs::rename(tmp, path)?;
@@ -131,49 +202,86 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn save_patches_only_given_keys() {
-        let d = std::env::temp_dir().join(format!("yori-cfg-{}", std::process::id()));
+    use super::*;
+
+    fn dir(name: &str, config: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("yori-cfg-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join("config.toml"),
-            "base_url = \"http://a/v1\"\nmodel = \"m\"\napi_key = \"k\"\n[image]\nurl = \"http://127.0.0.1:9000\"\n",
-        )
-        .unwrap();
-        let patch = super::Patch { model: Some("m2".into()), history_budget: Some(8000), image_autostart: Some(false), ..Default::default() };
-        let c = super::save(&d, &patch).unwrap();
-        assert_eq!((c.model.as_str(), c.history_budget), ("m2", 8000));
-        assert_eq!((c.base_url.as_str(), c.api_key.as_str()), ("http://a/v1", "k"), "没给的键不动");
-        assert_eq!(c.image.url, "http://127.0.0.1:9000", "设置页不管的键保留");
-        assert!(!c.image.autostart);
-
-        // 办事模型：没配时没有；配了以后地址留空就沿用对话模型的
-        assert!(c.worker().is_none() && c.agent.allowed_dirs.is_empty());
-        let patch = super::Patch { agent_model: Some("deepseek".into()), agent_allowed_dirs: Some(vec!["~/Documents".into()]), ..Default::default() };
-        let c = super::save(&d, &patch).unwrap();
-        let w = c.worker().unwrap();
-        assert_eq!((w.model.as_str(), w.base_url.as_str()), ("deepseek", "http://a/v1"));
-        assert_eq!(c.agent.allowed_dirs, ["~/Documents"]);
-        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.toml"), config).unwrap();
+        d
+    }
+    fn model(name: &str, url: &str) -> Model {
+        Model { name: name.into(), base_url: url.into(), model: format!("{name}-id"), api_key: String::new() }
     }
 
     #[test]
     fn template_parses() {
-        let c: super::Config = toml::from_str(super::TEMPLATE).unwrap();
+        let c = toml::from_str::<Config>(TEMPLATE).unwrap().normalize();
         assert_eq!(c.history_budget, 24000);
-        assert!(c.model.is_empty());
+        assert_eq!((c.models.len(), c.default_model.as_str()), (1, "local"));
+        assert_eq!(c.base_url, "http://localhost:11434/v1");
+        assert!(c.model.is_empty(), "模板里模型名留空，等用户填");
         assert!(c.image.autostart && !c.image.command.is_empty());
+        // 顶层的键没有掉进 [[models]] 里
+        let raw: toml::Table = toml::from_str(TEMPLATE).unwrap();
+        assert!(raw.contains_key("history_budget") && raw["models"][0].as_table().unwrap().len() == 4);
     }
 
     #[test]
     fn image_section_overrides_defaults() {
-        let c: super::Config = toml::from_str(
-            "base_url = \"x\"\nmodel = \"m\"\n[image]\nurl = \"http://127.0.0.1:9000\"\ncommand = []\n",
-        )
-        .unwrap();
+        let c: Config = toml::from_str("[image]\nurl = \"http://127.0.0.1:9000\"\ncommand = []\n").unwrap();
         assert_eq!(c.image.url, "http://127.0.0.1:9000");
         assert!(c.image.command.is_empty());
         assert!(c.image.autostart); // 没写的字段用默认值
+    }
+
+    /// 旧版配置（模型直接写在顶层）照常能用，保存一次后变成新格式。
+    #[test]
+    fn legacy_single_model_is_migrated() {
+        let d = dir("legacy", "base_url = \"http://a/v1\"\nmodel = \"qwen\"\napi_key = \"k\"\n[image]\nurl = \"http://127.0.0.1:9000\"\n");
+        let c = load(&d).unwrap();
+        assert_eq!(c.models, [Model { name: "qwen".into(), base_url: "http://a/v1".into(), model: "qwen".into(), api_key: "k".into() }]);
+        assert_eq!((c.default_model.as_str(), c.model.as_str()), ("qwen", "qwen"));
+
+        let c = save(&d, &Patch { history_budget: Some(8000), image_autostart: Some(false), ..Default::default() }).unwrap();
+        assert_eq!((c.history_budget, c.models.len(), c.api_key.as_str()), (8000, 1, "k"));
+        assert_eq!(c.image.url, "http://127.0.0.1:9000", "设置页不管的键保留");
+        assert!(!c.image.autostart);
+        let file = std::fs::read_to_string(d.join("config.toml")).unwrap();
+        // 顶层（第一个小节之前）不再有旧版的三项
+        let top = file.split("\n[").next().unwrap();
+        assert!(file.contains("[[models]]") && !top.contains("base_url") && !top.contains("api_key"), "{file}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn several_models_default_switch_and_worker() {
+        let d = dir("multi", "");
+        let models = vec![model("local", "http://localhost:11434/v1"), model("deepseek", "https://api.deepseek.com/v1")];
+        let c = save(&d, &Patch { models: Some(models.clone()), default_model: Some("deepseek".into()), ..Default::default() }).unwrap();
+        assert_eq!((c.default_model.as_str(), c.model.as_str()), ("deepseek", "deepseek-id"));
+
+        // 对话时临时换主模型；不存在的名字报错
+        assert_eq!(c.with_model(Some("local")).unwrap().base_url, "http://localhost:11434/v1");
+        assert_eq!(c.with_model(None).unwrap().model, "deepseek-id");
+        assert!(c.with_model(Some("nope")).is_err());
+
+        // 办事模型：没配时没有；配成别的模型时有；和当前主模型是同一个时不算
+        assert!(c.worker().is_none());
+        let c = save(&d, &Patch { agent_model: Some("deepseek".into()), agent_allowed_dirs: Some(vec!["~/Documents".into()]), ..Default::default() }).unwrap();
+        assert!(c.worker().is_none(), "主模型就是它，不必两次调用");
+        assert_eq!(c.with_model(Some("local")).unwrap().worker().unwrap().model, "deepseek-id");
+        assert_eq!(c.agent.allowed_dirs, ["~/Documents"]);
+
+        // 默认模型被删掉后，退回到列表里的第一个
+        let c = save(&d, &Patch { models: Some(models[..1].to_vec()), ..Default::default() }).unwrap();
+        assert_eq!(c.default_model, "local");
+        // 不合法的列表不写盘
+        assert!(save(&d, &Patch { models: Some(vec![]), ..Default::default() }).is_err());
+        assert!(save(&d, &Patch { models: Some(vec![model("a", "x"), model("a", "y")]), ..Default::default() }).is_err());
+        assert!(save(&d, &Patch { models: Some(vec![model(" ", "x")]), ..Default::default() }).is_err());
+        assert_eq!(load(&d).unwrap().models.len(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -25,14 +25,30 @@ pnpm install
 pnpm tauri dev
 ```
 
-首次启动会在 `~/.yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上：
+首次启动会在 `~/.yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上，在应用的设置里填或者直接改文件都行：
 
 ```toml
+default_model = "local"      # 默认的主模型，对话时可以在顶栏临时换
+history_budget = 24000       # 历史原文的 token 上限，越小越不容易漂
+
+[[models]]                   # 可以配多个；顶层的键要写在它前面
+name     = "local"           # 自己起的名字
 base_url = "http://localhost:11434/v1"
 model    = "你的模型名"
 api_key  = ""
-history_budget = 24000   # 历史原文的 token 上限，越小越不容易漂
+
+[[models]]
+name     = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+model    = "deepseek-chat"
+api_key  = "sk-..."
+
+[agent]
+model        = "deepseek"    # 可选：办事（调用工具）单独用哪个模型
+allowed_dirs = ["~/Documents/notes"]   # 角色能读的目录，不写就不能读文件
 ```
+
+旧版把唯一的模型直接写在顶层（`base_url` / `model` / `api_key`），仍然能读，在设置里保存一次后会转成上面的格式。
 
 配置每次发消息时重新读取，改完不用重启。数据目录可用环境变量 `YORISHIRO_HOME` 覆盖。
 

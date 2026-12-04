@@ -16,7 +16,7 @@ interface Props {
 type Editing = { mode: "new" } | { mode: "edit"; slug: string };
 
 /** 危险操作要点两次：第一次变成确认字样，3 秒不点就恢复 */
-function useArmed() {
+export function useArmed() {
   const [armed, setArmed] = useState<string | null>(null);
   const timer = useRef<number>();
   const arm = (key: string, fn: () => void) => {

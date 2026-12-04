@@ -40,6 +40,10 @@ export default function App() {
   const [prefs, setPrefsState] = useState(loadPrefs);
   const [settings, setSettings] = useState(false);
   const [budget, setBudget] = useState(24000);
+  /** 可用的模型名，和这次运行里选的主模型（不存盘，重开应用回到默认的） */
+  const [models, setModels] = useState<string[]>([]);
+  const [model, setModel] = useState<string>();
+  const lastDefault = useRef<string>();
 
   const stage = useRef<HTMLDivElement>(null);
   const portrait = useRef<HTMLButtonElement>(null);
@@ -113,7 +117,19 @@ export default function App() {
   }, [slug]);
   // 设置关掉后预算可能变了，CONTEXT 的读数要跟上
   useEffect(() => {
-    if (!settings) api.getConfig().then((c) => setBudget(c.history_budget)).catch(() => {});
+    if (settings) return;
+    api
+      .getConfig()
+      .then((c) => {
+        const names = c.models.map((m) => m.name);
+        setBudget(c.history_budget);
+        setModels(names);
+        // 默认的主模型在设置里被改了，就跟过去；否则选着的模型还在就不动
+        const changed = lastDefault.current !== c.default_model;
+        lastDefault.current = c.default_model;
+        setModel((m) => (!changed && m && names.includes(m) ? m : c.default_model));
+      })
+      .catch(() => {});
   }, [settings]);
   useEffect(() => {
     log.current?.scrollTo(0, log.current.scrollHeight);
@@ -178,7 +194,7 @@ export default function App() {
     ]);
     let talking = false;
     try {
-      await api.send(slug, text, (ev) => {
+      await api.send(slug, text, model, (ev) => {
         if (ev.type === "delta") {
           if (!talking) setMood("talk");
           talking = true;
@@ -252,6 +268,11 @@ export default function App() {
               <button onClick={nextRole} title={roles.length > 1 ? "切换角色（⌘K）" : undefined}>{title}</button>
             </h1>
             <span className="sub"><i />主线对话</span>
+            {models.length > 0 && (
+              <select className="model-pick" aria-label="主模型" title="这次对话用的主模型" value={model ?? ""} disabled={busy} onChange={(e) => setModel(e.target.value)}>
+                {models.map((m) => <option key={m}>{m}</option>)}
+              </select>
+            )}
             <span className="mini" aria-hidden="true">
               <svg viewBox="0 0 34 18">
                 <g className="mm mm-idle" fill="#F6F6F2"><rect x="5" y="4" width="8" height="8" rx="1.5" /><rect x="21" y="4" width="8" height="8" rx="1.5" /></g>
