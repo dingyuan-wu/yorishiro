@@ -496,11 +496,13 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "todo_add" => calendar(self.home, &if s("due").is_empty() { vec!["add-todo", s("title")] } else { vec!["add-todo", s("title"), s("due")] }).await,
                 "feishu_chats" => {
                     let query = s("query");
-                    let args: Vec<&str> = if query.is_empty() { vec!["im", "+chat-list", "--types=p2p,group", "--sort", "active_time"] } else { vec!["im", "+chat-search", "--query", query] };
-                    feishu(&self.cfg.agent.feishu_cli, &args).await
+                    let args: Vec<&str> = if query.is_empty() { vec!["im", "+chat-list", "--types=p2p,group", "--sort", "active_time", "--page-size", "30"] } else { vec!["im", "+chat-search", "--query", query] };
+                    feishu(&self.cfg.agent.feishu_cli, &args, FEISHU_CHATS, "No chats found.").await
                 }
-                "feishu_messages" => feishu(&self.cfg.agent.feishu_cli, &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "30", "--no-reactions"]).await,
-                "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"]).await,
+                "feishu_messages" => {
+                    feishu(&self.cfg.agent.feishu_cli, &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "20", "--no-reactions"], FEISHU_MESSAGES, "No messages in this chat.").await
+                }
+                "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.").await,
                 "generate_image" => return self.generate_image(s("prompt"), args["size"].as_str()).await,
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
@@ -850,23 +852,29 @@ async fn calendar(home: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// 调飞书的命令行工具，只用它只读的几个命令。
-// ponytail: 结果是它原样的输出，没有按字段整理；太长会被截断。要更干净时按命令分别挑字段
-async fn feishu(cli: &str, args: &[&str]) -> Result<String, String> {
+// 飞书的结果只挑用得上的字段，一条一行。原样的输出是很宽的表格，消息正文还会被它自己截断
+const FEISHU_CHATS: &str = r#".data.chats[] | [.chat_id, .chat_mode, (.name // ""), (if .p2p_target_id then "direct chat with " + .p2p_target_id else "" end)] | join(" | ")"#;
+const FEISHU_MESSAGES: &str = r#".data.messages[] | select(.deleted | not) | [.create_time, "from " + (.sender.id // "?"), .msg_type, (.content | tostring | gsub("\\s+"; " ") | .[0:240])] | join(" | ")"#;
+const FEISHU_FOUND: &str = r#".data.messages[] | select(.deleted | not) | [.create_time, "in " + (.chat_name // .chat_id), "from " + (.sender.id // "?"), (.content | tostring | gsub("\\s+"; " ") | .[0:240])] | join(" | ")"#;
+
+/// 调飞书的命令行工具，只用它只读的几个命令。`filter` 是交给它的 jq 表达式，把结果挑成一条一行。
+async fn feishu(cli: &str, args: &[&str], filter: &str, empty: &str) -> Result<String, String> {
     let out = tokio::process::Command::new(expand(cli))
         .args(args)
-        .args(["--as", "user", "--format", "pretty"])
+        .args(["--as", "user", "-q", filter])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("could not run the Feishu command line tool at `{cli}`: {e}"))?;
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
-    if !out.status.success() || stdout.is_empty() {
+    if !out.status.success() {
         let detail: String = if stderr.is_empty() { stdout } else { stderr }.chars().take(500).collect();
-        return Err(format!("Feishu returned an error: {detail}\nIf this is about login or an expired token, the user needs to run `lark-cli auth login` in a terminal."));
+        return Err(format!("Feishu returned an error: {detail}\nIf this is about login or an expired token, the user needs to run `lark-cli auth login --domain im` in a terminal."));
     }
-    Ok(stdout)
+    // 每一行是一个带引号的 JSON 字符串，解开；解不开的原样留着
+    let lines: Vec<String> = stdout.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<String>(l).unwrap_or_else(|_| l.to_string()).replace('\n', " ")).collect();
+    Ok(if lines.is_empty() { empty.to_string() } else { lines.join("\n") })
 }
 
 const SEARCH_RESULTS: usize = 5;
