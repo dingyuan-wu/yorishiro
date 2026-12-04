@@ -14,7 +14,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, library, llm, memory, role, skill, subagent, suggest};
+use yorishiro_core::{config, context, judge, library, llm, memory, role, schedule, skill, subagent, suggest};
 
 struct App {
     dir: PathBuf,
@@ -432,20 +432,31 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
         Job::Task { task } => (subagent::run(&cfg, &app.images, &app.dir, task).await.map_err(err), None),
     };
 
+    let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
+    // 这一句只是转述，不给工具
+    speak(handle, slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, false).await?;
+    result.map(drop)
+}
+
+/// 让角色主动开口：把 `notice` 作为一条通知交给她，她说的话存成一条新的回复并推给界面。
+/// `with_tools` 为真时她可以先用工具（只读的那些；要确认的会被直接拒绝，因为这时没人在看）。
+async fn speak(handle: &AppHandle, slug: &str, cfg: &Config, notice: &str, mut records: Vec<yorishiro_core::db::ToolRecord>, fallback: &str, with_tools: bool) -> Result<Message, String> {
+    let app = handle.state::<App>();
     let persona = role::persona(&app.dir, slug).map_err(err)?;
     let (thread, mut messages) = {
         let db = app.db.lock().map_err(err)?;
         let thread = db.main_thread(slug).map_err(err)?;
         let history = db.history(thread).map_err(err)?;
-        (thread, prepare(&app, &db, &cfg, &persona, thread, &history)?.0)
+        (thread, prepare(&app, &db, cfg, &persona, thread, &history)?.0)
     };
-    messages.push(ChatMessage::new("user", job.notice(&result)));
-    // 这一句只是转述，不给工具
-    let tools = Tools::new(&cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir);
-    let said = agent::respond(&cfg, messages, &[], &Cancel::default(), tools, |_| {}).await.map_err(err)?.text;
-    // 模型没说出话来也要把结果交出去，不然画好的图就没人知道了
-    let text = if said.trim().is_empty() { if result.is_ok() { "好了。".to_string() } else { "没做成。".to_string() } } else { said };
-    let records = vec![job.record(&result, image)];
+    // 以 user 的身份放在最后：有的模型模板不接受连着两条 assistant。通知的开头写明了它不是用户说的
+    messages.push(ChatMessage::new("user", notice));
+    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).for_role(slug);
+    let definitions = if with_tools { tools.definitions() } else { vec![] };
+    let outcome = agent::respond(cfg, messages, &definitions, &Cancel::default(), tools, |_| {}).await.map_err(err)?;
+    // 模型没说出话来也要把结果交出去，不然画好的图、到点的提醒就没人知道了
+    let text = if outcome.text.trim().is_empty() { fallback.to_string() } else { outcome.text };
+    records.extend(outcome.calls);
     let message = {
         let db = app.db.lock().map_err(err)?;
         let mut message = db.append(thread, "assistant", &text).map_err(err)?;
@@ -453,8 +464,46 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
         message.tools = records;
         message
     };
-    handle.emit("spoke", Spoke { role: slug.to_string(), message }).map_err(err)?;
-    result.map(drop)
+    handle.emit("spoke", Spoke { role: slug.to_string(), message: message.clone() }).map_err(err)?;
+    Ok(message)
+}
+
+/// 发一条系统通知。窗口不在前面的时候，到点的提醒靠它让人看到。
+// ponytail: 借 osascript 发，通知显示的来源是“脚本编辑器”；要显示成应用自己的，换 tauri-plugin-notification
+fn notify(title: &str, body: &str) {
+    let script = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run"];
+    let _ = std::process::Command::new("/usr/bin/osascript").args(script).arg(body).arg(title).spawn();
+}
+
+/// 一条定时任务到点了：让那个角色开口，并发系统通知。
+async fn fire(handle: &AppHandle, entry: &schedule::Entry) -> Result<(), String> {
+    let app = handle.state::<App>();
+    let cfg = config::load(&app.dir).map_err(err)?;
+    // 到点的提醒不需要推理，主模型能关思考就关掉
+    let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
+    let cfg = cfg.with_thinking(switchable.then_some(false));
+    let notice = format!(
+        "[Notice from the app, not written by the user]\nIt is now {}. This was scheduled for {}: {}\n\
+         Do it now. If it is a reminder for the user, remind them in your own voice, briefly. If it asks you to look something up first, use your tools, then tell them. Do not mention this notice.",
+        context::now_local(),
+        schedule::format_local(entry.at),
+        entry.text
+    );
+    let message = speak(handle, &entry.role, &cfg, &notice, vec![], &entry.text, true).await?;
+    let name = role::persona(&app.dir, &entry.role).map(|p| p.role.name).unwrap_or_else(|_| entry.role.clone());
+    notify(&name, &message.content.chars().take(120).collect::<String>());
+    Ok(())
+}
+
+/// 现在排着的定时任务，所有角色的
+#[tauri::command]
+fn schedules(app: State<App>) -> Vec<schedule::Entry> {
+    schedule::list(&app.dir)
+}
+
+#[tauri::command]
+fn cancel_schedule(app: State<App>, id: u64) -> Result<(), String> {
+    schedule::cancel(&app.dir, id).map(drop)
 }
 
 /// 还没做完的任务清单，一行一步
@@ -651,6 +700,8 @@ pub fn run() {
             history,
             context_usage,
             plan,
+            schedules,
+            cancel_schedule,
             compact,
             send,
             cancel,
@@ -676,6 +727,18 @@ pub fn run() {
             if let (Some((w, h)), Some(window)) = (saved, app.get_webview_window("main")) {
                 let _ = window.set_size(tauri::LogicalSize::new(w.max(640.0), h.max(420.0)));
             }
+            // 定时任务：每二十秒看一次有没有到点的。刚启动时先看一次，把应用关着时错过的补上
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                for entry in schedule::take_due(&handle.state::<App>().dir, now) {
+                    // 一条失败（模型不通等）不影响下一条；失败的那条已经从清单里拿掉了，至少发个通知
+                    if tauri::async_runtime::block_on(fire(&handle, &entry)).is_err() {
+                        notify("Yorishiro", &entry.text);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

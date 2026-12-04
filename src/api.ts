@@ -230,6 +230,9 @@ export const api = {
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
   /** 手动压缩：把较早的对话并进摘要。返回压了多少条 */
   compact: (role: string) => invoke<number>("compact", { role }),
+  /** 现在排着的定时任务，所有角色的 */
+  schedules: () => invoke<{ id: number; role: string; at: number; repeat: string; text: string }[]>("schedules"),
+  cancelSchedule: (id: number) => invoke<void>("cancel_schedule", { id }),
   /** 还没做完的任务清单，一行一步，以 [ ] 或 [x] 开头 */
   plan: (role: string) => invoke<string[]>("plan", { role }),
   /** 后台任务开始和结束 */

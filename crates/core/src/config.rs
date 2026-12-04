@@ -28,6 +28,8 @@ api_key  = ""
 # 办事相关。搜索默认用 Exa 的公开接口（不用 key），搜索的关键词会发给它；不想联网搜索就设成空串。
 # [agent]
 # search_url = "https://mcp.exa.ai/mcp"
+# calendar   = true                      # 看和加系统的日历、提醒事项；第一次用时系统会弹授权框
+# feishu_cli = "/完整路径/lark-cli"        # 填了才有飞书的工具（只读：看会话、看消息、搜消息）
 
 # 本地生图服务（仓库里的 mflux-server）。不写这一节就用下面的默认值。
 # [image]
@@ -118,11 +120,16 @@ pub struct AgentConfig {
     pub shell: bool,
     /// 搜索服务的地址（Exa 的 MCP 接口，不用 key）。设成空串就没有搜索工具
     pub search_url: String,
+    /// 能不能看和加系统的日历、提醒事项。第一次用时系统会弹授权框
+    pub calendar: bool,
+    /// 飞书命令行工具 lark-cli 的完整路径。为空就没有飞书的工具。
+    /// 要写完整路径：从访达启动的应用拿不到终端里的 PATH
+    pub feishu_cli: String,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into() }
+        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), calendar: true, feishu_cli: String::new() }
     }
 }
 

@@ -11,6 +11,7 @@ pub mod library;
 pub mod llm;
 pub mod memory;
 pub mod role;
+pub mod schedule;
 pub mod skill;
 pub mod subagent;
 pub mod suggest;

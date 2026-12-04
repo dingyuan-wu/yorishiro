@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 角色看和加日历、提醒事项时，系统的授权框里显示的说明 -->
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>让角色帮你看日程、把事情加进日历。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>让角色帮你看日程、把事情加进日历。</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>让角色帮你看待办、把事情加进提醒事项。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>让角色帮你看待办、把事情加进提醒事项。</string>
+</dict>
+</plist>

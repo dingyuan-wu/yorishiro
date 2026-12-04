@@ -562,3 +562,5 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .jobs span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }
 .jobs time { flex: none; font: 11px var(--mono); opacity: .7; }
 @media (prefers-reduced-motion: reduce) { .jobs i { animation: none; } }
+.data-list li > div span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.data-list li > div .btn { flex: none; align-self: center; }

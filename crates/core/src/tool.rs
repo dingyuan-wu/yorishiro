@@ -168,12 +168,19 @@ impl<'a, A: Approver> Tools<'a, A> {
     pub fn abilities(&self) -> String {
         let dirs = &self.cfg.agent.allowed_dirs;
         let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
+        let mut extra = String::from(" You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
+        if self.cfg.agent.calendar {
+            extra.push_str(" You can read and add to the user's calendar and their Reminders app.");
+        }
+        if !self.cfg.agent.feishu_cli.is_empty() {
+            extra.push_str(" You can read the user's Feishu chats and messages, but not send any.");
+        }
         let search = if self.cfg.agent.search_url.is_empty() { "You have no web search: you can only read a page when you know its address." } else { "You can search the web and read web pages." };
         let shell = if self.cfg.agent.shell { "You can run shell commands, each one confirmed by the user." } else { "You cannot run commands." };
         format!(
             "(What you can actually do, through your tools and nothing else: remember things about the user; {files} {shell} \
-             {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper. \
-             You have no calendar or reminders, no messages, email or phone, no payments or orders, and nothing in the physical world. \
+             {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper.{extra} \
+             You cannot send messages, email or make calls, no payments or orders, and nothing in the physical world. \
              Never say you will do or have done something you have no tool for: say plainly that you cannot. This is about real tasks and errands only; how you express closeness in conversation is up to your character. \
              But a picture, a file, a search result or a saved memory exists only if you called the tool for it in this very reply: describing it, or writing it as a gesture in parentheses, does not make it happen. \
              When the user asks for a picture or photo of anything, including of you or of the two of you, call generate_image; never answer as if it were already drawn. This list is only so you know your limits: do not bring up tasks or offer help unless the user asks for something.)"
@@ -257,6 +264,102 @@ impl<'a, A: Approver> Tools<'a, A> {
             risk: Risk::Write,
             timeout: short,
         });
+        out.extend([
+            Spec {
+                name: "schedule_add",
+                description: "Set something for later: a reminder for the user, or something you should do or say at a given time. When the time comes you will be prompted and can speak to the user first. Works only while the app is open; anything missed fires when it is opened again.",
+                parameters: json!({"type": "object", "properties": {
+                    "when": {"type": "string", "description": "Local time in the form YYYY-MM-DD HH:MM, for example 2026-12-05 09:30. Work it out from the current time you are given."},
+                    "text": {"type": "string", "description": "What to remind the user of, or what you should do then, written so it makes sense on its own later."},
+                    "repeat": {"type": "string", "description": "Optional. hourly, daily or weekly. Leave out for a one-off."}
+                }, "required": ["when", "text"]}),
+                risk: Risk::Read,
+                timeout: short,
+            },
+            Spec {
+                name: "schedule_list",
+                description: "List what is currently scheduled for you, with the number of each item.",
+                parameters: json!({"type": "object", "properties": {}}),
+                risk: Risk::Read,
+                timeout: short,
+            },
+            Spec {
+                name: "schedule_cancel",
+                description: "Cancel a scheduled item by its number (see schedule_list).",
+                parameters: json!({"type": "object", "properties": {"id": {"type": "integer", "description": "The item's number."}}, "required": ["id"]}),
+                risk: Risk::Read,
+                timeout: short,
+            },
+        ]);
+        if self.cfg.agent.calendar {
+            // 第一次用要编译帮手、等用户点系统的授权框，所以放宽
+            let slow = Duration::from_secs(150);
+            out.extend([
+                Spec {
+                    name: "calendar_events",
+                    description: "Read the user's calendar on this Mac: events between two dates, including repeating ones.",
+                    parameters: json!({"type": "object", "properties": {
+                        "from": {"type": "string", "description": "First day, YYYY-MM-DD."},
+                        "to": {"type": "string", "description": "Last day, YYYY-MM-DD. Use the same day as `from` for a single day."}
+                    }, "required": ["from", "to"]}),
+                    risk: Risk::Read,
+                    timeout: slow,
+                },
+                Spec {
+                    name: "calendar_add",
+                    description: "Add an event to the user's calendar on this Mac. The user is asked to confirm first.",
+                    parameters: json!({"type": "object", "properties": {
+                        "title": {"type": "string", "description": "The event's title."},
+                        "start": {"type": "string", "description": "Local start time, YYYY-MM-DD HH:MM."},
+                        "end": {"type": "string", "description": "Local end time, YYYY-MM-DD HH:MM."}
+                    }, "required": ["title", "start", "end"]}),
+                    risk: Risk::Write,
+                    timeout: slow,
+                },
+                Spec {
+                    name: "todo_list",
+                    description: "Read the user's open items in the Reminders app on this Mac.",
+                    parameters: json!({"type": "object", "properties": {}}),
+                    risk: Risk::Read,
+                    timeout: slow,
+                },
+                Spec {
+                    name: "todo_add",
+                    description: "Add an item to the user's Reminders app on this Mac, which also reminds them on their phone. The user is asked to confirm first. For a reminder that you yourself should speak, use schedule_add instead.",
+                    parameters: json!({"type": "object", "properties": {
+                        "title": {"type": "string", "description": "What to be reminded of."},
+                        "due": {"type": "string", "description": "Optional. Local time it is due, YYYY-MM-DD HH:MM."}
+                    }, "required": ["title"]}),
+                    risk: Risk::Write,
+                    timeout: slow,
+                },
+            ]);
+        }
+        if !self.cfg.agent.feishu_cli.is_empty() {
+            out.extend([
+                Spec {
+                    name: "feishu_chats",
+                    description: "List the user's Feishu (Lark) chats, most recently active first, or find chats by name. Gives each chat's id for feishu_messages.",
+                    parameters: json!({"type": "object", "properties": {"query": {"type": "string", "description": "Optional. Part of a group chat's name. Leave out to list recent chats."}}}),
+                    risk: Risk::Read,
+                    timeout: short,
+                },
+                Spec {
+                    name: "feishu_messages",
+                    description: "Read the latest messages in one Feishu chat.",
+                    parameters: json!({"type": "object", "properties": {"chat_id": {"type": "string", "description": "The chat's id, starting with oc_ (from feishu_chats)."}}, "required": ["chat_id"]}),
+                    risk: Risk::Read,
+                    timeout: short,
+                },
+                Spec {
+                    name: "feishu_search",
+                    description: "Search the user's Feishu messages across all chats by keyword.",
+                    parameters: json!({"type": "object", "properties": {"query": {"type": "string", "description": "The keyword to search for."}}, "required": ["query"]}),
+                    risk: Risk::Read,
+                    timeout: short,
+                },
+            ]);
+        }
         out.push(Spec {
             name: "delegate",
             description: "Hand a task to a helper that works on its own and reports back. Use it for anything that takes reading several web pages or files: looking something up, comparing sources, going through a folder. \
@@ -384,6 +487,20 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "run_shell" => run_shell(s("command")).await,
                 "fetch_url" => fetch_url(s("url")).await,
                 "web_search" => web_search(&self.cfg.agent.search_url, s("query")).await,
+                "schedule_add" => crate::schedule::add(self.home, self.role, s("when"), s("repeat"), s("text"), unix_now()),
+                "schedule_list" => Ok(crate::schedule::describe(self.home, self.role)),
+                "schedule_cancel" => crate::schedule::cancel(self.home, args["id"].as_u64().unwrap_or(0)),
+                "calendar_events" => calendar(self.home, &["events", s("from"), s("to")]).await,
+                "calendar_add" => calendar(self.home, &["add-event", s("title"), s("start"), s("end")]).await,
+                "todo_list" => calendar(self.home, &["todos"]).await,
+                "todo_add" => calendar(self.home, &if s("due").is_empty() { vec!["add-todo", s("title")] } else { vec!["add-todo", s("title"), s("due")] }).await,
+                "feishu_chats" => {
+                    let query = s("query");
+                    let args: Vec<&str> = if query.is_empty() { vec!["im", "+chat-list", "--types=p2p,group", "--sort", "active_time"] } else { vec!["im", "+chat-search", "--query", query] };
+                    feishu(&self.cfg.agent.feishu_cli, &args).await
+                }
+                "feishu_messages" => feishu(&self.cfg.agent.feishu_cli, &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "30", "--no-reactions"]).await,
+                "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"]).await,
                 "generate_image" => return self.generate_image(s("prompt"), args["size"].as_str()).await,
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
@@ -394,7 +511,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
         // 记忆里是用户的私事，读过它也算读过本机数据
-        if out.ok && matches!(name, "list_dir" | "read_file" | "memory_read") {
+        if out.ok && matches!(name, "list_dir" | "read_file" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
             self.read_local.store(true, Ordering::SeqCst);
         }
         // 技能的说明要完整给到模型，不受输出长度的限制
@@ -421,6 +538,8 @@ impl<'a, A: Approver> Tools<'a, A> {
             "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
             "run_shell" => ("执行命令", vec![line("命令", s("command")), line("工作目录", dirs::home_dir().unwrap_or_default().display().to_string())]),
             "fetch_url" => ("访问网页", vec![line("网址", s("url")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
+            "calendar_add" => ("加到日历", vec![line("标题", s("title")), line("开始", s("start")), line("结束", s("end"))]),
+            "todo_add" => ("加到提醒事项", vec![line("内容", s("title")), line("到期", if s("due").is_empty() { "没有设".into() } else { s("due") })]),
             "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
@@ -686,6 +805,70 @@ pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
     Ok(if kind.contains("html") { html_to_text(&text) } else { text.into_owned() })
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+const CALENDAR_HELPER: &str = include_str!("../helpers/calendar.swift");
+
+/// 日历帮手的可执行文件。第一次用到时编译，放在数据目录的 `bin/` 下；脚本变了文件名跟着变，自然会重新编译。
+async fn calendar_helper(home: &Path) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    CALENDAR_HELPER.hash(&mut hasher);
+    let dir = home.join("bin");
+    let bin = dir.join(format!("yori-calendar-{:016x}", hasher.finish()));
+    if bin.exists() {
+        return Ok(bin);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let source = dir.join("calendar.swift");
+    std::fs::write(&source, CALENDAR_HELPER).map_err(|e| e.to_string())?;
+    let out = tokio::process::Command::new("/usr/bin/swiftc")
+        .args(["-O", "-o"])
+        .arg(&bin)
+        .arg(&source)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("the calendar helper could not be built ({e}). It needs Apple's command line developer tools: the user can install them with `xcode-select --install`."))?;
+    if !out.status.success() {
+        return Err(format!("the calendar helper could not be built: {}", String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()));
+    }
+    Ok(bin)
+}
+
+/// 调日历帮手。它的输出第一行以 ERR 开头就是出错了。
+async fn calendar(home: &Path, args: &[&str]) -> Result<String, String> {
+    let bin = calendar_helper(home).await?;
+    let out = tokio::process::Command::new(bin).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match text.strip_prefix("ERR ") {
+        Some(e) => Err(e.to_string()),
+        None if text.is_empty() => Err(format!("the calendar helper gave no output. {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())),
+        None => Ok(text),
+    }
+}
+
+/// 调飞书的命令行工具，只用它只读的几个命令。
+// ponytail: 结果是它原样的输出，没有按字段整理；太长会被截断。要更干净时按命令分别挑字段
+async fn feishu(cli: &str, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new(expand(cli))
+        .args(args)
+        .args(["--as", "user", "--format", "pretty"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("could not run the Feishu command line tool at `{cli}`: {e}"))?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
+    if !out.status.success() || stdout.is_empty() {
+        let detail: String = if stderr.is_empty() { stdout } else { stderr }.chars().take(500).collect();
+        return Err(format!("Feishu returned an error: {detail}\nIf this is about login or an expired token, the user needs to run `lark-cli auth login` in a terminal."));
+    }
+    Ok(stdout)
+}
+
 const SEARCH_RESULTS: usize = 5;
 const SEARCH_EXCERPT_CHARS: usize = 500;
 
@@ -832,7 +1015,7 @@ mod tests {
         cfg.agent.allowed_dirs.clear();
         let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-        assert_eq!(names, ["plan", "memory_read", "memory_write", "open", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+        assert_eq!(names, ["plan", "memory_read", "memory_write", "open", "schedule_add", "schedule_list", "schedule_cancel", "calendar_events", "calendar_add", "todo_list", "todo_add", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
         let can = tools.abilities();
         assert!(can.contains("cannot read or write any files") && can.contains("cannot run commands"), "能力说明跟着配置走");
         assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
@@ -976,6 +1159,33 @@ mod tests {
         let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
         assert!(a.ok && b.ok && a.image.is_none() && a.text.contains("NOT done yet") && b.text == a.text, "马上返回，不说结果");
         assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: "a cat".into(), size: Some("832x1216".into()) }, Job::Task { task: "年糕的做法".into() }]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn schedule_tools_work_per_role_and_calendar_writes_ask() {
+        let (d, mut cfg, images) = setup("schedule-tools");
+        let asked = user(Decision::Deny);
+        let tools = Tools::new(&cfg, &images, &asked, &d).for_role("2b");
+        let run = |name: &str, args: Value| block_on(tools.run(name, &args.to_string()));
+        assert!(run("schedule_add", json!({"when": "2099-01-01 09:00", "text": "提醒开会", "repeat": "daily"})).text.contains("Scheduled as #1"));
+        assert!(run("schedule_add", json!({"when": "明天"  , "text": "x"})).text.contains("not a valid time"));
+        assert!(run("schedule_list", json!({})).text.contains("#1 2099-01-01 09:00") && asked.1.lock().unwrap().is_empty(), "定时任务不用确认");
+        assert!(run("schedule_cancel", json!({"id": 1})).ok && run("schedule_list", json!({})).text.contains("Nothing is scheduled"));
+        // 往日历和提醒事项里加东西要先问，卡片上是真实的参数；拒绝了就不执行
+        let out = run("calendar_add", json!({"title": "周会", "start": "2099-01-01 10:00", "end": "2099-01-01 11:00"}));
+        assert!(out.declined);
+        assert!(run("todo_add", json!({"title": "续域名"})).declined);
+        let cards = asked.1.lock().unwrap().clone();
+        assert_eq!((cards[0].title.as_str(), cards[0].lines[0].1.as_str(), cards[1].lines[1].1.as_str()), ("加到日历", "周会", "没有设"));
+        // 关掉日历、不配飞书：这些工具就不存在
+        cfg.agent.calendar = false;
+        let tools = Tools::new(&cfg, &images, &asked, &d);
+        assert!(tools.specs().iter().all(|s| !s.name.starts_with("calendar") && !s.name.starts_with("todo") && !s.name.starts_with("feishu")));
+        cfg.agent.feishu_cli = "/no/such/lark-cli".into();
+        let tools = Tools::new(&cfg, &images, &asked, &d);
+        assert!(tools.abilities().contains("read the user's Feishu chats"));
+        assert!(block_on(tools.run("feishu_search", r#"{"query":"x"}"#)).text.contains("could not run the Feishu command line tool"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

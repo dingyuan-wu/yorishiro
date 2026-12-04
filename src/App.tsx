@@ -10,7 +10,7 @@ const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "
 const POKES = ["……", "嗯？", "在。", "？"];
 
 const TOOL_NAMES: Record<string, string> = {
-  plan: "列计划", delegate: "派给帮手", skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", web_search: "搜索", fetch_url: "抓网页", generate_image: "画图",
+  plan: "列计划", schedule_add: "定时间", schedule_list: "看定时任务", schedule_cancel: "取消定时任务", calendar_events: "看日历", calendar_add: "加日程", todo_list: "看提醒事项", todo_add: "加提醒事项", feishu_chats: "看飞书会话", feishu_messages: "看飞书消息", feishu_search: "搜飞书消息", delegate: "派给帮手", skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", web_search: "搜索", fetch_url: "抓网页", generate_image: "画图",
 };
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 /** 一句话最多带几张图，和后端的上限一致 */

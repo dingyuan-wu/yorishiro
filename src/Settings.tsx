@@ -477,13 +477,16 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
 const size = (bytes: number) =>
   bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.max(bytes ? 1 : 0, Math.round(bytes / 1024))} KB`;
 /** 占用条里各段的颜色，和 parts 的顺序对应。图例里同时写了名字和大小，不只靠颜色区分 */
+const REPEATS: Record<string, string> = { hourly: "每小时", daily: "每天", weekly: "每周" };
 const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94"];
 
 /** 数据页：数据目录里有什么、各占多少，记忆和技能的内容。每次打开重新读。 */
 function DataPane({ fail }: { fail: (e: unknown) => void }) {
   const [data, setData] = useState<DataOverview>();
+  const [jobs, setJobs] = useState<Awaited<ReturnType<typeof api.schedules>>>([]);
   useEffect(() => {
     api.dataOverview().then(setData).catch(fail);
+    api.schedules().then(setJobs).catch(fail);
   }, []);
   const total = data?.parts.reduce((n, p) => n + p[1], 0) ?? 0;
   const images = data?.parts.find((p) => p[0] === "图片")?.[2] ?? 0;
@@ -509,6 +512,21 @@ function DataPane({ fail }: { fail: (e: unknown) => void }) {
               <li key={name}><i style={{ background: PART_COLORS[i] }} />{name}<span>{size(bytes)}</span></li>
             ))}
           </ul>
+
+          <Row title="定时任务" note="她给自己定的提醒和到时候要做的事，到点会主动开口。只在应用开着时触发，错过的下次打开时补上" />
+          {jobs.length === 0 ? <p className="data-empty">现在没有排着的。可以跟她说“明早九点提醒我……”</p> : (
+            <ul className="data-list">
+              {jobs.map((j) => (
+                <li key={j.id}>
+                  <div>
+                    <b>{new Date(j.at * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}{j.repeat && ` · ${REPEATS[j.repeat] ?? j.repeat}`}</b>
+                    <span>{j.role} · {j.text}</span>
+                    <button className="btn chip" onClick={() => api.cancelSchedule(j.id).then(() => setJobs((l) => l.filter((x) => x.id !== j.id))).catch(fail)}>取消</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
 
           <Row title="长期记忆" note="她记得的关于你的事，所有角色共用。由她自己读写；这些是普通的 md 文件，你也可以直接改或者删">
             <button className="btn" onClick={() => api.openDataDir("memory").catch(fail)}>打开文件夹</button>
