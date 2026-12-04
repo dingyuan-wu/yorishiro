@@ -23,6 +23,7 @@ name     = "local"       # 自己起的名字，界面上显示它
 base_url = "http://localhost:11434/v1"
 model    = ""            # 必填：服务端的模型名
 api_key  = ""
+# thinking = true        # 这个模型的思考可以开关（本地的思考型模型）。设了之后，对话里选中它时旁边多一个「思考」开关
 
 # 办事相关。搜索默认用 Exa 的公开接口（不用 key），搜索的关键词会发给它；不想联网搜索就设成空串。
 # [agent]
@@ -50,6 +51,10 @@ pub struct Model {
     /// 比如关掉思考：`extra = { chat_template_kwargs = { enable_thinking = false } }`
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
     pub extra: toml::Table,
+    /// 这个模型的思考能不能开关。能的话，对话里选中它时模型下拉旁边多一个「思考」开关；
+    /// 关着时明确关掉，开着时明确打开。不支持的模型不要设，免得多发一个它不认的参数
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub thinking: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +83,9 @@ pub struct Config {
     /// 回复之后检查有没有越过角色的底线，并判断情绪。每轮多一次模型调用
     #[serde(default = "yes")]
     pub judge: bool,
+    /// 回复之后猜用户下一句想说什么，显示在输入框里。每轮多一次模型调用
+    #[serde(default = "yes")]
+    pub suggest: bool,
     #[serde(default)]
     pub image: crate::image::ImageConfig,
     #[serde(default)]
@@ -124,7 +132,7 @@ impl Config {
     fn normalize(mut self) -> Self {
         if self.models.is_empty() && (!self.model.is_empty() || !self.base_url.is_empty()) {
             let name = if self.model.is_empty() { "default".into() } else { self.model.clone() };
-            self.models.push(Model { name, base_url: self.base_url.clone(), model: self.model.clone(), api_key: self.api_key.clone(), extra: Default::default() });
+            self.models.push(Model { name, base_url: self.base_url.clone(), model: self.model.clone(), api_key: self.api_key.clone(), ..Default::default() });
         }
         if !self.models.iter().any(|m| m.name == self.default_model) {
             self.default_model = self.models.first().map(|m| m.name.clone()).unwrap_or_default();
@@ -147,6 +155,19 @@ impl Config {
             Some(name) if !cfg.select(name) => Err(Error::Msg(format!("找不到模型 {name}，请在设置里检查"))),
             _ => Ok(cfg),
         }
+    }
+
+    /// 这一轮开或关主模型的思考，盖过 `extra` 里写的。`None` 不动（模型不支持开关时就是 `None`）。
+    // ponytail: 只认 `chat_template_kwargs.enable_thinking` 这一种开关（oMLX、vLLM、LM Studio 这类本地服务用的）。
+    // 别家的开关不一样（有的是换模型名，有的是别的参数），遇到时在这里按服务分别处理
+    pub fn with_thinking(mut self, on: Option<bool>) -> Config {
+        if let Some(on) = on {
+            let kwargs = self.extra.entry("chat_template_kwargs").or_insert_with(|| toml::Table::new().into());
+            if let Some(table) = kwargs.as_table_mut() {
+                table.insert("enable_thinking".into(), on.into());
+            }
+        }
+        self
     }
 
     /// 配了单独的办事模型、而且它不是当前的主模型时，返回指向它的配置。
@@ -183,6 +204,7 @@ pub struct Patch {
     pub history_budget: Option<usize>,
     pub context_limit: Option<usize>,
     pub judge: Option<bool>,
+    pub suggest: Option<bool>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
     pub agent_model: Option<String>,
@@ -226,6 +248,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     }
     if let Some(n) = patch.context_limit {
         t.insert("context_limit".into(), (n as i64).into());
+    }
+    if let Some(on) = patch.suggest {
+        t.insert("suggest".into(), on.into());
     }
     if let Some(on) = patch.judge {
         t.insert("judge".into(), on.into());
@@ -297,7 +322,7 @@ mod tests {
         assert_eq!(c.models, [Model { name: "qwen".into(), base_url: "http://a/v1".into(), model: "qwen".into(), api_key: "k".into(), ..Default::default() }]);
         assert_eq!((c.default_model.as_str(), c.model.as_str()), ("qwen", "qwen"));
 
-        assert!(c.judge, "没写就是开");
+        assert!(c.judge && c.suggest, "没写就是开");
         let c = save(&d, &Patch { history_budget: Some(8000), image_autostart: Some(false), judge: Some(false), ..Default::default() }).unwrap();
         assert!(!c.judge);
         assert_eq!((c.history_budget, c.models.len(), c.api_key.as_str()), (8000, 1, "k"));
@@ -308,6 +333,19 @@ mod tests {
         let top = file.split("\n[").next().unwrap();
         assert!(file.contains("[[models]]") && !top.contains("base_url") && !top.contains("api_key"), "{file}");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn thinking_can_be_overridden_for_one_turn() {
+        let blank = || toml::from_str::<Config>("").unwrap();
+        let mut c = blank();
+        c.extra = toml::from_str("temperature = 0.7\nchat_template_kwargs = { enable_thinking = false, other = 1 }").unwrap();
+        let on = c.clone().with_thinking(Some(true));
+        assert_eq!(on.extra["chat_template_kwargs"]["enable_thinking"].as_bool(), Some(true));
+        assert_eq!((on.extra["chat_template_kwargs"]["other"].as_integer(), on.extra["temperature"].as_float()), (Some(1), Some(0.7)), "别的参数不动");
+        assert_eq!(c.clone().with_thinking(None).extra, c.extra);
+        // 配置里没写过的也能加上
+        assert_eq!(blank().with_thinking(Some(false)).extra["chat_template_kwargs"]["enable_thinking"].as_bool(), Some(false));
     }
 
     #[test]

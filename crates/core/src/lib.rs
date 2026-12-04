@@ -13,6 +13,7 @@ pub mod memory;
 pub mod role;
 pub mod skill;
 pub mod subagent;
+pub mod suggest;
 pub mod tool;
 
 #[derive(thiserror::Error, Debug)]

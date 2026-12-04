@@ -186,7 +186,7 @@ mod tests {
     use serde_json::json;
 
     fn msg(id: i64, sender: &str, content: &str) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![] }
+        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![], thinking: String::new() }
     }
 
     #[test]

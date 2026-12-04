@@ -515,3 +515,50 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .plan li.done { color: var(--mute); text-decoration: line-through; }
 .plan li.done i { background: var(--ink); box-shadow: none; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* 窗口窄的时候顶栏放不下：侧栏按钮只留图标，再窄就不显示“主线对话” */
+@media (max-width: 1100px) { .toggle { padding: 0 13px; } .toggle span { display: none; } }
+@media (max-width: 900px) { .bar .sub { display: none; } }
+
+/* ---- 模型选择和思考开关：一个胶囊里的两段 */
+.model-group { display: inline-flex; align-items: center; border-radius: 99px; background: rgba(13,13,13,.08); }
+.model-group .model-pick { background-color: transparent; }
+.model-group .model-pick:hover { background-color: rgba(13,13,13,.06); }
+.think { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 10px 0 12px; border: 0; border-left: 1px solid var(--line); border-radius: 0 99px 99px 0; background: none; color: var(--mute); font: 500 12px "IBM Plex Sans", "Noto Sans SC", sans-serif; white-space: nowrap; }
+/* 小滑块：关着在左边，开着滑到右边变红 */
+.think i { position: relative; width: 26px; height: 16px; border-radius: 99px; background: rgba(13,13,13,.22); transition: background .2s; }
+.think i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--white); transition: transform .2s var(--ease); }
+.think[aria-checked="true"] { color: var(--ink); }
+.think[aria-checked="true"] i { background: var(--red); }
+.think[aria-checked="true"] i::after { transform: translateX(10px); }
+.think:hover:not(:disabled) { background: rgba(13,13,13,.06); }
+.think:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.think:disabled { opacity: .5; cursor: default; }
+
+/* ---- 等她回复时的三个点，和思考过程 */
+.msg.her.typing { display: inline-flex; align-items: center; gap: 5px; padding: 14px 16px; }
+.msg.her.typing > * + * { margin-top: 0; }
+.typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--mute); animation: typing 1.1s infinite ease-in-out; }
+.typing i:nth-child(2) { animation-delay: .15s; }
+.typing i:nth-child(3) { animation-delay: .3s; }
+@keyframes typing { 0%, 60%, 100% { transform: translateY(0); opacity: .35; } 30% { transform: translateY(-4px); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .typing i { animation: none; opacity: .6; } }
+.thought { align-self: flex-start; flex: none; max-width: 80%; margin-left: 4px; font-size: 12px; color: var(--mute); }
+.thought summary { display: inline-flex; align-items: center; min-height: 26px; cursor: pointer; list-style: none; font: 11px var(--mono); letter-spacing: .08em; text-decoration: underline dotted; text-underline-offset: 4px; }
+.thought summary::-webkit-details-marker { display: none; }
+.thought summary:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.thought > div { max-height: 180px; overflow-y: auto; margin-top: 4px; padding: 8px 12px; border-left: 2px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; scrollbar-width: thin; }
+
+/* ---- 输入框可以换行：一行时还是胶囊，多行时变成圆角矩形 */
+#composer { align-items: flex-end; border-radius: 27px; }
+#composer label { align-self: flex-end; line-height: 44px; }
+#composer textarea { flex: 1; min-width: 0; max-height: 132px; margin: 0; padding: 11px 0; border: 0; outline: 0; resize: none; background: none; font: inherit; font-size: 15px; line-height: 22px; overflow-y: auto; scrollbar-width: thin; }
+
+/* ---- 后台正在做的事：输入框上方的一条，一直看得到 */
+.jobs { display: grid; gap: 4px; list-style: none; margin: 0 14px 8px; padding: 8px 14px; border-radius: 16px; background: var(--ink); color: var(--lit); font-size: 12px; animation: rise .35s var(--ease) both; }
+.jobs li { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.jobs i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); animation: pulse .9s infinite; }
+.jobs b { flex: none; font-weight: 500; }
+.jobs span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }
+.jobs time { flex: none; font: 11px var(--mono); opacity: .7; }
+@media (prefers-reduced-motion: reduce) { .jobs i { animation: none; } }

@@ -272,6 +272,9 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
                       <button type="button" onClick={() => setReveal(!reveal)}>{reveal ? "隐藏" : "显示"}</button>
                     </div>
                   </div>
+                  <Row title="可以开关思考" note="本地的思考型模型打开它。对话里选中它时，模型下拉旁边会多一个「思考」开关；关着时直接回复，快很多">
+                    <Switch on={!!m.thinking} label="可以开关思考" onChange={(on) => edit(i, { thinking: on })} />
+                  </Row>
                   <div className="model-acts">
                     <span className="test-out">
                       {test.state !== "idle" && (
@@ -332,6 +335,9 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
 
       <Row title="底线判定" note="每句回复之后检查有没有越过角色的底线，越线的那句不再发给模型；同时判断情绪，反映到立绘上。每轮多一次模型调用">
         <Switch on={cfg.judge} label="底线判定" onChange={(on) => save({ judge: on })} />
+      </Row>
+      <Row title="猜你下一句" note="每句回复之后猜你接下来想说什么，显示在输入框里，按 Tab 填进去。每轮多一次模型调用">
+        <Switch on={cfg.suggest} label="猜你下一句" onChange={(on) => save({ suggest: on })} />
       </Row>
 
       <header style={{ marginTop: 26 }}>

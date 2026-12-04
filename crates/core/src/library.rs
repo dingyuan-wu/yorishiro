@@ -116,7 +116,7 @@ mod tests {
         let path = save_upload(&home, "data:image/jpeg;base64,YWJj", 0).unwrap();
         assert!(path.ends_with("-0.jpg") && std::fs::read(&path).unwrap() == b"abc");
         assert!(save_upload(&home, "data:image/gif;base64,YWJj", 0).is_err() && save_upload(&home, "data:text/plain;base64,YWJj", 0).is_err());
-        let sent = Message { id: 9, sender: "user".into(), content: String::new(), in_context: true, created_at: 25, tools: vec![], images: vec![path.clone()] };
+        let sent = Message { id: 9, sender: "user".into(), content: String::new(), in_context: true, created_at: 25, tools: vec![], images: vec![path.clone()], thinking: String::new() };
         let got: Vec<_> = items(&calls, &[sent]).into_iter().map(|i| (i.title, i.message_id)).collect();
         assert_eq!(got[..3], [("周报.md".to_string(), 4), ("雨里的 黑猫".to_string(), 3), ("你发的图片".to_string(), 9)]);
         std::fs::remove_dir_all(home).unwrap();

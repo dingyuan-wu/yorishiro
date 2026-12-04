@@ -51,6 +51,9 @@ CREATE TABLE summary(
 ", "
 -- 用户随消息发来的图片：本机路径，一行一个
 ALTER TABLE message ADD COLUMN images TEXT NOT NULL DEFAULT '';
+", "
+-- 这条回复的思考过程。只给人看，不发给模型
+ALTER TABLE message ADD COLUMN thinking TEXT NOT NULL DEFAULT '';
 "];
 
 /// 一次工具调用的记录
@@ -75,6 +78,8 @@ pub struct Message {
     pub tools: Vec<ToolRecord>,
     /// 用户随这条消息发来的图片的路径
     pub images: Vec<String>,
+    /// 这条回复的思考过程。只给人看，不发给模型
+    pub thinking: String,
 }
 
 pub struct Db(Connection);
@@ -110,7 +115,7 @@ impl Db {
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
         Ok(self.0.query_row(
             "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
-             RETURNING id, sender, content, in_context, created_at, images",
+             RETURNING id, sender, content, in_context, created_at, images, thinking",
             params![thread, sender, content],
             row,
         )?)
@@ -127,7 +132,7 @@ impl Db {
 
     pub fn history(&self, thread: i64) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, sender, content, in_context, created_at, images
+            "SELECT id, sender, content, in_context, created_at, images, thinking
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
@@ -161,6 +166,12 @@ impl Db {
              ON CONFLICT(thread_id) DO UPDATE SET upto = ?2, content = ?3, updated_at = unixepoch()",
             params![thread, upto, content],
         )?;
+        Ok(())
+    }
+
+    /// 记下一条回复的思考过程。
+    pub fn set_thinking(&self, id: i64, thinking: &str) -> Result<()> {
+        self.0.execute("UPDATE message SET thinking = ?2 WHERE id = ?1", params![id, thinking])?;
         Ok(())
     }
 
@@ -209,6 +220,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         created_at: r.get(4)?,
         tools: vec![],
         images: r.get::<_, String>(5)?.lines().map(Into::into).collect(),
+        thinking: r.get(6)?,
     })
 }
 
@@ -255,6 +267,8 @@ mod tests {
         db.set_images(h[0].id, &["/a/1.png".into(), "/a/2.jpg".into()]).unwrap();
         assert_eq!(db.history(a).unwrap()[0].images, ["/a/1.png", "/a/2.jpg"]);
         assert_eq!(db.message_count().unwrap(), 2);
+        db.set_thinking(h[1].id, "先想一下").unwrap();
+        assert_eq!(db.history(a).unwrap()[1].thinking, "先想一下");
         assert!(db.append(a, "system", "x").is_err(), "sender 受约束");
 
         db.set_in_context(h[1].id, false).unwrap();

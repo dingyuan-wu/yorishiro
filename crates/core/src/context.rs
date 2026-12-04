@@ -60,10 +60,12 @@ impl Serialize for ToolCall {
     }
 }
 
-// ponytail: 按字符数估算，中文大约 1 字 1 token，英文会高估（偏保守）。
-// 要精确时改用服务端返回的 usage 校准。
+/// 估算 token 数：中日韩文字和全角标点一个算一个，其余（英文、数字、符号、空白）四个字符算一个。
+/// 用本地 Qwen 的分词器量过：英文的工具说明 3263 个字符是 839 个 token，中英混排的人设 4744 个字符是 1384 个。
+// ponytail: 不同模型的分词器有出入，这个只求量级对；要精确时改用服务端返回的 usage 校准
 pub fn estimate_tokens(s: &str) -> usize {
-    s.chars().count()
+    let wide = s.chars().filter(|&c| c as u32 >= 0x2E80).count();
+    wide + (s.chars().count() - wide).div_ceil(4)
 }
 
 /// 本地时间，如 `2026-12-03 21:30 Thu`。
@@ -278,6 +280,7 @@ mod tests {
             created_at: 0,
             tools: vec![],
             images: vec![],
+            thinking: String::new(),
         }
     }
 
@@ -360,6 +363,14 @@ mod tests {
         assert!(note.chars().count() < 1200, "结果只带开头");
         // 没用过工具、没有清单：末尾什么都不加
         assert_eq!(assemble("p", &h[2..], 10_000, &Extras::default()).len(), 2);
+    }
+
+    #[test]
+    fn estimates_chinese_and_english_differently() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("早上好。"), 4, "中文和全角标点一个算一个");
+        assert_eq!(estimate_tokens("Open a web page"), 4, "英文四个字符算一个，向上取整");
+        assert_eq!(estimate_tokens("读 a.md"), 1 + 2);
     }
 
     #[test]

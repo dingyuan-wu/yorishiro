@@ -13,6 +13,8 @@ use std::time::Duration;
 #[derive(Debug, PartialEq)]
 enum Event {
     Text(String),
+    /// 思考过程的一段（会思考的模型在正文之前给出）
+    Thinking(String),
     /// 工具调用的一个分片：第几个调用，以及这一片带来的 id / 名字 / 参数片段
     Tool { index: usize, id: String, name: String, args: String },
     Done,
@@ -22,6 +24,8 @@ enum Event {
 #[derive(Debug, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
+    /// 思考过程。只给人看，不会再发回给模型
+    pub thinking: String,
     pub tool_calls: Vec<ToolCall>,
     /// 被取消：`text` 是已收到的部分，`tool_calls` 不可信（参数可能只到一半）
     pub cancelled: bool,
@@ -47,6 +51,10 @@ fn parse_line(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<Value>(data) else { return vec![] };
     let delta = &v["choices"][0]["delta"];
     let mut out = vec![];
+    // 各家的字段名不一样：oMLX / vLLM / DeepSeek 用 reasoning_content，有的用 reasoning
+    if let Some(text) = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|t| !t.is_empty()) {
+        out.push(Event::Thinking(text.into()));
+    }
     if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
         out.push(Event::Text(text.into()));
     }
@@ -134,15 +142,31 @@ fn wire(messages: &[ChatMessage]) -> Value {
     out
 }
 
-/// 调一次模型。每收到一段文字调一次 `on_delta`。
+/// 模型流式给出的一段
+pub enum Piece<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+}
+
+/// 调一次模型，只关心正文。每收到一段文字调一次 `on_delta`。
+pub async fn stream(cfg: &Config, messages: &[ChatMessage], tools: &[Value], cancel: impl Future<Output = ()>, mut on_delta: impl FnMut(&str)) -> Result<Reply> {
+    stream_pieces(cfg, messages, tools, cancel, |p| {
+        if let Piece::Text(t) = p {
+            on_delta(t)
+        }
+    })
+    .await
+}
+
+/// 调一次模型。每收到一段正文或思考调一次 `on_piece`。
 /// `tools` 是给模型看的工具定义（OpenAI 的 function 格式），为空就不带。
 /// `cancel` 完成即停止。不需要取消时传 `std::future::pending()`。
-pub async fn stream(
+pub async fn stream_pieces(
     cfg: &Config,
     messages: &[ChatMessage],
     tools: &[Value],
     cancel: impl Future<Output = ()>,
-    mut on_delta: impl FnMut(&str),
+    mut on_piece: impl FnMut(Piece),
 ) -> Result<Reply> {
     let mut body = json!({"model": cfg.model, "messages": wire(messages), "stream": true});
     if !tools.is_empty() {
@@ -182,8 +206,15 @@ pub async fn stream(
                     // 会思考的模型常在正文前留几个空行，开头的空白一律不要
                     let t = if reply.text.is_empty() { t.trim_start() } else { t.as_str() };
                     if !t.is_empty() {
-                        on_delta(t);
+                        on_piece(Piece::Text(t));
                         reply.text.push_str(t);
+                    }
+                }
+                Event::Thinking(t) => {
+                    let t = if reply.thinking.is_empty() { t.trim_start() } else { t.as_str() };
+                    if !t.is_empty() {
+                        on_piece(Piece::Thinking(t));
+                        reply.thinking.push_str(t);
                     }
                 }
                 Event::Tool { index, id, name, args } => merge(&mut reply.tool_calls, index, id, name, args),
@@ -378,5 +409,25 @@ pub(crate) mod tests {
         assert_eq!(v[1]["content"], json!([{"type": "text", "text": "看这张"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,YWJj"}}]), "读不到的那张跳过");
         assert_eq!(v[2]["content"].as_array().unwrap().len(), 1, "只有图没有字");
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn thinking_is_streamed_apart_from_the_text() {
+        let (url, _rx) = fake_server(vec![vec![json!({"reasoning_content": "\n用户问"}), json!({"reasoning": "一加一。"}), json!({"content": "\n\n二。"})]], false);
+        let mut seen = vec![];
+        let reply = block_on(stream_pieces(&cfg(&url), &[ChatMessage::new("user", "1+1")], &[], std::future::pending(), |p| {
+            seen.push(match p {
+                Piece::Thinking(t) => format!("想:{t}"),
+                Piece::Text(t) => format!("说:{t}"),
+            })
+        }))
+        .unwrap();
+        assert_eq!(seen, ["想:用户问", "想:一加一。", "说:二。"]);
+        assert_eq!((reply.thinking.as_str(), reply.text.as_str()), ("用户问一加一。", "二。"));
+        // 只要正文的调用方不受影响
+        let (url, _rx) = fake_server(vec![vec![json!({"reasoning_content": "想"}), json!({"content": "二。"})]], false);
+        let mut said = String::new();
+        block_on(stream(&cfg(&url), &[ChatMessage::new("user", "1+1")], &[], std::future::pending(), |t| said.push_str(t))).unwrap();
+        assert_eq!(said, "二。");
     }
 }

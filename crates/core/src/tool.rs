@@ -174,7 +174,9 @@ impl<'a, A: Approver> Tools<'a, A> {
             "(What you can actually do, through your tools and nothing else: remember things about the user; {files} {shell} \
              {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper. \
              You have no calendar or reminders, no messages, email or phone, no payments or orders, and nothing in the physical world. \
-             Never say you will do or have done something you have no tool for: say plainly that you cannot, and offer what you can do instead.)"
+             Never say you will do or have done something you have no tool for: say plainly that you cannot. This is about real tasks and errands only; how you express closeness in conversation is up to your character. \
+             But a picture, a file, a search result or a saved memory exists only if you called the tool for it in this very reply: describing it, or writing it as a gesture in parentheses, does not make it happen. \
+             When the user asks for a picture or photo of anything, including of you or of the two of you, call generate_image; never answer as if it were already drawn. This list is only so you know your limits: do not bring up tasks or offer help unless the user asks for something.)"
         )
     }
 
@@ -293,7 +295,7 @@ impl<'a, A: Approver> Tools<'a, A> {
         });
         out.push(Spec {
             name: "generate_image",
-            description: "Draw a picture with the local image model. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
+            description: "Draw a picture with the local image model. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
             parameters: json!({"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "What to draw, written in English, with concrete visual detail."},
                 "size": {"type": "string", "description": "Optional. WIDTHxHEIGHT, for example 1024x1024 (default), 832x1216 for portrait, 1216x832 for landscape."}

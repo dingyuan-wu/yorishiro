@@ -14,7 +14,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, library, llm, memory, role, skill, subagent};
+use yorishiro_core::{config, context, judge, library, llm, memory, role, skill, subagent, suggest};
 
 struct App {
     dir: PathBuf,
@@ -34,6 +34,8 @@ struct App {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum StreamEvent {
     Delta { text: String },
+    /// 思考过程的一段
+    Thinking { text: String },
     /// 工具调用的进度。status：start / ok / error / cancelled
     Tool { name: String, status: String, args: Option<String> },
     /// 工具产出的图片（PNG 的 base64），生成完立刻显示
@@ -133,6 +135,15 @@ impl Approver for Ask<'_> {
         }
         decision
     }
+}
+
+/// 猜的用户下一句，作为全局事件 `suggested` 发给界面
+#[derive(Clone, Serialize)]
+struct Suggested {
+    role: String,
+    /// 接在哪条回复后面。界面上最新的回复不是它时，这条提示已经过时了
+    after: i64,
+    text: String,
 }
 
 /// 回复之后的检查结果，作为全局事件 `judged` 发给界面
@@ -287,7 +298,7 @@ async fn compact(app: State<'_, App>, role: String) -> Result<usize, String> {
 /// 下一次发给模型的上下文由哪几部分组成、各有多大
 #[derive(Serialize)]
 struct ContextUsage {
-    /// （名字，大小），大小按字符数估算，和历史预算是同一个算法
+    /// （名字，大小），大小是估算的 token 数，和历史预算是同一个算法
     parts: Vec<(&'static str, usize)>,
     /// 这一轮历史原文的上限：配置的预算，总量快到上限时会更小
     budget: usize,
@@ -462,11 +473,18 @@ async fn send(
     model: Option<String>,
     // 随这句话发来的图片，`data:image/...;base64,` 形式
     images: Vec<String>,
+    // 选模型时选没选「思考」。只对标了可以开关思考的模型有效，别的模型忽略
+    thinking: Option<bool>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let persona = role::persona(&app.dir, &role).map_err(err)?;
     let role = &persona.role;
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
+    // 模型没标可以开关思考，就一个字都不多发
+    let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
+    // 后台的几件事（判定、摘要、猜下一句）不需要推理：主模型能关思考就关掉，快很多
+    let quick = cfg.clone().with_thinking(switchable.then_some(false));
+    let cfg = cfg.with_thinking(thinking.filter(|_| switchable));
 
     // 锁只在同步段内持有，不跨 await
     let (thread, messages, job) = {
@@ -501,6 +519,7 @@ async fn send(
         |event| {
             let _ = match event {
                 agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
+                agent::Event::Thinking(t) => on_event.send(StreamEvent::Thinking { text: t.into() }),
                 agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into(), args: None }),
                 agent::Event::ToolEnd { record, image } => {
                     if let Some(image) = image {
@@ -525,13 +544,17 @@ async fn send(
         let mut message = db.append(thread, "assistant", &outcome.text).map_err(err)?;
         db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
         message.tools = outcome.calls;
+        if !outcome.thinking.is_empty() {
+            db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
+            message.thinking = outcome.thinking;
+        }
         message
     };
     let (id, reply) = (message.id, message.content.clone());
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
 
     // 回复已经交出去了，下面两件事放到后台，不让用户等。有办事模型就用它，通常比本地小模型稳
-    let helper = cfg.worker().unwrap_or_else(|| cfg.clone());
+    let helper = cfg.worker().unwrap_or(quick);
     if let Some(job) = job.filter(|_| !app.consolidating.swap(true, Ordering::SeqCst)) {
         let (handle, helper, name) = (handle.clone(), helper.clone(), role.name.clone());
         tauri::async_runtime::spawn(async move {
@@ -542,6 +565,18 @@ async fn send(
                 let _ = memory::apply(&db, &job, &summary);
             }
             app.consolidating.store(false, Ordering::SeqCst);
+        });
+    }
+    if cfg.suggest {
+        let (handle, helper, slug, name) = (handle.clone(), helper.clone(), role.slug.clone(), role.name.clone());
+        let history = app.db.lock().map_err(err)?.history(thread).map_err(err)?;
+        tauri::async_runtime::spawn(async move {
+            // 猜不出来、调用失败都当作没有提示
+            if let Ok(text) = suggest::suggest(&helper, &name, &history).await {
+                if !text.is_empty() {
+                    let _ = handle.emit("suggested", Suggested { role: slug, after: id, text });
+                }
+            }
         });
     }
     if cfg.judge {

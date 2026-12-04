@@ -50,6 +50,8 @@ export interface Message {
   tools: ToolRecord[];
   /** 用户随这条消息发来的图片：本机路径；刚发出、还没重新读历史时是 data URL */
   images: string[];
+  /** 这条回复的思考过程，没有就是空串 */
+  thinking: string;
 }
 
 /** 一个可用的模型 */
@@ -62,6 +64,8 @@ export interface Model {
   api_key: string;
   /** 原样并进请求体的额外参数，只能在 config.toml 里改；界面上保存时原样带回去 */
   extra?: Record<string, unknown>;
+  /** 这个模型的思考能不能开关。能的话对话里选中它时旁边多一个「思考」开关 */
+  thinking?: boolean;
 }
 
 export interface Config {
@@ -73,6 +77,8 @@ export interface Config {
   context_limit: number;
   /** 回复之后检查底线和情绪 */
   judge: boolean;
+  /** 回复之后猜用户下一句，显示在输入框里 */
+  suggest: boolean;
   image: { url: string; command: string[]; autostart: boolean };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
@@ -93,6 +99,7 @@ export interface ConfigPatch {
   history_budget?: number;
   context_limit?: number;
   judge?: boolean;
+  suggest?: boolean;
   image_url?: string;
   image_autostart?: boolean;
   agent_model?: string;
@@ -153,6 +160,8 @@ export interface LibraryItem {
 
 export type StreamEvent =
   | { type: "delta"; text: string }
+  /** 思考过程的一段 */
+  | { type: "thinking"; text: string }
   /** 工具调用的进度 */
   | { type: "tool"; name: string; status: "start" | "ok" | "error" | "cancelled"; args: string | null }
   /** 工具刚产出的图片，PNG 的 base64 */
@@ -206,6 +215,8 @@ export const api = {
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
   cancel: () => invoke<void>("cancel"),
   /** 订阅回复之后的检查结果；返回取消订阅的函数 */
+  /** 猜的用户下一句。after 是它接在哪条回复后面 */
+  onSuggested: (fn: (s: { role: string; after: number; text: string }) => void) => listen<{ role: string; after: number; text: string }>("suggested", (e) => fn(e.payload)),
   onJudged: (fn: (j: Judged) => void) => listen<Judged>("judged", (e) => fn(e.payload)),
   /** 把一张 PNG 存成角色的立绘 */
   setAvatar: (slug: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, png: Array.from(png) }),
@@ -228,9 +239,10 @@ export const api = {
   contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),
   history: (role: string) => invoke<Message[]>("history", { role }),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
-  send(role: string, text: string, model: string | undefined, images: string[], onEvent: (e: StreamEvent) => void) {
+  /** thinking：思考开关的状态。只对标了可以开关思考的模型传，别的模型不传 */
+  send(role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("send", { role, text, model, images, onEvent: channel });
+    return invoke<void>("send", { role, text, model, images, thinking, onEvent: channel });
   },
 };

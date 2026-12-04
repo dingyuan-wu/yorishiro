@@ -15,6 +15,7 @@ const TOOL_NAMES: Record<string, string> = {
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 /** 一句话最多带几张图，和后端的上限一致 */
 const MAX_PASTED = 4;
+const jobLabel = (j: { kind: string }) => (j.kind === "image" ? "后台画图" : "帮手");
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
 
 const day = (unix: number) =>
@@ -43,6 +44,9 @@ export default function App() {
   /** 正在执行的工具；生成中刚画出来的图 */
   const [activity, setActivity] = useState<string>();
   const [liveImages, setLiveImages] = useState<string[]>([]);
+  /** 正在生成的这一轮的思考过程；waiting 表示发出去了、还在等模型给出下一段东西 */
+  const [liveThinking, setLiveThinking] = useState("");
+  const [waiting, setWaiting] = useState(false);
   /** 这一轮里出现过的确认卡片；decision 有值表示已经回应 */
   /** 这次运行里判出越线的回复，以及越的是哪几条 */
   const [flags, setFlags] = useState<Record<number, string[]>>({});
@@ -61,24 +65,49 @@ export default function App() {
   /** 下一次发给模型的上下文的组成 */
   const [usage, setUsage] = useState<ContextUsage>();
   const [compacting, setCompacting] = useState(false);
+  /** 猜的下一句：接在哪条回复后面、是什么 */
+  const [suggestion, setSuggestion] = useState<{ after: number; text: string }>();
+  /** 用上下键翻看以前发过的话：翻到第几条（0 是最近一条），以及翻之前框里的内容 */
+  const recall = useRef<{ at: number; draft: string }>();
   /** 还没做完的任务清单，和正在后台做的事 */
   const [plan, setPlan] = useState<string[]>([]);
-  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const [jobs, setJobs] = useState<(BackgroundJob & { since: number })[]>([]);
+  /** 每秒跳一下，让进行中的任务的用时走起来 */
+  const [, setTick] = useState(0);
   const slugRef = useRef<string>();
   slugRef.current = slug;
   /** 可用的模型名，和这次运行里选的主模型（不存盘，重开应用回到默认的） */
-  const [models, setModels] = useState<string[]>([]);
+  const [models, setModels] = useState<{ name: string; thinking: boolean }[]>([]);
   const [model, setModel] = useState<string>();
+  /** 思考开没开。开关挂在模型选择旁边，只有标了可以开关思考的模型才显示；换模型不改它。记在本机 */
+  const [think, setThinkState] = useState(() => {
+    try {
+      return localStorage.getItem("yori-think") === "1";
+    } catch {
+      return false;
+    }
+  });
+  /** 开关的状态记在本机，重开应用还在 */
+  const setThink = (on: boolean) => {
+    setThinkState(on);
+    try {
+      localStorage.setItem("yori-think", on ? "1" : "0");
+    } catch {
+      // 存不了就只在这次运行里生效
+    }
+  };
   const lastDefault = useRef<string>();
 
   const stage = useRef<HTMLDivElement>(null);
   const portrait = useRef<HTMLButtonElement>(null);
-  const input = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
   const moodRef = useRef<Mood>("idle");
   const timers = useRef<Record<string, number>>({});
   const pokes = useRef(0);
   const busy = streaming !== null;
+  // 当前模型的思考能不能开关：不能的话不管之前选过什么都不发
+  const canThink = models.some((m) => m.name === model && m.thinking);
   busyRef.current = busy;
   const current = roles.find((r) => r.slug === slug);
 
@@ -153,7 +182,7 @@ export default function App() {
       .getConfig()
       .then((c) => {
         const names = c.models.map((m) => m.name);
-        setModels(names);
+        setModels(c.models.map((m) => ({ name: m.name, thinking: !!m.thinking })));
         // 默认的主模型在设置里被改了，就跟过去；否则选着的模型还在就不动
         const changed = lastDefault.current !== c.default_model;
         lastDefault.current = c.default_model;
@@ -163,11 +192,16 @@ export default function App() {
   }, [settings]);
   useEffect(() => {
     log.current?.scrollTo(0, log.current.scrollHeight);
-  }, [messages, streaming, error, activity, liveImages, confirms, plan, jobs]);
+  }, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking, waiting]);
 
   // 后台任务：开始时挂一条进度，结束时去掉；做完后她主动说的话接到对话后面
   useEffect(() => {
-    const offJob = api.onBackground((job) => setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(job.state === "running" ? [job] : [])]));
+    const offJob = api.onBackground((job) => {
+      setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(job.state === "running" ? [{ ...job, since: Date.now() }] : [])]);
+      // 做完了提醒一声：结果随后会由她说出来；失败了也要让人知道
+      if (job.state !== "running") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
+    });
+    const offSuggested = api.onSuggested((s) => s.role === slugRef.current && setSuggestion({ after: s.after, text: s.text }));
     const offSpoke = api.onSpoke((role, message) => {
       if (role !== slugRef.current) return;
       setMessages((m) => [...m, message]);
@@ -175,9 +209,15 @@ export default function App() {
     });
     return () => {
       void offJob.then((f) => f());
+      void offSuggested.then((f) => f());
       void offSpoke.then((f) => f());
     };
   }, []);
+  useEffect(() => {
+    if (!jobs.length) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [jobs.length]);
   // 任务清单：换角色、每一轮结束后重新读（做完了的清单后端不再给）
   useEffect(() => {
     if (slug && streaming === null) api.plan(slug).then(setPlan).catch(() => {});
@@ -247,11 +287,19 @@ export default function App() {
     portrait.current?.classList.add("hit");
   }
 
+  // 输入框跟着内容长高，到上限后自己滚动
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [draft]);
+
   // 输入以 / 开头、还没打空格时，列出名字对得上的技能
   const skillHints = /^\/[a-z0-9-]*$/.test(draft) ? skills.filter((s) => s.name.startsWith(draft.slice(1))) : [];
 
   /** 粘贴板里有图片就收下，等着随下一句发出去。文字照常粘贴 */
-  function onPaste(e: ClipboardEvent<HTMLInputElement>) {
+  function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     const files = [...e.clipboardData.files].filter((f) => /^image\/(png|jpeg|webp)$/.test(f.type));
     if (!files.length) return;
     e.preventDefault();
@@ -273,21 +321,31 @@ export default function App() {
     if ((!text && !images.length) || !slug || busy) return;
     setDraft("");
     setPasted([]);
+    setSuggestion(undefined);
+    recall.current = undefined;
     setError(undefined);
     setStreaming("");
+    setLiveThinking("");
+    setWaiting(true);
     setMood("think");
     setMessages((m) => [
       ...m,
-      { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images },
+      { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "" },
     ]);
     let talking = false;
     try {
-      await api.send(slug, text, model, images, (ev) => {
+      await api.send(slug, text, model, images, canThink ? think : undefined, (ev) => {
         if (ev.type === "delta") {
           if (!talking) setMood("talk");
           talking = true;
+          setWaiting(false);
           setStreaming((s) => (s ?? "") + ev.text);
+        } else if (ev.type === "thinking") {
+          setWaiting(false);
+          setLiveThinking((t) => t + ev.text);
         } else if (ev.type === "tool") {
+          // 工具开始时有它自己的进度行；结束后又回到等模型
+          setWaiting(ev.status !== "start");
           // 办事的时候她在想，不在说
           setActivity(ev.status === "start" ? ev.name : undefined);
           // 任务清单更新了，直接显示新的
@@ -313,6 +371,8 @@ export default function App() {
       setStreaming(null);
       setActivity(undefined);
       setLiveImages([]);
+      setLiveThinking("");
+      setWaiting(false);
       setConfirms([]);
       setLibVersion((v) => v + 1);
     }
@@ -336,7 +396,11 @@ export default function App() {
     }
   }
 
+  // 以前发过的话，最近的在前，连着重复的只留一条
+  const sent = messages.filter((m) => m.sender === "user" && m.content).map((m) => m.content).reverse().filter((c, i, all) => c !== all[i - 1]);
   const lastReply = [...messages].reverse().find((m) => m.sender === "assistant")?.id;
+  // 猜的下一句只在它接着的那条回复还是最新一条、而且没在生成时才显示
+  const hint = !busy && suggestion && suggestion.after === lastReply ? suggestion.text : "";
   const title = (slug ?? "").toUpperCase();
 
   return (
@@ -415,9 +479,24 @@ export default function App() {
             </h1>
             <span className="sub"><i />主线对话</span>
             {models.length > 0 && (
-              <select className="model-pick" aria-label="主模型" title="这次对话用的主模型" value={model ?? ""} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-                {models.map((m) => <option key={m}>{m}</option>)}
-              </select>
+              // 模型和它的思考开关是一个控件：开关只在当前模型标了「可以开关思考」时出现
+              <span className="model-group">
+                <select className="model-pick" aria-label="主模型" title="这次对话用的主模型" value={model ?? ""} disabled={busy} onChange={(e) => setModel(e.target.value)}>
+                  {models.map((m) => <option key={m.name}>{m.name}</option>)}
+                </select>
+                {canThink && (
+                  <button
+                    className="think"
+                    role="switch"
+                    aria-checked={think}
+                    disabled={busy}
+                    title={think ? "思考开着：先推理再回复，慢一些" : "思考关着：直接回复"}
+                    onClick={() => setThink(!think)}
+                  >
+                    思考<i aria-hidden="true" />
+                  </button>
+                )}
+              </span>
             )}
             <span className="mini" aria-hidden="true">
               <svg viewBox="0 0 34 18">
@@ -427,7 +506,7 @@ export default function App() {
                 <g className="mm mm-poke" fill="var(--red)"><rect x="5" y="7" width="8" height="3" rx="1.5" /><rect x="21" y="7" width="8" height="3" rx="1.5" /></g>
               </svg>
             </span>
-            <button className="toggle" aria-pressed={prefs.portrait} onClick={() => setPrefs({ ...prefs, portrait: !prefs.portrait })}>
+            <button className="toggle" aria-pressed={prefs.portrait} aria-label={prefs.portrait ? "收起侧栏" : "展开侧栏"} title={prefs.portrait ? "收起侧栏" : "展开侧栏"} onClick={() => setPrefs({ ...prefs, portrait: !prefs.portrait })}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /><path className="slash" d="M4 4l16 16" />
               </svg>
@@ -455,6 +534,7 @@ export default function App() {
                   </>
                 ) : (
                   <div className={m.id === lastReply ? "turn last" : "turn"}>
+                    {m.thinking && <Thought text={m.thinking} />}
                     <div id={`m${m.id}`} className={m.in_context ? "msg her" : "msg her out"}><Rich text={m.content} /></div>
                     <Tools tools={m.tools} onZoom={setZoom} />
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
@@ -468,7 +548,11 @@ export default function App() {
                 )}
               </Fragment>
             ))}
+            {liveThinking && <Thought text={liveThinking} live />}
             {streaming && <div className="msg her"><Rich text={streaming} /></div>}
+            {waiting && !confirms.some((c) => !c.decision) && (
+              <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
+            )}
             {liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
             {confirms.map(({ id, card, decision }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
@@ -493,9 +577,6 @@ export default function App() {
               </ol>
             )}
             {activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
-            {jobs.filter((j) => j.role === slug).map((j) => (
-              <div className="tool-live" key={j.id}><i />后台{j.kind === "image" ? "画图" : "帮手在办"}：{j.title}</div>
-            ))}
             {error && <div className="err-line">{error}</div>}
           </div>
 
@@ -508,6 +589,22 @@ export default function App() {
                   </button>
                 </li>
               ))}
+            </ul>
+          )}
+          {/* 后台正在做的事：固定在输入框上方，不随对话滚走，换了角色也看得到 */}
+          {jobs.length > 0 && (
+            <ul className="jobs" role="status" aria-label="后台任务">
+              {jobs.map((j) => {
+                const sec = Math.floor((Date.now() - j.since) / 1000);
+                return (
+                  <li key={j.id}>
+                    <i aria-hidden="true" />
+                    <b>{jobLabel(j)}正在{j.kind === "image" ? "画" : "办"}</b>
+                    <span>{j.role !== slug ? `${roles.find((r) => r.slug === j.role)?.name ?? j.role} · ` : ""}{j.title}</span>
+                    <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>
+                  </li>
+                );
+              })}
             </ul>
           )}
           {pasted.length > 0 && (
@@ -524,19 +621,46 @@ export default function App() {
           )}
           <form id="composer" onSubmit={send}>
             <label htmlFor="input">TO {title}</label>
-            <input
+            <textarea
               id="input"
               ref={input}
               autoFocus
               autoComplete="off"
+              rows={1}
               value={draft}
-              placeholder={current ? `对${current.name}说点什么` : ""}
+              placeholder={hint ? `${hint}　　⇥ Tab` : current ? `对${current.name}说点什么` : ""}
               onPaste={onPaste}
               onKeyDown={(e) => {
-                // Tab 补全成第一个匹配的技能
+                // Tab 补全成第一个匹配的技能；框是空的、有猜到的下一句时，填进去
                 if (e.key === "Tab" && skillHints.length) {
                   e.preventDefault();
                   setDraft(`/${skillHints[0].name} `);
+                } else if (e.key === "Tab" && !draft && hint) {
+                  e.preventDefault();
+                  setDraft(hint);
+                }
+                // 上下键翻看以前发过的话。只在框是空的、或者正在翻（翻出来的那条还没被改过）的时候接管；
+                // 自己打了字或者改了翻出来的内容，上下键就还是移动光标
+                const el = e.currentTarget;
+                const browsing = recall.current !== undefined && draft === sent[recall.current.at];
+                if (e.key === "ArrowUp" && (browsing || (draft === "" && !el.value.slice(0, el.selectionStart).includes("\n")))) {
+                  const at = browsing ? recall.current!.at + 1 : 0;
+                  if (at < sent.length) {
+                    e.preventDefault();
+                    recall.current = { at, draft: browsing ? recall.current!.draft : draft };
+                    setDraft(sent[at]);
+                  }
+                } else if (e.key === "ArrowDown" && browsing) {
+                  e.preventDefault();
+                  const at = recall.current!.at - 1;
+                  // 翻过最近一条就回到翻之前框里的内容
+                  setDraft(at < 0 ? recall.current!.draft : sent[at]);
+                  recall.current = at < 0 ? undefined : { ...recall.current!, at };
+                }
+                // 回车发送，Shift+回车换行。输入法正在选字时的回车是确认候选，不发送
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
                 }
               }}
               onChange={(e) => {
@@ -616,6 +740,20 @@ function Context({ usage, busy, onCompact }: { usage: ContextUsage; busy: boolea
         {usage.in_window < usage.messages ? `，${usage.messages} 条里最近 ${usage.in_window} 条是原文，更早的靠摘要` : `，${usage.messages} 条都是原文`}
       </p>
     </section>
+  );
+}
+
+/** 思考过程。生成中展开着、跟着滚到最新；生成完收起来，点一下再看。 */
+function Thought({ text, live }: { text: string; live?: boolean }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (live) box.current?.scrollTo(0, box.current.scrollHeight);
+  }, [text, live]);
+  return (
+    <details className="thought" open={live || undefined}>
+      <summary>{live ? "思考中…" : "思考过程"}</summary>
+      <div ref={box}>{text}</div>
+    </details>
   );
 }
 

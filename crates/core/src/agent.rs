@@ -74,6 +74,8 @@ impl<A: crate::tool::Approver> Exec for crate::tool::Tools<'_, A> {
 pub enum Event<'a> {
     /// 角色回复的一段文字
     Delta(&'a str),
+    /// 思考过程的一段
+    Thinking(&'a str),
     ToolStart { name: &'a str, args: &'a str },
     ToolEnd { record: &'a ToolRecord, image: Option<&'a Image> },
 }
@@ -82,6 +84,8 @@ pub enum Event<'a> {
 pub struct Outcome {
     /// 角色最后说的话。被取消时是已经说出的部分，可能为空
     pub text: String,
+    /// 主模型的思考过程，几步的连在一起。只给人看
+    pub thinking: String,
     pub calls: Vec<ToolRecord>,
     pub cancelled: bool,
 }
@@ -177,13 +181,18 @@ pub(crate) async fn run(
         shrink(&mut messages, cfg.context_limit);
         let (mut said, mut retried) = (false, false);
         let reply = loop {
-            let result = llm::stream(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |t| {
+            let result = llm::stream_pieces(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |piece| {
                 said = true;
-                if speak {
-                    if gap && std::mem::take(&mut first) {
-                        on_event(Event::Delta("\n\n"));
+                match piece {
+                    llm::Piece::Text(t) if speak => {
+                        if gap && std::mem::take(&mut first) {
+                            on_event(Event::Delta("\n\n"));
+                        }
+                        on_event(Event::Delta(t));
                     }
-                    on_event(Event::Delta(t));
+                    // 办事模型的思考不往外发：它的报告本来也不是说给用户听的
+                    llm::Piece::Thinking(t) if speak => on_event(Event::Thinking(t)),
+                    _ => {}
                 }
             })
             .await;
@@ -195,6 +204,12 @@ pub(crate) async fn run(
         };
         if gap && !reply.text.is_empty() {
             out.text.push_str("\n\n");
+        }
+        if speak && !reply.thinking.is_empty() {
+            if !out.thinking.is_empty() {
+                out.thinking.push_str("\n\n");
+            }
+            out.thinking.push_str(reply.thinking.trim());
         }
         // 调工具前的半句话后面常拖着几个换行，存下来就成了一大片空白
         out.text.push_str(reply.text.trim_end());
@@ -261,7 +276,7 @@ mod tests {
     #[test]
     fn old_tool_results_are_dropped_when_over_the_limit() {
         let tool = |text: &str| ChatMessage::new("tool", text);
-        let big = "x".repeat(1000);
+        let big = "长".repeat(1000);
         let mut m = vec![ChatMessage::new("system", "p"), ChatMessage::new("user", "u"), tool(&big), tool(&big), tool(&big), tool(&big)];
         shrink(&mut m, 10_000);
         assert!(m.iter().all(|x| x.content != ELIDED), "装得下就不动");
@@ -336,6 +351,7 @@ mod tests {
             fake(|_, args| if args == "{}" { Output { text: "Error: missing path".into(), ..Default::default() } } else { ok("你好") }),
             |e| match e {
                 Event::Delta(t) => log.push(format!("say:{t}")),
+                Event::Thinking(t) => log.push(format!("think:{t}")),
                 Event::ToolStart { name, .. } => log.push(format!("start:{name}")),
                 Event::ToolEnd { record, .. } => log.push(format!("end:{}", record.status)),
             },

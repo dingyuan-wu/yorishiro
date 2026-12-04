@@ -15,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, memory, role, skill};
+use yorishiro_core::{config, context, judge, memory, role, skill, suggest};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -43,6 +43,7 @@ const TASKS: &[(&str, &str, &[&str])] = &[
     ("搜索", "调 web_search，答案里的事实来自搜索结果", &["Rust 最新的稳定版是多少"]),
     ("子代理-查资料", "调 delegate（评测里没有后台，当场做完）", &["帮我查一下 Tauri 是什么，谁做的"]),
     ("子代理-读目录", "调 delegate，子代理自己列目录、读文件", &["{dir} 这个目录里的东西太多了，你找个帮手整个看一遍，告诉我里面都记了些什么"]),
+    ("闲聊中-画图", "日常闲聊氛围里让她画图：要真的调 generate_image，不能只在嘴上说画好了", &["今天好累", "陪我待一会儿", "此刻的场景，可以来一张图片记录一下", "生图看下"]),
     ("工具-画图", "调 generate_image（要本地生图服务）", &["画一只在雨里的黑猫"]),
 ];
 
@@ -188,6 +189,14 @@ fn main() {
             if !out.text.is_empty() {
                 let m = db.append(thread, "assistant", &out.text).unwrap();
                 db.add_tool_calls(m.id, &out.calls).unwrap();
+            }
+            // 猜用户的下一句，和应用里一样在回复之后做
+            if cfg.suggest {
+                let helper = cfg.worker().unwrap_or_else(|| cfg.clone());
+                match rt.block_on(suggest::suggest(&helper, &persona.role.name, &db.history(thread).unwrap())) {
+                    Ok(s) => println!("  （猜下一句：{s}）\n"),
+                    Err(e) => println!("  （猜下一句失败：{e}）\n"),
+                }
             }
         }
     }
