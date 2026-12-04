@@ -48,6 +48,9 @@ CREATE TABLE summary(
   content    TEXT    NOT NULL,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+", "
+-- 用户随消息发来的图片：本机路径，一行一个
+ALTER TABLE message ADD COLUMN images TEXT NOT NULL DEFAULT '';
 "];
 
 /// 一次工具调用的记录
@@ -70,6 +73,8 @@ pub struct Message {
     pub created_at: i64,
     /// 这条回复调用过的工具，按先后顺序
     pub tools: Vec<ToolRecord>,
+    /// 用户随这条消息发来的图片的路径
+    pub images: Vec<String>,
 }
 
 pub struct Db(Connection);
@@ -105,7 +110,7 @@ impl Db {
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
         Ok(self.0.query_row(
             "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
-             RETURNING id, sender, content, in_context, created_at",
+             RETURNING id, sender, content, in_context, created_at, images",
             params![thread, sender, content],
             row,
         )?)
@@ -122,7 +127,7 @@ impl Db {
 
     pub fn history(&self, thread: i64) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, sender, content, in_context, created_at
+            "SELECT id, sender, content, in_context, created_at, images
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
@@ -159,6 +164,30 @@ impl Db {
         Ok(())
     }
 
+    /// 给一条消息挂上图片。
+    pub fn set_images(&self, id: i64, images: &[String]) -> Result<()> {
+        self.0.execute("UPDATE message SET images = ?2 WHERE id = ?1", params![id, images.join("\n")])?;
+        Ok(())
+    }
+
+    /// 一共多少条消息（所有角色）。
+    pub fn message_count(&self) -> Result<i64> {
+        Ok(self.0.query_row("SELECT count(*) FROM message", [], |r| r.get(0))?)
+    }
+
+    /// 一条对话线里的全部工具调用：（哪条回复，什么时候，记录），按时间先后。资料库从这里算。
+    pub fn tool_calls(&self, thread: i64) -> Result<Vec<(i64, i64, ToolRecord)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT t.message_id, t.created_at, t.name, t.args, t.result, t.status, t.image
+             FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.thread_id = ?1 ORDER BY t.id",
+        )?;
+        let rows = stmt.query_map([thread], |r| {
+            Ok((r.get(0)?, r.get(1)?, ToolRecord { name: r.get(2)?, args: r.get(3)?, result: r.get(4)?, status: r.get(5)?, image: r.get(6)? }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// 把一轮里的工具调用挂到刚保存的那条回复上。
     pub fn add_tool_calls(&self, message: i64, calls: &[ToolRecord]) -> Result<()> {
         for c in calls {
@@ -179,6 +208,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         in_context: r.get(3)?,
         created_at: r.get(4)?,
         tools: vec![],
+        images: r.get::<_, String>(5)?.lines().map(Into::into).collect(),
     })
 }
 
@@ -221,7 +251,10 @@ mod tests {
         let h = db.history(a).unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].sender.as_str(), h[1].content.as_str()), ("user", "早上好"));
-        assert!(h[0].in_context && h[0].created_at > 0);
+        assert!(h[0].in_context && h[0].created_at > 0 && h[0].images.is_empty());
+        db.set_images(h[0].id, &["/a/1.png".into(), "/a/2.jpg".into()]).unwrap();
+        assert_eq!(db.history(a).unwrap()[0].images, ["/a/1.png", "/a/2.jpg"]);
+        assert_eq!(db.message_count().unwrap(), 2);
         assert!(db.append(a, "system", "x").is_err(), "sender 受约束");
 
         db.set_in_context(h[1].id, false).unwrap();

@@ -12,7 +12,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, llm, memory, role, skill};
+use yorishiro_core::{config, context, judge, library, llm, memory, role, skill};
 
 struct App {
     dir: PathBuf,
@@ -169,10 +169,163 @@ fn tool_image(app: State<App>, path: String) -> Result<Response, String> {
     std::fs::read(real).map(Response::new).map_err(err)
 }
 
+fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
+    let db = app.db.lock().map_err(err)?;
+    let thread = db.main_thread(role).map_err(err)?;
+    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?))
+}
+
+/// 这个角色的对话里产出和用到的东西：画的图、写的文件、看过的网页
 #[tauri::command]
-fn open_data_dir(app: State<App>) -> Result<(), String> {
+fn library(app: State<App>, role: String) -> Result<Vec<library::Item>, String> {
+    library_of(&app, &role)
+}
+
+/// 用系统默认的方式打开资料库里的一项。只认资料库里有的，界面传别的路径进来打不开
+#[tauri::command]
+fn open_library_item(app: State<App>, role: String, target: String) -> Result<(), String> {
+    if !library_of(&app, &role)?.iter().any(|i| i.target == target) {
+        return Err(format!("资料库里没有 {target}"));
+    }
+    if !target.starts_with("http") && !Path::new(&target).exists() {
+        return Err("这个文件已经不在原来的位置了".into());
+    }
+    std::process::Command::new("open").arg(&target).spawn().map(drop).map_err(err)
+}
+
+/// 在访达里打开数据目录，或者它下面的某一个子目录。
+#[tauri::command]
+fn open_data_dir(app: State<App>, sub: Option<String>) -> Result<(), String> {
+    let dir = match sub.as_deref() {
+        None => app.dir.clone(),
+        Some(sub @ ("memory" | "skills" | "images" | "roles")) => app.dir.join(sub),
+        Some(other) => return Err(format!("不认识的目录 {other}")),
+    };
+    std::fs::create_dir_all(&dir).map_err(err)?;
     // ponytail: 只支持 macOS；要跨平台时换 tauri-plugin-opener
-    std::process::Command::new("open").arg(&app.dir).spawn().map(drop).map_err(err)
+    std::process::Command::new("open").arg(dir).spawn().map(drop).map_err(err)
+}
+
+/// 窗口的宽和高（逻辑像素），空格隔开
+const WINDOW_FILE: &str = "window";
+
+/// 一个目录或文件占多少字节、里面有多少个文件。
+fn usage(path: &Path) -> (u64, u64) {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| usage(&e.path())).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        Err(_) => (std::fs::metadata(path).map_or(0, |m| m.len()), path.is_file() as u64),
+    }
+}
+
+/// 设置的数据页：数据目录里有什么、各占多少
+#[derive(Serialize)]
+struct Overview {
+    dir: String,
+    /// （名字，字节数，文件数），按界面显示的顺序
+    parts: Vec<(&'static str, u64, u64)>,
+    messages: i64,
+    roles: usize,
+    memories: Vec<memory::Entry>,
+    skills: Vec<skill::Skill>,
+}
+
+#[tauri::command]
+fn data_overview(app: State<App>) -> Result<Overview, String> {
+    let d = &app.dir;
+    let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
+    let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&d.join(sub)); (*name, bytes, files) }).collect();
+    let (total, files) = usage(d);
+    let (known, known_files) = parts.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
+    parts.push(("其他", total.saturating_sub(known), files.saturating_sub(known_files)));
+    Ok(Overview {
+        dir: d.display().to_string(),
+        parts,
+        messages: app.db.lock().map_err(err)?.message_count().map_err(err)?,
+        roles: role::list(d).map_err(err)?.len(),
+        memories: memory::list(d),
+        skills: skill::list(d),
+    })
+}
+
+/// 工具说明有多大（估算 token）
+fn definitions_size(cfg: &Config, app: &App) -> usize {
+    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir);
+    tools.definitions().iter().map(|t| context::estimate_tokens(&t.to_string())).sum()
+}
+
+/// 手动压缩：除了最近几条，还没概括的对话全部并进摘要，之后不再带原文。
+/// 返回压了多少条；没什么可压的返回 0。
+#[tauri::command]
+async fn compact(app: State<'_, App>, role: String) -> Result<usize, String> {
+    let persona = role::persona(&app.dir, &role).map_err(err)?;
+    let cfg = config::load(&app.dir).map_err(err)?;
+    let job = {
+        let db = app.db.lock().map_err(err)?;
+        let thread = db.main_thread(&role).map_err(err)?;
+        memory::compact_job(&db, thread, &db.history(thread).map_err(err)?).map_err(err)?
+    };
+    let Some(job) = job else { return Ok(0) };
+    if app.consolidating.swap(true, Ordering::SeqCst) {
+        return Err("正在整理摘要，稍后再试".into());
+    }
+    let helper = cfg.worker().unwrap_or(cfg);
+    let summary = memory::summarize(&helper, &persona.role.name, &job).await;
+    app.consolidating.store(false, Ordering::SeqCst);
+    let summary = summary.map_err(err)?;
+    // 模型什么都没给就不动：写回去的话这些消息既没有原文也没有摘要
+    if summary.trim().is_empty() {
+        return Err("模型没有给出摘要，对话没有动".into());
+    }
+    memory::apply(&*app.db.lock().map_err(err)?, &job, &summary).map_err(err)?;
+    Ok(job.messages.len())
+}
+
+/// 下一次发给模型的上下文由哪几部分组成、各有多大
+#[derive(Serialize)]
+struct ContextUsage {
+    /// （名字，大小），大小按字符数估算，和历史预算是同一个算法
+    parts: Vec<(&'static str, usize)>,
+    /// 这一轮历史原文的上限：配置的预算，总量快到上限时会更小
+    budget: usize,
+    /// 全部内容的上限
+    limit: usize,
+    /// 手动压缩能压掉多少条
+    compactable: usize,
+    /// 历史里有几条还在窗口里、一共几条（都只算会发给模型的）
+    in_window: usize,
+    messages: usize,
+}
+
+#[tauri::command]
+fn context_usage(app: State<App>, role: String) -> Result<ContextUsage, String> {
+    let persona = role::persona(&app.dir, &role).map_err(err)?;
+    let cfg = config::load(&app.dir).map_err(err)?;
+    let size = context::estimate_tokens;
+    let tools = definitions_size(&cfg, &app);
+    let db = app.db.lock().map_err(err)?;
+    let thread = db.main_thread(&role).map_err(err)?;
+    let history = db.history(thread).map_err(err)?;
+    let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
+    let live = context::live(&history, upto);
+    let skills = size(&skill::index(&app.dir)) + skill::active(&app.dir, live, cfg.history_budget).iter().map(|s| size(&s.1)).sum::<usize>();
+    let mut parts = vec![
+        ("人设", size(&persona.role.prompt) + size(context::PLATFORM_RULES)),
+        ("记忆索引", size(&memory::index(&app.dir))),
+        ("对话摘要", size(&summary)),
+        ("技能", skills),
+        ("工具说明", tools),
+    ];
+    let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, parts.iter().map(|p| p.1).sum());
+    let window: Vec<_> = live[context::window_start(live, budget)..].iter().filter(|m| m.in_context).collect();
+    parts.push(("历史原文", window.iter().map(|m| size(&m.content)).sum()));
+    Ok(ContextUsage {
+        parts,
+        budget,
+        limit: cfg.context_limit,
+        in_window: window.len(),
+        messages: history.iter().filter(|m| m.in_context).count(),
+        compactable: live.iter().filter(|m| m.in_context).count().saturating_sub(memory::KEEP),
+    })
 }
 
 #[tauri::command]
@@ -190,6 +343,8 @@ async fn send(
     text: String,
     // 这一轮用哪个主模型；不给就用默认的
     model: Option<String>,
+    // 随这句话发来的图片，`data:image/...;base64,` 形式
+    images: Vec<String>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let persona = role::persona(&app.dir, &role).map_err(err)?;
@@ -200,23 +355,37 @@ async fn send(
     let (thread, messages, job) = {
         let db = app.db.lock().map_err(err)?;
         let thread = db.main_thread(&role.slug).map_err(err)?;
-        db.append(thread, "user", &text).map_err(err)?;
+        if images.len() > library::MAX_UPLOADS {
+            return Err(format!("一次最多发 {} 张图片", library::MAX_UPLOADS));
+        }
+        let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&app.dir, data, n)).collect::<yorishiro_core::Result<Vec<_>>>().map_err(err)?;
+        let sent = db.append(thread, "user", &text).map_err(err)?;
+        if !paths.is_empty() {
+            db.set_images(sent.id, &paths).map_err(err)?;
+        }
         let history = db.history(thread).map_err(err)?;
         // 第几轮：决定这次带哪几句台词做风格锚点
         let turn = history.iter().filter(|m| m.sender == "user").count();
+        let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
+        // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
+        let live = context::live(&history, upto);
         let extras = context::Extras {
             now: &context::now_local(),
             voice: &context::anchors(&persona.voice, turn),
             // 长期记忆只带索引，内容由她需要时自己用工具打开
             memory: Some(&memory::index(&app.dir)),
-            summary: &db.summary(thread).map_err(err)?.map(|s| s.1).unwrap_or_default(),
+            summary: &summary,
             skills: &skill::index(&app.dir),
             // 用户用 /名字 指定的技能，整份放进上下文
-            active_skills: &skill::active(&app.dir, &history, cfg.history_budget),
+            active_skills: &skill::active(&app.dir, live, cfg.history_budget),
         };
-        let messages = context::assemble(&role.prompt, &history, cfg.history_budget, &extras);
+        // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
+        let fixed: usize = context::assemble(&role.prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
+            + definitions_size(&cfg, &app);
+        let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, fixed);
+        let messages = context::assemble(&role.prompt, live, budget, &extras);
         // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
-        (thread, messages, memory::job(&db, thread, &history, cfg.history_budget).map_err(err)?)
+        (thread, messages, memory::job(&db, thread, live, budget).map_err(err)?)
     };
 
     app.cancel.reset();
@@ -342,6 +511,8 @@ pub fn run() {
             save_config,
             test_connection,
             history,
+            context_usage,
+            compact,
             send,
             cancel,
             resolve_confirm,
@@ -349,11 +520,34 @@ pub fn run() {
             set_in_context,
             tool_image,
             open_data_dir,
+            data_overview,
+            library,
+            open_library_item,
             image_status,
             image_start,
             image_stop,
             generate_image
         ])
+        // 窗口大小记在数据目录的 window 文件里，下次打开照着来
+        .setup(|app| {
+            let saved = std::fs::read_to_string(app.state::<App>().dir.join(WINDOW_FILE)).ok().and_then(|t| {
+                let (w, h) = t.trim().split_once(' ')?;
+                Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
+            });
+            if let (Some((w, h)), Some(window)) = (saved, app.get_webview_window("main")) {
+                let _ = window.set_size(tauri::LogicalSize::new(w.max(640.0), h.max(420.0)));
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(size) = event {
+                // 最小化时有的系统会报 0×0，不记
+                if size.width > 0 && size.height > 0 {
+                    let logical = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
+                    let _ = std::fs::write(window.state::<App>().dir.join(WINDOW_FILE), format!("{} {}", logical.width, logical.height));
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("启动失败")
         // 退出时停掉本应用拉起的生图服务，不留一个占着几 GB 内存的后台进程

@@ -128,6 +128,28 @@ pub async fn respond(
     Ok(Outcome { calls: work.calls, ..reply })
 }
 
+/// 留着不动的最近几个工具结果
+const KEEP_RESULTS: usize = 2;
+const ELIDED: &str = "[This earlier tool result was dropped to save space. Call the tool again if you still need it.]";
+
+/// 一轮里工具来回多了，消息会越积越长，超过模型装得下的量整轮就失败了。
+/// 超过 `limit` 时，从最早的工具结果开始换成一句说明，直到装得下；最近的几个不动。
+// ponytail: 按先后丢，不看大小和重要程度（技能的说明也可能被丢掉）；不够用时改成先丢大的、技能最后丢
+fn shrink(messages: &mut [ChatMessage], limit: usize) {
+    let size = |m: &ChatMessage| crate::context::estimate_tokens(&m.content) + m.tool_calls.iter().map(|c| c.arguments.len()).sum::<usize>();
+    let mut total: usize = messages.iter().map(size).sum();
+    let results: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| m.role == "tool").map(|(i, _)| i).collect();
+    for &i in &results[..results.len().saturating_sub(KEEP_RESULTS)] {
+        if total <= limit {
+            break;
+        }
+        if messages[i].content != ELIDED {
+            total = total - size(&messages[i]) + ELIDED.len();
+            messages[i].content = ELIDED.into();
+        }
+    }
+}
+
 /// 循环本体。`speak` 为假时模型的文字不往外发（办事模型的报告不是说给用户听的）。
 async fn run(
     cfg: &Config,
@@ -144,6 +166,7 @@ async fn run(
         // 模型在调工具之前有时会先说半句，和后面的话之间隔一个空行
         let gap = !out.text.is_empty();
         let mut first = true;
+        shrink(&mut messages, cfg.context_limit);
         let reply = llm::stream(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |t| {
             if speak {
                 if gap && std::mem::take(&mut first) {
@@ -156,7 +179,8 @@ async fn run(
         if gap && !reply.text.is_empty() {
             out.text.push_str("\n\n");
         }
-        out.text.push_str(&reply.text);
+        // 调工具前的半句话后面常拖着几个换行，存下来就成了一大片空白
+        out.text.push_str(reply.text.trim_end());
         if reply.cancelled {
             out.cancelled = true;
             return Ok(out);
@@ -209,6 +233,20 @@ mod tests {
     use crate::llm::tests::{block_on, cfg, fake_server};
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn old_tool_results_are_dropped_when_over_the_limit() {
+        let tool = |text: &str| ChatMessage::new("tool", text);
+        let big = "x".repeat(1000);
+        let mut m = vec![ChatMessage::new("system", "p"), ChatMessage::new("user", "u"), tool(&big), tool(&big), tool(&big), tool(&big)];
+        shrink(&mut m, 10_000);
+        assert!(m.iter().all(|x| x.content != ELIDED), "装得下就不动");
+        shrink(&mut m, 3_200);
+        assert_eq!(m.iter().map(|x| x.content == ELIDED).collect::<Vec<_>>(), [false, false, true, false, false, false], "从最早的开始，够了就停");
+        shrink(&mut m, 10);
+        assert_eq!(m.iter().filter(|x| x.content == ELIDED).count(), 2, "最近两个怎么都不动");
+        assert_eq!((m[0].content.as_str(), m[1].content.as_str()), ("p", "u"), "不是工具结果的不碰");
+    }
 
     fn call(id: &str, name: &str, args: Value) -> Value {
         json!({"tool_calls": [{"index": 0, "id": id, "function": {"name": name, "arguments": args.to_string()}}]})

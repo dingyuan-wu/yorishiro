@@ -6,6 +6,7 @@ pub mod context;
 pub mod db;
 pub mod image;
 pub mod judge;
+pub mod library;
 pub mod llm;
 pub mod memory;
 pub mod role;

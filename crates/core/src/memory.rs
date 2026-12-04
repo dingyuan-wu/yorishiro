@@ -40,23 +40,40 @@ pub(crate) fn split(text: &str) -> (String, &str) {
     (description.to_string(), body.trim_start_matches('\n'))
 }
 
-/// 记忆的索引：每个文件一行「名字 — 说明」，按名字排序。没有文件时是空串。
-///
-/// 每次都从文件现算，并顺手写一份 `MEMORY.md` 给人看。所以用户手动加、删、改了文件，索引不会过期。
-pub fn index(home: &Path) -> String {
-    let mut lines: Vec<String> = std::fs::read_dir(dir(home))
+/// 一个记忆文件
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub description: String,
+    pub content: String,
+}
+
+/// 所有记忆文件，按名字排序。
+pub fn list(home: &Path) -> Vec<Entry> {
+    let mut out: Vec<Entry> = std::fs::read_dir(dir(home))
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != INDEX_FILE))
         .filter_map(|p| {
-            let name = p.file_stem()?.to_string_lossy().to_string();
-            let (description, _) = split(&std::fs::read_to_string(&p).ok()?);
-            Some(if description.is_empty() { format!("- {name}") } else { format!("- {name} — {description}") })
+            let text = std::fs::read_to_string(&p).ok()?;
+            let (description, body) = split(&text);
+            Some(Entry { name: p.file_stem()?.to_string_lossy().to_string(), description, content: body.trim().to_string() })
         })
         .collect();
-    lines.sort();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 记忆的索引：每个文件一行「名字 — 说明」，按名字排序。没有文件时是空串。
+///
+/// 每次都从文件现算，并顺手写一份 `MEMORY.md` 给人看。所以用户手动加、删、改了文件，索引不会过期。
+pub fn index(home: &Path) -> String {
+    let lines: Vec<String> = list(home)
+        .into_iter()
+        .map(|e| if e.description.is_empty() { format!("- {}", e.name) } else { format!("- {} — {}", e.name, e.description) })
+        .collect();
     let index = lines.join("\n");
     if !index.is_empty() {
         let _ = std::fs::write(dir(home).join(INDEX_FILE), format!("# 记忆索引\n\n由程序根据本目录里的文件生成，改这里没有用，改各个文件。\n\n{index}\n"));
@@ -112,6 +129,17 @@ pub fn job(db: &Db, thread: i64, history: &[Message], budget: usize) -> Result<O
     Ok((!messages.is_empty()).then(|| Job { thread, summary, messages: messages.to_vec() }))
 }
 
+/// 手动压缩时留下不动的最近几条消息
+pub const KEEP: usize = 4;
+
+/// 手动压缩的任务：除了最近 `KEEP` 条，还没概括的消息全部并进摘要。没什么可压的返回 None。
+pub fn compact_job(db: &Db, thread: i64, history: &[Message]) -> Result<Option<Job>> {
+    let (upto, summary) = db.summary(thread)?.unwrap_or_default();
+    let live = crate::context::live(history, upto);
+    let messages = &live[..live.len().saturating_sub(KEEP)];
+    Ok(messages.iter().any(|m| m.in_context).then(|| Job { thread, summary, messages: messages.to_vec() }))
+}
+
 /// 把新的摘要写回去。模型没给出东西时沿用旧的，但这批消息仍然算处理过了。
 pub fn apply(db: &Db, job: &Job, summary: &str) -> Result<()> {
     let summary = if summary.trim().is_empty() { &job.summary } else { summary.trim() };
@@ -129,7 +157,7 @@ fn prompt(role: &str, summary: &str, messages: &[Message]) -> String {
         p.push_str(&format!("{}: {}\n", if m.sender == "user" { "User" } else { role }, m.content));
     }
     p.push_str(
-        "\nWrite the updated summary, covering the old summary plus this stretch. Neutral third person, in Chinese, at most 200 characters. \
+        "\nWrite the updated summary, covering the old summary plus this stretch. Neutral third person, in Chinese, at most 400 characters. \
          Say what was discussed, decided or promised. Call the user 用户, with no he or she. Do not imitate the character's way of speaking. \
          Output only the summary text.",
     );
@@ -158,7 +186,7 @@ mod tests {
     use serde_json::json;
 
     fn msg(id: i64, sender: &str, content: &str) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![] }
+        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![] }
     }
 
     #[test]
@@ -224,6 +252,26 @@ mod tests {
         let later = Job { thread: t, summary: "聊了几件事。".into(), messages: first.messages.clone() };
         apply(&db, &later, "").unwrap();
         assert_eq!(db.summary(t).unwrap().unwrap().1, "聊了几件事。");
+    }
+
+    #[test]
+    fn manual_compaction_keeps_the_last_few() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        for i in 0..KEEP {
+            db.append(t, "user", &format!("第{i}句")).unwrap();
+        }
+        assert!(compact_job(&db, t, &db.history(t).unwrap()).unwrap().is_none(), "只有最近几条，没什么可压的");
+        db.append(t, "assistant", "好。").unwrap();
+        db.append(t, "user", "再一句").unwrap();
+        let history = db.history(t).unwrap();
+        let job = compact_job(&db, t, &history).unwrap().unwrap();
+        assert_eq!(job.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["第0句", "第1句"]);
+        apply(&db, &job, "聊了两句。").unwrap();
+        // 压过之后，窗口从摘要之后开始；再压一次没有新的
+        let upto = db.summary(t).unwrap().unwrap().0;
+        assert_eq!(crate::context::live(&history, upto).len(), KEEP);
+        assert!(compact_job(&db, t, &history).unwrap().is_none());
     }
 
     #[test]

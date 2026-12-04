@@ -48,6 +48,8 @@ export interface Message {
   /** unix 秒 */
   created_at: number;
   tools: ToolRecord[];
+  /** 用户随这条消息发来的图片：本机路径；刚发出、还没重新读历史时是 data URL */
+  images: string[];
 }
 
 /** 一个可用的模型 */
@@ -67,6 +69,8 @@ export interface Config {
   /** 默认的主模型，models 里的一个名字 */
   default_model: string;
   history_budget: number;
+  /** 一次发给模型的全部内容的上限 */
+  context_limit: number;
   /** 回复之后检查底线和情绪 */
   judge: boolean;
   image: { url: string; command: string[]; autostart: boolean };
@@ -87,6 +91,7 @@ export interface ConfigPatch {
   models?: Model[];
   default_model?: string;
   history_budget?: number;
+  context_limit?: number;
   judge?: boolean;
   image_url?: string;
   image_autostart?: boolean;
@@ -98,6 +103,44 @@ export interface ConfigPatch {
 
 /** [相对路径, 内容] */
 export type RoleFile = [string, string];
+
+/** 下一次发给模型的上下文由哪几部分组成 */
+export interface ContextUsage {
+  /** [名字, 大小]，大小是估算的 token 数 */
+  parts: [string, number][];
+  /** 这一轮历史原文的上限：配置的预算，总量快到上限时会更小 */
+  budget: number;
+  /** 全部内容的上限 */
+  limit: number;
+  /** 手动压缩能压掉多少条 */
+  compactable: number;
+  /** 还在窗口里的消息数，和会发给模型的消息总数 */
+  in_window: number;
+  messages: number;
+}
+
+/** 设置的数据页：数据目录里有什么、各占多少 */
+export interface DataOverview {
+  dir: string;
+  /** [名字, 字节数, 文件数] */
+  parts: [string, number, number][];
+  messages: number;
+  roles: number;
+  memories: { name: string; description: string; content: string }[];
+  skills: { name: string; description: string }[];
+}
+
+/** 资料库里的一项：对话里画的图、写的文件、看过的网页 */
+export interface LibraryItem {
+  kind: "media" | "file" | "page";
+  title: string;
+  /** 图片和文件是本机路径，网页是网址 */
+  target: string;
+  /** unix 秒 */
+  created_at: number;
+  /** 出自哪条回复 */
+  message_id: number;
+}
 
 export type StreamEvent =
   | { type: "delta"; text: string }
@@ -135,7 +178,9 @@ export const api = {
   /** 用还没保存的值测试；失败时 reject */
   testConnection: (baseUrl: string, model: string, apiKey: string) =>
     invoke<void>("test_connection", { baseUrl, model, apiKey }),
-  openDataDir: () => invoke<void>("open_data_dir"),
+  /** 在访达里打开数据目录，或它下面的一个子目录 */
+  openDataDir: (sub?: "memory" | "skills" | "images" | "roles") => invoke<void>("open_data_dir", { sub }),
+  dataOverview: () => invoke<DataOverview>("data_overview"),
 
   listRoles: () => invoke<Role[]>("list_roles"),
   /** 数据目录 skills/ 下的技能；对话里以 /名字 开头就是指定用它 */
@@ -156,15 +201,21 @@ export const api = {
   /** 把一张 PNG 存成角色的立绘 */
   setAvatar: (slug: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, png: Array.from(png) }),
   resolveConfirm: (id: number, decision: Decision) => invoke<void>("resolve_confirm", { id, decision }),
+  library: (role: string) => invoke<LibraryItem[]>("library", { role }),
+  /** 用系统默认的方式打开资料库里的文件或网页 */
+  openLibraryItem: (role: string, target: string) => invoke<void>("open_library_item", { role, target }),
   /** 读历史消息里工具产出的图片 */
   toolImage: (path: string) => invoke<ArrayBuffer>("tool_image", { path }),
   /** on=false：这条消息保留但不再发给模型（「不像她」） */
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
+  /** 手动压缩：把较早的对话并进摘要。返回压了多少条 */
+  compact: (role: string) => invoke<number>("compact", { role }),
+  contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),
   history: (role: string) => invoke<Message[]>("history", { role }),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
-  send(role: string, text: string, model: string | undefined, onEvent: (e: StreamEvent) => void) {
+  send(role: string, text: string, model: string | undefined, images: string[], onEvent: (e: StreamEvent) => void) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("send", { role, text, model, onEvent: channel });
+    return invoke<void>("send", { role, text, model, images, onEvent: channel });
   },
 };

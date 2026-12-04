@@ -13,6 +13,8 @@ macOS 桌面应用，Tauri 2 + Rust 内核 + React 前端，数据都留在本�
 - **能办事**：角色可以读写指定目录里的文件、抓网页、打开网址和应用、执行命令（默认关闭）、用本地模型画图。有后果的操作先弹确认卡片，卡片内容取自真实参数。
 - **有记忆**：关于你的事存成 `~/.yorishiro/memory/` 里的 md 文件，所有角色共用。记什么、什么时候翻出来看，由角色自己决定；文件你可以直接改。旧对话挤出窗口时另有一份自动更新的摘要。
 - **有技能**：写给角色的做事说明，放在 `~/.yorishiro/skills/<名字>/SKILL.md`，格式和 Claude 的 skill 一样。她觉得用得上时自己打开；对话里以 `/名字` 开头是指定用它。自带一份角色还原的技能（[skills/](skills/)）。
+- **能看图**：在输入框里粘贴图片（截图、复制的图），随下一句话一起发给她。需要模型支持图片输入。
+- **资料库**：每个角色的对话里画的图、写的文件、看过的网页，汇总在右侧栏的“资料库”一页里（⌘L），可以搜索、按类型筛选，点一下打开，也能跳回产出它的那条回复。
 - **多个模型**：任何 OpenAI 兼容接口（oMLX / Ollama / LM Studio / DeepSeek …），可以配多个，对话时随时切换；办事可以单独指定一个模型。
 - **都在本机**：对话存 SQLite，原始消息永久保留。模型配在别处时，发给它的内容除外。
 
@@ -25,15 +27,20 @@ macOS 桌面应用，Tauri 2 + Rust 内核 + React 前端，数据都留在本�
 需要 Rust、Node 20+、pnpm，以及 [Tauri 2 的系统依赖](https://tauri.app/start/prerequisites/)。
 
 ```bash
-pnpm install
-pnpm tauri dev
+make dev       # 开发：改前端即时生效，改 Rust 自动重编重启
+make install   # 打包成 .app 并装到 /Applications，替换旧版本
+make build     # 只打包，产物在 target/release/bundle/macos/
+make test      # 内核测试 + 前端类型检查
 ```
+
+开发版和装好的版本用的是同一个数据目录。想分开就给开发版另指一个：`YORISHIRO_HOME=~/.yorishiro-dev make dev`。
 
 首次启动会在 `~/.yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上，在应用的设置里填或者直接改文件都行：
 
 ```toml
 default_model = "local"      # 默认的主模型，对话时可以在顶栏临时换
 history_budget = 24000       # 历史原文的 token 上限，越小越不容易漂
+context_limit  = 64000       # 一次发给模型的全部内容的上限，按模型能装下多少来设
 
 [[models]]                   # 可以配多个；顶层的键要写在它前面
 name     = "local"           # 自己起的名字

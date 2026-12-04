@@ -30,11 +30,14 @@ pub struct ChatMessage {
     /// role 为 tool 时，对应哪一次调用
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 随这条消息发给模型的图片（本机路径）。发请求时才读文件，见 `llm::wire`
+    #[serde(skip)]
+    pub images: Vec<String>,
 }
 
 impl ChatMessage {
     pub fn new(role: &'static str, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None }
+        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None, images: vec![] }
     }
 }
 
@@ -109,6 +112,23 @@ pub struct Extras<'a> {
     pub active_skills: &'a [(String, String)],
 }
 
+/// 给模型的回复和这一轮的工具来回留的余量
+const RESERVE: usize = 4000;
+/// 再紧也给历史留这么多，至少带得上最近几句
+const MIN_HISTORY: usize = 1000;
+
+/// 这一轮历史原文实际能用多少：不超过配置的预算，也不让「固定部分 + 历史」超过总上限。
+/// `fixed` 是历史之外的全部内容（人设、记忆索引、摘要、技能、工具说明）的大小。
+pub fn fit_budget(budget: usize, limit: usize, fixed: usize) -> usize {
+    budget.min(limit.saturating_sub(fixed + RESERVE)).max(MIN_HISTORY)
+}
+
+/// 还没有概括进摘要的那部分历史：`upto` 之后的消息。
+/// 自动概括只处理已经挤出窗口的，所以平时这一刀切不到窗口里；手动压缩之后，窗口就从这里开始。
+pub fn live(history: &[Message], upto: i64) -> &[Message] {
+    &history[history.partition_point(|m| m.id <= upto)..]
+}
+
 /// 历史窗口从第几条开始。`budget` 只约束历史原文：从最新往回取，取到超预算为止，最新一条总是保留。
 /// 窗口之前的消息不再原样发给模型，由摘要和检索来补。
 pub fn window_start(history: &[Message], budget: usize) -> usize {
@@ -169,12 +189,19 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     }
 
     // 只带角色说的话：之前轮次的工具调用和结果不再发给模型
-    out.extend(
-        history[window_start(history, budget)..]
-            .iter()
-            .filter(|m| m.in_context)
-            .map(|m| ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone())),
-    );
+    let window = &history[window_start(history, budget)..];
+    // ponytail: 图片只发最近带图的那一条，更早的换成一句说明。本地模型每张图都要重新看一遍，很慢；
+    // 要让她一直看得到旧图时，改成按张数或大小设上限
+    let pictured = window.iter().rev().find(|m| m.in_context && !m.images.is_empty()).map(|m| m.id);
+    out.extend(window.iter().filter(|m| m.in_context).map(|m| {
+        let mut c = ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone());
+        if Some(m.id) == pictured {
+            c.images = m.images.clone();
+        } else if !m.images.is_empty() {
+            c.content.push_str(&format!("\n[The user attached {} image(s) here. They are no longer shown to you.]", m.images.len()));
+        }
+        c
+    }));
 
     let mut note = vec![];
     if !x.now.is_empty() {
@@ -206,6 +233,7 @@ mod tests {
             in_context,
             created_at: 0,
             tools: vec![],
+            images: vec![],
         }
     }
 
@@ -249,6 +277,28 @@ mod tests {
         let active = [("weekly".to_string(), "先列提纲。".to_string())];
         let out = assemble("p", &h, 2, &Extras { skills: "- weekly — Write the weekly report", active_skills: &active, ..Default::default() });
         assert!(out[1].content.contains("- weekly — Write the weekly report") && out[1].content.contains("/weekly") && out[1].content.ends_with("先列提纲。"));
+    }
+
+    #[test]
+    fn only_the_latest_pictured_message_keeps_its_images() {
+        let mut h = vec![msg(1, "user", "看这张", true), msg(2, "assistant", "看到了。", true), msg(3, "user", "", true), msg(4, "user", "右边是什么", true)];
+        h[0].images = vec!["/a/1.png".into()];
+        h[2].images = vec!["/a/2.png".into(), "/a/3.png".into()];
+        let out = assemble("p", &h, 10_000, &Extras::default());
+        assert!(out[1].images.is_empty() && out[1].content.ends_with("[The user attached 1 image(s) here. They are no longer shown to you.]"));
+        assert_eq!((out[3].content.as_str(), out[3].images.len()), ("", 2));
+        assert!(out[4].images.is_empty() && out[4].content == "右边是什么", "后面没带图的消息不影响");
+    }
+
+    #[test]
+    fn budget_shrinks_to_fit_the_limit_and_live_skips_the_summarised() {
+        assert_eq!(fit_budget(24_000, 64_000, 10_000), 24_000, "装得下就用配置的预算");
+        assert_eq!(fit_budget(24_000, 32_000, 20_000), 8_000, "固定部分太大，历史让路");
+        assert_eq!(fit_budget(24_000, 32_000, 40_000), MIN_HISTORY, "再紧也留一点");
+        let h: Vec<_> = (1..=5).map(|i| msg(i, "user", "x", true)).collect();
+        assert_eq!(live(&h, 0).len(), 5);
+        assert_eq!(live(&h, 3).iter().map(|m| m.id).collect::<Vec<_>>(), [4, 5]);
+        assert!(live(&h, 9).is_empty());
     }
 
     #[test]

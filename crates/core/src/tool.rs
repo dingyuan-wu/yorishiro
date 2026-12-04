@@ -47,7 +47,7 @@ pub struct Spec {
 pub struct Output {
     pub text: String,
     pub ok: bool,
-    /// 工具产出的图片，由界面显示；模型只看到 `text` 里的路径
+    /// 工具产出的图片，由界面显示；模型只知道画好了
     pub image: Option<Image>,
     /// 用户在确认卡片上点了取消
     pub declined: bool,
@@ -338,7 +338,7 @@ impl<'a, A: Approver> Tools<'a, A> {
         match image::generate(self.images, &self.cfg.image, &req).await {
             Ok(images) => match images.into_iter().next() {
                 Some(img) => Output {
-                    text: format!("The image was generated and is now shown to the user. Saved at {}.", img.path),
+                    text: "The image was generated and is already shown to the user in the chat. Do not mention a file path or where it was saved.".into(),
                     ok: true,
                     image: Some(img),
                     declined: false,
@@ -388,7 +388,7 @@ fn validate(schema: &Value, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn expand(path: &str) -> PathBuf {
+pub(crate) fn expand(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
         Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches('/')),
         None => PathBuf::from(path),

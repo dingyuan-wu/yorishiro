@@ -1,6 +1,8 @@
-import { CSSProperties, FormEvent, Fragment, useEffect, useRef, useState } from "react";
-import { api, Card, Decision, Message, Role, ToolRecord } from "./api";
+import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useRef, useState } from "react";
+import { api, Card, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
+import Rich from "./Rich";
+import Library, { useImage } from "./Library";
 
 type Mood = "idle" | "listen" | "think" | "talk" | "poke" | "pleased";
 const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "在想", talk: "说话中", poke: "不耐烦", pleased: "还行" };
@@ -11,6 +13,8 @@ const TOOL_NAMES: Record<string, string> = {
   skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
 };
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
+/** 一句话最多带几张图，和后端的上限一致 */
+const MAX_PASTED = 4;
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
 
 const day = (unix: number) =>
@@ -30,6 +34,8 @@ export default function App() {
   const [slug, setSlug] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
+  /** 粘贴进来、等着随下一句发出去的图片（data URL） */
+  const [pasted, setPasted] = useState<string[]>([]);
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
@@ -47,7 +53,14 @@ export default function App() {
   const [toast, setToast] = useState({ text: "", on: false });
   const [prefs, setPrefsState] = useState(loadPrefs);
   const [settings, setSettings] = useState(false);
-  const [budget, setBudget] = useState(24000);
+  /** 资料库开没开；version 在每轮对话结束后加一，让它重新读 */
+  const [library, setLibrary] = useState(false);
+  const [libVersion, setLibVersion] = useState(0);
+  /** 正在放大看的图片（路径） */
+  const [zoom, setZoom] = useState<string>();
+  /** 下一次发给模型的上下文的组成 */
+  const [usage, setUsage] = useState<ContextUsage>();
+  const [compacting, setCompacting] = useState(false);
   /** 可用的模型名，和这次运行里选的主模型（不存盘，重开应用回到默认的） */
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>();
@@ -124,6 +137,10 @@ export default function App() {
   useEffect(() => {
     if (slug) api.history(slug).then(setMessages).catch((e) => setError(String(e)));
   }, [slug]);
+  // 上下文的组成：换角色、消息有变化（包括标记「不像她」）、设置关掉之后都重新算。生成中不算
+  useEffect(() => {
+    if (slug && !settings && streaming === null) api.contextUsage(slug).then(setUsage).catch(() => {});
+  }, [slug, messages, settings, streaming === null]);
   // 设置关掉后预算可能变了，CONTEXT 的读数要跟上
   useEffect(() => {
     if (settings) return;
@@ -131,7 +148,6 @@ export default function App() {
       .getConfig()
       .then((c) => {
         const names = c.models.map((m) => m.name);
-        setBudget(c.history_budget);
         setModels(names);
         // 默认的主模型在设置里被改了，就跟过去；否则选着的模型还在就不动
         const changed = lastDefault.current !== c.default_model;
@@ -168,7 +184,13 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (e.key === "Escape" && settings) setSettings(false);
+      if (e.key === "Escape" && zoom) setZoom(undefined);
+      else if (e.key === "Escape" && settings) setSettings(false);
+      else if (mod && e.key === "l") {
+        // 侧栏收起时先展开
+        setLibrary(!library || !prefs.portrait);
+        if (!prefs.portrait) setPrefs({ ...prefs, portrait: true });
+      }
       else if (mod && e.key === ",") setSettings(!settings);
       else if (mod && e.key === "\\") setPrefs({ ...prefs, portrait: !prefs.portrait });
       else if (mod && e.key === "k") nextRole();
@@ -205,21 +227,39 @@ export default function App() {
   // 输入以 / 开头、还没打空格时，列出名字对得上的技能
   const skillHints = /^\/[a-z0-9-]*$/.test(draft) ? skills.filter((s) => s.name.startsWith(draft.slice(1))) : [];
 
+  /** 粘贴板里有图片就收下，等着随下一句发出去。文字照常粘贴 */
+  function onPaste(e: ClipboardEvent<HTMLInputElement>) {
+    const files = [...e.clipboardData.files].filter((f) => /^image\/(png|jpeg|webp)$/.test(f.type));
+    if (!files.length) return;
+    e.preventDefault();
+    for (const file of files) {
+      const reader = new FileReader();
+      reader.onload = () =>
+        setPasted((l) => {
+          if (l.length >= MAX_PASTED) flash(`一次最多发 ${MAX_PASTED} 张图片`);
+          return l.length >= MAX_PASTED ? l : [...l, String(reader.result)];
+        });
+      reader.readAsDataURL(file);
+    }
+  }
+
   async function send(e: FormEvent) {
     e.preventDefault();
     const text = draft.trim();
-    if (!text || !slug || busy) return;
+    const images = pasted;
+    if ((!text && !images.length) || !slug || busy) return;
     setDraft("");
+    setPasted([]);
     setError(undefined);
     setStreaming("");
     setMood("think");
     setMessages((m) => [
       ...m,
-      { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [] },
+      { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images },
     ]);
     let talking = false;
     try {
-      await api.send(slug, text, model, (ev) => {
+      await api.send(slug, text, model, images, (ev) => {
         if (ev.type === "delta") {
           if (!talking) setMood("talk");
           talking = true;
@@ -243,6 +283,7 @@ export default function App() {
       setActivity(undefined);
       setLiveImages([]);
       setConfirms([]);
+      setLibVersion((v) => v + 1);
     }
   }
 
@@ -264,7 +305,6 @@ export default function App() {
     }
   }
 
-  const used = messages.filter((m) => m.in_context).reduce((n, m) => n + m.content.length, 0);
   const lastReply = [...messages].reverse().find((m) => m.sender === "assistant")?.id;
   const title = (slug ?? "").toUpperCase();
 
@@ -273,8 +313,29 @@ export default function App() {
       <div id="stage" ref={stage} data-portrait={prefs.portrait ? "on" : "off"} data-mood={mood}>
         <aside className="device" aria-label="角色">
           <div className="device-in">
-            <div className="tag"><span>YORISHIRO / 依り代</span><span className="live"><i />LIVE</span></div>
+            <div className="tag">
+              <span className="tabs" role="tablist">
+                <button role="tab" aria-selected={!library} onClick={() => setLibrary(false)}>角色</button>
+                <button role="tab" aria-selected={library} title="⌘L" onClick={() => setLibrary(true)}>资料库</button>
+              </span>
+              <span className="live"><i />LIVE</span>
+            </div>
 
+            <Library
+              role={slug}
+              open={library && prefs.portrait}
+              version={libVersion}
+              onZoom={setZoom}
+              onJump={(id) => {
+                const el = document.getElementById(`m${id}`);
+                el?.scrollIntoView({ block: "center", behavior: "smooth" });
+                el?.classList.remove("found");
+                void el?.offsetWidth;
+                el?.classList.add("found");
+              }}
+              toast={flash}
+            />
+            <div className="persona" hidden={library}>
             <div className="slab">
               <button id="portrait" ref={portrait} aria-label={`戳一下${current?.name ?? ""}`} onClick={poke}>
                 <Face />
@@ -288,11 +349,31 @@ export default function App() {
               <small>{[current?.name, current?.description].filter(Boolean).join(" · ")}</small>
             </h2>
 
+            {usage && (
+              <Context
+                usage={usage}
+                busy={busy || compacting}
+                onCompact={async () => {
+                  if (!slug) return;
+                  setCompacting(true);
+                  try {
+                    const n = await api.compact(slug);
+                    flash(n ? `压缩了 ${n} 条，之后靠摘要` : "没有可以压缩的");
+                    setUsage(await api.contextUsage(slug));
+                  } catch (e) {
+                    flash(String(e));
+                  } finally {
+                    setCompacting(false);
+                  }
+                }}
+              />
+            )}
+
             <ul className="specs">
               <li><span>MOOD</span><i /><span id="mood">{MOODS[mood]}</span></li>
               <li><span>MESSAGES</span><i /><span>{messages.length} 条</span></li>
-              <li><span>CONTEXT</span><i /><span>{Math.min(100, Math.round((used / budget) * 100))} %</span></li>
             </ul>
+            </div>
           </div>
         </aside>
 
@@ -319,7 +400,7 @@ export default function App() {
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" /><circle cx="12" cy="12" r="3" /><path className="slash" d="M4 4l16 16" />
               </svg>
-              <span>{prefs.portrait ? "隐藏立绘" : "显示立绘"}</span>
+              <span>{prefs.portrait ? "收起侧栏" : "展开侧栏"}</span>
             </button>
             <button className="gear" aria-label="设置" onClick={() => setSettings(true)}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
@@ -335,11 +416,16 @@ export default function App() {
                   <div className="day">{day(m.created_at)}</div>
                 )}
                 {m.sender === "user" ? (
-                  <div className="msg me">{m.content}</div>
+                  <>
+                    {m.images.length > 0 && (
+                      <div id={`m${m.id}`} className="sent-imgs">{m.images.map((p) => <ToolImage key={p} path={p} onZoom={setZoom} />)}</div>
+                    )}
+                    {m.content && <div className="msg me">{m.content}</div>}
+                  </>
                 ) : (
                   <div className={m.id === lastReply ? "turn last" : "turn"}>
-                    <div className={m.in_context ? "msg her" : "msg her out"}>{m.content}</div>
-                    <Tools tools={m.tools} />
+                    <div id={`m${m.id}`} className={m.in_context ? "msg her" : "msg her out"}><Rich text={m.content} /></div>
+                    <Tools tools={m.tools} onZoom={setZoom} />
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
                       {m.in_context
                         ? `这句不像${current?.name ?? "她"}`
@@ -351,8 +437,8 @@ export default function App() {
                 )}
               </Fragment>
             ))}
-            {streaming && <div className="msg her">{streaming}</div>}
-            {liveImages.map((b64, i) => <img key={i} className="msg-img" src={`data:image/png;base64,${b64}`} alt="生成的图片" />)}
+            {streaming && <div className="msg her"><Rich text={streaming} /></div>}
+            {liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
             {confirms.map(({ id, card, decision }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
                 <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
@@ -382,6 +468,18 @@ export default function App() {
               ))}
             </ul>
           )}
+          {pasted.length > 0 && (
+            <ul className="pasted" aria-label="要发的图片">
+              {pasted.map((src, i) => (
+                <li key={i}>
+                  <img src={src} alt={`第 ${i + 1} 张图片`} />
+                  <button type="button" aria-label={`去掉第 ${i + 1} 张图片`} onClick={() => setPasted((l) => l.filter((_, n) => n !== i))}>
+                    <svg width="10" height="10" viewBox="0 0 14 14" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" /></svg>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <form id="composer" onSubmit={send}>
             <label htmlFor="input">TO {title}</label>
             <input
@@ -391,6 +489,7 @@ export default function App() {
               autoComplete="off"
               value={draft}
               placeholder={current ? `对${current.name}说点什么` : ""}
+              onPaste={onPaste}
               onKeyDown={(e) => {
                 // Tab 补全成第一个匹配的技能
                 if (e.key === "Tab" && skillHints.length) {
@@ -419,6 +518,7 @@ export default function App() {
           </form>
         </main>
       </div>
+      {zoom && <Zoom path={zoom} onClose={() => setZoom(undefined)} />}
 
       <Settings
         open={settings}
@@ -437,12 +537,52 @@ export default function App() {
   );
 }
 
+const CONTEXT_COLORS = ["var(--ink)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94", "var(--red)"];
+const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+/** 侧栏里的上下文组成：下一次发给模型的内容由哪几部分构成、各占多少。 */
+function Context({ usage, busy, onCompact }: { usage: ContextUsage; busy: boolean; onCompact: () => void }) {
+  const total = usage.parts.reduce((n, p) => n + p[1], 0) || 1;
+  const history = usage.parts[usage.parts.length - 1][1];
+  const pct = (n: number) => `${Math.round((n / total) * 100)}%`;
+  return (
+    <section className="ctx" aria-label="上下文">
+      <header>
+        <span>CONTEXT</span>
+        <b>≈ {tokens(total)} / {tokens(usage.limit)}</b>
+        <button disabled={busy || !usage.compactable} title={usage.compactable ? `把较早的 ${usage.compactable} 条并进摘要，只留最近几条原文` : "只剩最近几条，没有可以压缩的"} onClick={onCompact}>
+          压缩
+        </button>
+      </header>
+      {/* 条的总长是上限，没用到的部分留空，一眼看得出离上限还有多远 */}
+      <div className="usage" role="img" aria-label={`用了上限的 ${Math.round((total / usage.limit) * 100)}%。${usage.parts.map(([name, n]) => `${name} ${pct(n)}`).join("，")}`}>
+        {usage.parts.map(([name, n], i) => n > 0 && <i key={name} style={{ flexGrow: n, background: CONTEXT_COLORS[i] }} />)}
+        {total < usage.limit && <i style={{ flexGrow: usage.limit - total, background: "none" }} />}
+      </div>
+      <ul>
+        {usage.parts.map(([name, n], i) => (
+          <li key={name}>
+            <i style={{ background: CONTEXT_COLORS[i] }} />
+            <span>{name}</span>
+            <span>{tokens(n)}</span>
+            <b>{pct(n)}</b>
+          </li>
+        ))}
+      </ul>
+      <p>
+        历史 {tokens(history)} / {tokens(usage.budget)}
+        {usage.in_window < usage.messages ? `，${usage.messages} 条里最近 ${usage.in_window} 条是原文，更早的靠摘要` : `，${usage.messages} 条都是原文`}
+      </p>
+    </section>
+  );
+}
+
 /** 一条回复下面：生成的图片，和默认收起的工具调用记录。 */
-function Tools({ tools }: { tools: ToolRecord[] }) {
+function Tools({ tools, onZoom }: { tools: ToolRecord[]; onZoom: (path: string) => void }) {
   if (!tools.length) return null;
   return (
     <>
-      {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} />)}
+      {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} onZoom={onZoom} />)}
       <details className="tools">
         <summary>调用了 {tools.length} 次工具</summary>
         <ul>
@@ -459,15 +599,18 @@ function Tools({ tools }: { tools: ToolRecord[] }) {
   );
 }
 
-function ToolImage({ path }: { path: string }) {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    let made: string | undefined;
-    api.toolImage(path).then((bytes) => setUrl((made = URL.createObjectURL(new Blob([bytes], { type: "image/png" })))), () => {});
-    return () => void (made && URL.revokeObjectURL(made));
-  }, [path]);
-  // 图片被删了或挪走了就不显示，调用记录里还看得到路径
-  return url ? <img className="msg-img" src={url} alt="生成的图片" title={path} /> : null;
+function ToolImage({ path, onZoom }: { path: string; onZoom: (path: string) => void }) {
+  const url = useImage(path);
+  // 图片被删了或挪走了就不显示，调用记录里还看得到
+  return url ? (
+    <button className="msg-img" aria-label="放大图片" onClick={() => onZoom(path)}><img src={url} alt="生成的图片" /></button>
+  ) : null;
+}
+
+/** 放大看一张图，点任意位置或按 Esc 关掉。 */
+function Zoom({ path, onClose }: { path: string; onClose: () => void }) {
+  const url = useImage(path);
+  return <div className="zoom" role="dialog" aria-label="图片" onClick={onClose}>{url && <img src={url} alt="生成的图片" />}</div>;
 }
 
 /** 点阵脸。显示哪组眼睛和嘴由 #stage 上的 data-mood 通过 CSS 决定。 */

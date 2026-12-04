@@ -1,5 +1,5 @@
 import { CSSProperties, ReactNode, useEffect, useState } from "react";
-import { api, Config, ConfigPatch, GeneratedImage, ImageStatus, Model, Role } from "./api";
+import { api, Config, ConfigPatch, DataOverview, GeneratedImage, ImageStatus, Model, Role } from "./api";
 import RoleEditor, { useArmed } from "./RoleEditor";
 
 /** 只影响界面的偏好，存在 localStorage，不进 config.toml */
@@ -141,25 +141,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, ...rol
             </section>
           )}
 
-          {pane === "data" && (
-            <section className="pane">
-              <header><h2 className="h">DATA</h2><p>对话、角色和配置都在本机。模型配在别处时，发给它的内容除外。</p></header>
-              <Row
-                title="数据目录"
-                note={<span style={{ fontFamily: "var(--mono)" }}>config.toml · roles/ · memory/ · yorishiro.db</span>}
-              >
-                <button className="btn" onClick={() => api.openDataDir().catch(fail)}>在访达中显示</button>
-              </Row>
-              <Row
-                title="长期记忆"
-                note={<>她记得的关于你的事，是数据目录下 <span style={{ fontFamily: "var(--mono)" }}>memory/</span> 里的 md 文件，所有角色共用。由她自己读写，你也可以直接打开改或者删</>}
-              />
-              <Row
-                title="技能"
-                note={<>写给她的做事说明，在数据目录下 <span style={{ fontFamily: "var(--mono)" }}>skills/名字/SKILL.md</span>，格式和 Claude 的 skill 一样。她觉得用得上时会自己打开；对话里以 <span style={{ fontFamily: "var(--mono)" }}>/名字</span> 开头是指定用它</>}
-              />
-            </section>
-          )}
+          {pane === "data" && <DataPane fail={fail} />}
         </div>
       </div>
     </div>
@@ -312,6 +294,13 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
         </Row>
       )}
 
+      <Row title="上下文上限" note="一次发给模型的全部内容的上限，按模型能装下多少来选。快到上限时自动少带历史、丢掉较早的工具结果">
+        <div className="seg">
+          {[16000, 32000, 64000, 128000].map((n) => (
+            <button key={n} type="button" aria-pressed={cfg.context_limit === n} onClick={() => save({ context_limit: n })}>{n / 1000}K</button>
+          ))}
+        </div>
+      </Row>
       <div className="row" style={{ display: "block" }}>
         <div className="budget-head">
           <div><b>历史预算</b><small>每次发给模型的历史原文上限。</small></div>
@@ -475,6 +464,72 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
       </div>
       {error && <p className="err-line" style={{ maxWidth: "none" }}>{error}</p>}
       {image && <img className="try-img" src={`data:image/png;base64,${image.b64}`} alt={prompt} title={image.path} />}
+    </section>
+  );
+}
+
+const size = (bytes: number) =>
+  bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB` : bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.max(bytes ? 1 : 0, Math.round(bytes / 1024))} KB`;
+/** 占用条里各段的颜色，和 parts 的顺序对应。图例里同时写了名字和大小，不只靠颜色区分 */
+const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94"];
+
+/** 数据页：数据目录里有什么、各占多少，记忆和技能的内容。每次打开重新读。 */
+function DataPane({ fail }: { fail: (e: unknown) => void }) {
+  const [data, setData] = useState<DataOverview>();
+  useEffect(() => {
+    api.dataOverview().then(setData).catch(fail);
+  }, []);
+  const total = data?.parts.reduce((n, p) => n + p[1], 0) ?? 0;
+  const images = data?.parts.find((p) => p[0] === "图片")?.[2] ?? 0;
+  return (
+    <section className="pane">
+      <header><h2 className="h">DATA</h2><p>对话、角色和配置都在本机。模型配在别处时，发给它的内容除外。</p></header>
+      {data && (
+        <>
+          <ul className="stats">
+            {([["消息", data.messages], ["角色", data.roles], ["记忆", data.memories.length], ["技能", data.skills.length], ["图片", images]] as const).map(([label, n]) => (
+              <li key={label}><b>{n}</b><span>{label}</span></li>
+            ))}
+          </ul>
+
+          <Row title="占用空间" note={<span style={{ fontFamily: "var(--mono)" }}>{data.dir} · 共 {size(total)}</span>}>
+            <button className="btn" onClick={() => api.openDataDir().catch(fail)}>在访达中显示</button>
+          </Row>
+          <div className="usage" role="img" aria-label={data.parts.map(([name, bytes]) => `${name} ${size(bytes)}`).join("，")}>
+            {data.parts.map(([name, bytes], i) => bytes > 0 && <i key={name} style={{ flexGrow: bytes, background: PART_COLORS[i] }} />)}
+          </div>
+          <ul className="usage-key">
+            {data.parts.map(([name, bytes], i) => (
+              <li key={name}><i style={{ background: PART_COLORS[i] }} />{name}<span>{size(bytes)}</span></li>
+            ))}
+          </ul>
+
+          <Row title="长期记忆" note="她记得的关于你的事，所有角色共用。由她自己读写；这些是普通的 md 文件，你也可以直接改或者删">
+            <button className="btn" onClick={() => api.openDataDir("memory").catch(fail)}>打开文件夹</button>
+          </Row>
+          {data.memories.length === 0 ? <p className="data-empty">还没有记忆。聊到关于你的事时她会自己记下来</p> : (
+            <ul className="data-list">
+              {data.memories.map((m) => (
+                <li key={m.name}>
+                  <details>
+                    <summary><b>{m.name}</b><span>{m.description}</span></summary>
+                    <pre>{m.content}</pre>
+                  </details>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <Row title="技能" note={<>写给她的做事说明，格式和 Claude 的 skill 一样。她觉得用得上时会自己打开；对话里以 <span style={{ fontFamily: "var(--mono)" }}>/名字</span> 开头是指定用它</>}>
+            <button className="btn" onClick={() => api.openDataDir("skills").catch(fail)}>打开文件夹</button>
+          </Row>
+          {data.skills.length === 0 ? <p className="data-empty">还没有技能</p> : (
+            <ul className="data-list">
+              {data.skills.map((k) => <li key={k.name}><div><b>/{k.name}</b><span>{k.description}</span></div></li>)}
+            </ul>
+          )}
+        </>
+      )}
     </section>
   );
 }

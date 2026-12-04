@@ -13,6 +13,10 @@ default_model = "local"
 # 发给模型的历史原文上限（估算 token）。越小人设占比越高，越不容易漂。
 history_budget = 24000
 
+# 一次发给模型的全部内容的上限（估算 token），按你的模型能装下多少来设。
+# 快到上限时会自动少带历史、丢掉这一轮里较早的工具结果，免得请求被模型拒绝。
+context_limit = 64000
+
 # 顶层的键都要写在 [[models]] 前面，写在后面会被算进那个模型里。
 [[models]]
 name     = "local"       # 自己起的名字，界面上显示它
@@ -64,6 +68,9 @@ pub struct Config {
     pub default_model: String,
     #[serde(default = "default_history_budget")]
     pub history_budget: usize,
+    /// 一次发给模型的全部内容的上限（估算 token）
+    #[serde(default = "default_context_limit")]
+    pub context_limit: usize,
     /// 回复之后检查有没有越过角色的底线，并判断情绪。每轮多一次模型调用
     #[serde(default = "yes")]
     pub judge: bool,
@@ -71,6 +78,10 @@ pub struct Config {
     pub image: crate::image::ImageConfig,
     #[serde(default)]
     pub agent: AgentConfig,
+}
+
+fn default_context_limit() -> usize {
+    64_000
 }
 
 fn default_history_budget() -> usize {
@@ -158,6 +169,7 @@ pub struct Patch {
     pub models: Option<Vec<Model>>,
     pub default_model: Option<String>,
     pub history_budget: Option<usize>,
+    pub context_limit: Option<usize>,
     pub judge: Option<bool>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
@@ -199,6 +211,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     t.insert("default_model".into(), patch.default_model.clone().unwrap_or(current.default_model).into());
     if let Some(n) = patch.history_budget {
         t.insert("history_budget".into(), (n as i64).into());
+    }
+    if let Some(n) = patch.context_limit {
+        t.insert("context_limit".into(), (n as i64).into());
     }
     if let Some(on) = patch.judge {
         t.insert("judge".into(), on.into());
@@ -244,7 +259,7 @@ mod tests {
     #[test]
     fn template_parses() {
         let c = toml::from_str::<Config>(TEMPLATE).unwrap().normalize();
-        assert_eq!(c.history_budget, 24000);
+        assert_eq!((c.history_budget, c.context_limit), (24000, 64000));
         assert_eq!((c.models.len(), c.default_model.as_str()), (1, "local"));
         assert_eq!(c.base_url, "http://localhost:11434/v1");
         assert!(c.model.is_empty(), "模板里模型名留空，等用户填");

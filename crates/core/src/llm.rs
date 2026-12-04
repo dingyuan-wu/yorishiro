@@ -108,6 +108,32 @@ pub async fn ping(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// 图片文件的类型，按扩展名。
+fn mime(path: &str) -> &'static str {
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" } else if path.ends_with(".webp") { "image/webp" } else { "image/png" }
+}
+
+/// 消息的请求格式。带图片的消息，内容换成「文字 + 图片」的数组，图片读成 data URL。
+/// 文件读不到（被删了）就跳过那一张。
+fn wire(messages: &[ChatMessage]) -> Value {
+    use base64::Engine;
+    let mut out = json!(messages);
+    for (m, v) in messages.iter().zip(out.as_array_mut().into_iter().flatten()).filter(|(m, _)| !m.images.is_empty()) {
+        let mut parts = vec![];
+        if !m.content.is_empty() {
+            parts.push(json!({"type": "text", "text": m.content}));
+        }
+        parts.extend(m.images.iter().filter_map(|path| {
+            let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path).ok()?);
+            Some(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{data}", mime(path))}}))
+        }));
+        if !parts.is_empty() {
+            v["content"] = parts.into();
+        }
+    }
+    out
+}
+
 /// 调一次模型。每收到一段文字调一次 `on_delta`。
 /// `tools` 是给模型看的工具定义（OpenAI 的 function 格式），为空就不带。
 /// `cancel` 完成即停止。不需要取消时传 `std::future::pending()`。
@@ -118,7 +144,7 @@ pub async fn stream(
     cancel: impl Future<Output = ()>,
     mut on_delta: impl FnMut(&str),
 ) -> Result<Reply> {
-    let mut body = json!({"model": cfg.model, "messages": messages, "stream": true});
+    let mut body = json!({"model": cfg.model, "messages": wire(messages), "stream": true});
     if !tools.is_empty() {
         body["tools"] = tools.into();
     }
@@ -337,5 +363,20 @@ pub(crate) mod tests {
         let reply = block_on(stream(&cfg(&url), &[], &[], cancel, |t| seen.push_str(t))).unwrap();
         assert_eq!((reply.text.as_str(), seen.as_str(), reply.cancelled), ("你", "你", true));
         assert!(start.elapsed() < Duration::from_secs(3), "取消后没有立刻返回");
+    }
+
+    #[test]
+    fn images_become_content_parts() {
+        let file = std::env::temp_dir().join(format!("yori-wire-{}.jpg", std::process::id()));
+        std::fs::write(&file, b"abc").unwrap();
+        let mut with = ChatMessage::new("user", "看这张");
+        with.images = vec![file.display().to_string(), "/no/such.png".into()];
+        let mut only = ChatMessage::new("user", "");
+        only.images = with.images[..1].to_vec();
+        let v = wire(&[ChatMessage::new("system", "p"), with, only]);
+        assert_eq!(v[0]["content"], "p", "没图的消息还是一段文字");
+        assert_eq!(v[1]["content"], json!([{"type": "text", "text": "看这张"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,YWJj"}}]), "读不到的那张跳过");
+        assert_eq!(v[2]["content"].as_array().unwrap().len(), 1, "只有图没有字");
+        std::fs::remove_file(file).unwrap();
     }
 }
