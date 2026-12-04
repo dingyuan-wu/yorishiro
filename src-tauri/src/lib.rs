@@ -1,7 +1,7 @@
 //! Tauri 外壳：只把前端的调用转给 yorishiro-core，不放业务逻辑。
 
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
 use tauri::{Manager, RunEvent, State};
@@ -10,7 +10,7 @@ use yorishiro_core::db::{Db, Message};
 use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
-use yorishiro_core::tool::Tools;
+use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
 use yorishiro_core::{config, context, llm, role};
 
 struct App {
@@ -19,6 +19,8 @@ struct App {
     images: ImageServer,
     /// 停止当前这次生成。同一时间只有一次生成，所以一个信号就够
     cancel: Cancel,
+    /// 等用户在确认卡片上回应的工具调用
+    pending: Pending,
 }
 
 #[derive(Clone, Serialize)]
@@ -29,6 +31,8 @@ enum StreamEvent {
     Tool { name: String, status: String },
     /// 工具产出的图片（PNG 的 base64），生成完立刻显示
     Image { b64: String },
+    /// 有后果的操作，等用户确认。用 resolve_confirm 带着 id 回应
+    Confirm { id: u64, card: Card },
     Done { message: Message },
 }
 
@@ -89,6 +93,41 @@ fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
     app.db.lock().map_err(err)?.set_in_context(id, on).map_err(err)
 }
 
+/// 把确认卡片发给界面，等用户点按钮。
+struct Ask<'a> {
+    pending: &'a Pending,
+    channel: &'a Channel<StreamEvent>,
+    dir: &'a Path,
+}
+
+impl Approver for Ask<'_> {
+    async fn ask(&self, card: Card) -> Decision {
+        let (id, answer) = self.pending.register();
+        let (tool, can_always) = (card.tool.clone(), card.can_always);
+        if self.channel.send(StreamEvent::Confirm { id, card }).is_err() {
+            return Decision::Deny;
+        }
+        // 这一轮被停止时这里直接被丢弃；发送端没了也按拒绝算
+        let decision = answer.await.unwrap_or(Decision::Deny);
+        if decision == Decision::Always && can_always {
+            // 记进配置，下一轮起这个工具不再问。写失败不影响这一次
+            if let Ok(cfg) = config::load(self.dir) {
+                let mut list = cfg.agent.auto_approve;
+                if !list.contains(&tool) {
+                    list.push(tool);
+                    let _ = config::save(self.dir, &Patch { agent_auto_approve: Some(list), ..Default::default() });
+                }
+            }
+        }
+        decision
+    }
+}
+
+#[tauri::command]
+fn resolve_confirm(app: State<App>, id: u64, decision: Decision) {
+    app.pending.resolve(id, decision);
+}
+
 /// 没有生成在进行时也无妨：下一轮开始前会清掉
 #[tauri::command]
 fn cancel(app: State<App>) {
@@ -141,7 +180,8 @@ async fn send(
     };
 
     app.cancel.reset();
-    let tools = Tools { cfg: &cfg, images: &app.images };
+    let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let tools = Tools::new(&cfg, &app.images, &ask);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -215,6 +255,7 @@ pub fn run() {
             db: Mutex::new(db),
             images,
             cancel: Cancel::default(),
+            pending: Pending::default(),
         })
         .invoke_handler(tauri::generate_handler![
             list_roles,
@@ -229,6 +270,7 @@ pub fn run() {
             history,
             send,
             cancel,
+            resolve_confirm,
             set_in_context,
             tool_image,
             open_data_dir,

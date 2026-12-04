@@ -159,6 +159,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, ...rol
 }
 
 type Save = (patch: ConfigPatch) => Promise<void>;
+const TOOL_LABELS: Record<string, string> = { write_file: "写文件", open: "打开网址或应用" };
 
 /** 地址是不是指向本机。空地址按本机算（沿用上面的配置） */
 function isLocal(url: string) {
@@ -344,15 +345,30 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
           ))}
         </div>
       </Row>
+      <Row title="执行命令" note="默认关闭。打开后角色可以提出要执行的命令，每一条都会先给你看原文，由你确认">
+        <Switch on={cfg.agent.shell} label="允许角色提出要执行的命令" onChange={(on) => save({ agent_shell: on })} />
+      </Row>
+      <Row
+        title="不再询问的操作"
+        note={cfg.agent.auto_approve.length ? "点一下撤销，下次又会先问你" : "还没有。在确认卡片上选「以后不再问」后会出现在这里"}
+      >
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          {cfg.agent.auto_approve.map((name) => (
+            <button key={name} className="btn chip" onClick={() => save({ agent_auto_approve: cfg.agent.auto_approve.filter((n) => n !== name) })}>
+              {TOOL_LABELS[name] ?? name}　×
+            </button>
+          ))}
+        </div>
+      </Row>
       <div className="stack">
         <div className="field">
-          <label htmlFor="g-dirs">允许读取的目录（一行一个）</label>
+          <label htmlFor="g-dirs">允许读写的目录（一行一个）</label>
           <textarea
             id="g-dirs"
             rows={3}
             spellCheck={false}
             defaultValue={cfg.agent.allowed_dirs.join("\n")}
-            placeholder={"留空则角色不能读任何文件\n~/Documents/notes"}
+            placeholder={"留空则角色不能读写任何文件\n~/Documents/notes"}
             onBlur={(e) => {
               const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
               if (dirs.join("\n") !== cfg.agent.allowed_dirs.join("\n")) save({ agent_allowed_dirs: dirs });

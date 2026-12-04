@@ -75,6 +75,10 @@ pub struct AgentConfig {
     pub model: String,
     /// 文件类工具能访问的目录。为空就没有文件工具
     pub allowed_dirs: Vec<String>,
+    /// 用户选过「以后不再问」的工具。只对改本机东西的那一级有效
+    pub auto_approve: Vec<String>,
+    /// 是否开放执行命令的工具。默认关
+    pub shell: bool,
 }
 
 impl Config {
@@ -144,6 +148,8 @@ pub struct Patch {
     pub image_autostart: Option<bool>,
     pub agent_model: Option<String>,
     pub agent_allowed_dirs: Option<Vec<String>>,
+    pub agent_auto_approve: Option<Vec<String>>,
+    pub agent_shell: Option<bool>,
 }
 
 fn check_models(models: &[Model]) -> Result<()> {
@@ -179,11 +185,13 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if let Some(n) = patch.history_budget {
         t.insert("history_budget".into(), (n as i64).into());
     }
-    let nested: [(&str, &str, Option<toml::Value>); 4] = [
+    let nested: [(&str, &str, Option<toml::Value>); 6] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),
+        ("agent", "auto_approve", patch.agent_auto_approve.clone().map(Into::into)),
+        ("agent", "shell", patch.agent_shell.map(Into::into)),
     ];
     for (section, k, v) in nested {
         let Some(v) = v else { continue };

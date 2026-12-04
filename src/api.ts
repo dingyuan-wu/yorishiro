@@ -17,6 +17,19 @@ export interface ToolRecord {
   image: string | null;
 }
 
+/** 确认卡片：内容由程序从工具的真实参数生成 */
+export interface Card {
+  tool: string;
+  title: string;
+  /** [标签, 内容] */
+  lines: [string, string][];
+  risk: "write" | "external";
+  /** 能不能选「以后不再问」 */
+  can_always: boolean;
+}
+
+export type Decision = "approve" | "always" | "deny";
+
 export interface Message {
   id: number;
   sender: "user" | "assistant";
@@ -44,7 +57,14 @@ export interface Config {
   history_budget: number;
   image: { url: string; command: string[]; autostart: boolean };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
-  agent: { model: string; allowed_dirs: string[] };
+  agent: {
+    model: string;
+    allowed_dirs: string[];
+    /** 选过「以后不再问」的工具 */
+    auto_approve: string[];
+    /** 是否开放执行命令的工具 */
+    shell: boolean;
+  };
 }
 
 /** 只写给出的键，其余不动 */
@@ -57,6 +77,8 @@ export interface ConfigPatch {
   image_autostart?: boolean;
   agent_model?: string;
   agent_allowed_dirs?: string[];
+  agent_auto_approve?: string[];
+  agent_shell?: boolean;
 }
 
 /** [相对路径, 内容] */
@@ -68,6 +90,8 @@ export type StreamEvent =
   | { type: "tool"; name: string; status: "start" | "ok" | "error" | "cancelled" }
   /** 工具刚产出的图片，PNG 的 base64 */
   | { type: "image"; b64: string }
+  /** 有后果的操作在等用户确认，用 resolveConfirm 回应 */
+  | { type: "confirm"; id: number; card: Card }
   | { type: "done"; message: Message };
 
 /** 本地生图服务状态。managed：由本应用拉起，只有这种能在应用里停止 */
@@ -110,6 +134,7 @@ export const api = {
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
   cancel: () => invoke<void>("cancel"),
+  resolveConfirm: (id: number, decision: Decision) => invoke<void>("resolve_confirm", { id, decision }),
   /** 读历史消息里工具产出的图片 */
   toolImage: (path: string) => invoke<ArrayBuffer>("tool_image", { path }),
   /** on=false：这条消息保留但不再发给模型（「不像她」） */

@@ -381,3 +381,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .model-acts .test-out { flex: 1; min-width: 0; font-size: 12px; color: var(--mute); }
 .model-acts .btn, .model-row .btn { min-height: 36px; padding: 0 14px; font-size: 13px; }
 .seg.wrap { flex-wrap: wrap; border-radius: 22px; }
+
+/* ---- 确认卡片里的参数：标签在前，内容可能很长（文件开头、命令原文） */
+.card p { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); max-height: 132px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card p b { color: var(--ink); font-weight: 500; }
+.btn.chip { min-height: 32px; padding: 0 12px; font: 500 12px var(--mono); }

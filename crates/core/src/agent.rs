@@ -65,7 +65,7 @@ pub trait Exec {
     fn exec(&mut self, name: &str, args: &str) -> impl Future<Output = Output> + Send;
 }
 
-impl Exec for crate::tool::Tools<'_> {
+impl<A: crate::tool::Approver> Exec for crate::tool::Tools<'_, A> {
     fn exec(&mut self, name: &str, args: &str) -> impl Future<Output = Output> + Send {
         self.run(name, args)
     }
@@ -179,7 +179,9 @@ async fn run(
                 args: call.arguments.clone(),
                 result: result.as_ref().map_or_else(|| "Cancelled by the user.".into(), |r| r.text.clone()),
                 status: match &result {
+                    // 这一轮被停止，或者用户在确认卡片上点了取消
                     None => "cancelled",
+                    Some(r) if r.declined => "cancelled",
                     Some(r) if r.ok => "ok",
                     Some(_) => "error",
                 }
@@ -215,7 +217,7 @@ mod tests {
         json!({"content": s})
     }
     fn ok(text: &str) -> Output {
-        Output { text: text.into(), ok: true, image: None }
+        Output { text: text.into(), ok: true, ..Default::default() }
     }
     /// 假的执行方：等一会儿（可以是零）再返回闭包给的结果
     struct Fake<F>(F, Duration);
@@ -269,7 +271,7 @@ mod tests {
             persona(),
             &tools(),
             &Cancel::default(),
-            fake(|_, args| if args == "{}" { Output { text: "Error: missing path".into(), ok: false, image: None } } else { ok("你好") }),
+            fake(|_, args| if args == "{}" { Output { text: "Error: missing path".into(), ..Default::default() } } else { ok("你好") }),
             |e| match e {
                 Event::Delta(t) => log.push(format!("say:{t}")),
                 Event::ToolStart { name, .. } => log.push(format!("start:{name}")),

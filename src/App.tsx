@@ -1,5 +1,5 @@
 import { CSSProperties, FormEvent, Fragment, useEffect, useRef, useState } from "react";
-import { api, Message, Role, ToolRecord } from "./api";
+import { api, Card, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 
 type Mood = "idle" | "listen" | "think" | "talk" | "poke" | "pleased";
@@ -7,7 +7,9 @@ const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "
 // ponytail: 戳一下的反应是固定的几句中性的话；要贴合角色时从角色目录里读
 const POKES = ["……", "嗯？", "在。", "？"];
 
-const TOOL_NAMES: Record<string, string> = { list_dir: "列目录", read_file: "读文件", fetch_url: "抓网页", generate_image: "画图" };
+const TOOL_NAMES: Record<string, string> = {
+  list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
+};
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
 
@@ -34,6 +36,8 @@ export default function App() {
   /** 正在执行的工具；生成中刚画出来的图 */
   const [activity, setActivity] = useState<string>();
   const [liveImages, setLiveImages] = useState<string[]>([]);
+  /** 这一轮里出现过的确认卡片；decision 有值表示已经回应 */
+  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
   const [toast, setToast] = useState({ text: "", on: false });
@@ -133,7 +137,7 @@ export default function App() {
   }, [settings]);
   useEffect(() => {
     log.current?.scrollTo(0, log.current.scrollHeight);
-  }, [messages, streaming, error, activity, liveImages]);
+  }, [messages, streaming, error, activity, liveImages, confirms]);
 
   // 生成中不切换角色，否则回复会显示到别的角色下面
   function nextRole() {
@@ -204,6 +208,7 @@ export default function App() {
           setActivity(ev.status === "start" ? ev.name : undefined);
           if (ev.status === "start") setMood("think");
         } else if (ev.type === "image") setLiveImages((l) => [...l, ev.b64]);
+        else if (ev.type === "confirm") setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
         else setMessages((m) => [...m, ev.message]);
       });
       // 一个字都没收到就被停止时，直接回到平静
@@ -216,7 +221,13 @@ export default function App() {
       setStreaming(null);
       setActivity(undefined);
       setLiveImages([]);
+      setConfirms([]);
     }
+  }
+
+  function decide(id: number, decision: Decision) {
+    setConfirms((l) => l.map((c) => (c.id === id ? { ...c, decision } : c)));
+    api.resolveConfirm(id, decision).catch((e) => flash(String(e)));
   }
 
   /** 「不像她」：这条回复保留，但不再发给模型；再点一次撤销 */
@@ -315,7 +326,21 @@ export default function App() {
             ))}
             {streaming && <div className="msg her">{streaming}</div>}
             {liveImages.map((b64, i) => <img key={i} className="msg-img" src={`data:image/png;base64,${b64}`} alt="生成的图片" />)}
-            {activity && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
+            {confirms.map(({ id, card, decision }) => (
+              <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
+                <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
+                <strong>{card.title}</strong>
+                {card.lines.map(([label, value]) => <p key={label}><b>{label}</b>{value}</p>)}
+                <div className="acts">
+                  <button disabled={!!decision} onClick={() => decide(id, "deny")}>{decision === "deny" ? "已取消" : "取消"}</button>
+                  {card.can_always && (
+                    <button disabled={!!decision} onClick={() => decide(id, "always")}>{decision === "always" ? "已确认，以后不再问" : "以后不再问"}</button>
+                  )}
+                  <button data-confirm="" disabled={!!decision} onClick={() => decide(id, "approve")}>{decision === "approve" ? "已确认" : "确认"}</button>
+                </div>
+              </section>
+            ))}
+            {activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {error && <div className="err-line">{error}</div>}
           </div>
 

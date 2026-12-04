@@ -6,9 +6,15 @@
 use crate::config::Config;
 use crate::image::{self, Image, ImageRequest, ImageServer};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// 返回给模型的内容超过这么多字符就截断
 const MAX_OUTPUT_CHARS: usize = 4000;
@@ -16,8 +22,9 @@ const MAX_FILE_BYTES: u64 = 200 * 1024;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 200;
 
-/// 决定要不要用户确认。A1 里只有 Read，Write / External 在接入确认流程时启用。
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 决定要不要用户确认。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Risk {
     /// 只读，或只在本机产生无害的结果：直接执行
     Read,
@@ -42,20 +49,94 @@ pub struct Output {
     pub ok: bool,
     /// 工具产出的图片，由界面显示；模型只看到 `text` 里的路径
     pub image: Option<Image>,
+    /// 用户在确认卡片上点了取消
+    pub declined: bool,
 }
 
 impl Output {
     fn err(text: impl Into<String>) -> Self {
-        Self { text: format!("Error: {}", text.into()), ok: false, image: None }
+        Self { text: format!("Error: {}", text.into()), ok: false, ..Default::default() }
+    }
+    fn ok(text: String) -> Self {
+        Self { text, ok: true, ..Default::default() }
     }
 }
 
-pub struct Tools<'a> {
-    pub cfg: &'a Config,
-    pub images: &'a ImageServer,
+/// 确认卡片：给用户看的，所以是中文。内容由程序从工具的真实参数生成，不是模型写的描述，
+/// 这样模型被网页里的文字带偏时，用户能在卡片上看出来。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Card {
+    pub tool: String,
+    pub title: String,
+    /// （标签，内容）
+    pub lines: Vec<(String, String)>,
+    pub risk: Risk,
+    /// 能不能选「以后不再问」
+    pub can_always: bool,
 }
 
-impl Tools<'_> {
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Approve,
+    /// 同意，并且这个工具以后不再问
+    Always,
+    Deny,
+}
+
+/// 向用户要确认的一方。
+pub trait Approver: Sync {
+    fn ask(&self, card: Card) -> impl Future<Output = Decision> + Send;
+}
+
+/// 没有人可以问的场合：一律拒绝。
+pub struct NoApprover;
+impl Approver for NoApprover {
+    async fn ask(&self, _: Card) -> Decision {
+        Decision::Deny
+    }
+}
+
+/// 等用户回应的确认。界面发事件、用户点按钮、再由另一个命令送回结果，中间靠编号对上。
+#[derive(Default)]
+pub struct Pending {
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
+}
+
+impl Pending {
+    pub fn register(&self) -> (u64, oneshot::Receiver<Decision>) {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut w) = self.waiting.lock() {
+            w.insert(id, tx);
+        }
+        (id, rx)
+    }
+
+    /// 等的那一方已经不在了（比如这一轮被停止）就什么都不做。
+    pub fn resolve(&self, id: u64, decision: Decision) {
+        if let Some(tx) = self.waiting.lock().ok().and_then(|mut w| w.remove(&id)) {
+            let _ = tx.send(decision);
+        }
+    }
+}
+
+pub struct Tools<'a, A> {
+    pub cfg: &'a Config,
+    pub images: &'a ImageServer,
+    pub approver: &'a A,
+    /// 这一轮里读过本机的数据。之后的联网请求要确认，
+    /// 否则网页里的一段文字可以诱导模型先读文件、再把内容拼进网址发出去
+    read_local: AtomicBool,
+}
+
+impl<'a, A: Approver> Tools<'a, A> {
+    /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
+    pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A) -> Self {
+        Self { cfg, images, approver, read_local: AtomicBool::new(false) }
+    }
+
     /// 当前可用的工具。没配允许访问的目录就没有文件工具。
     pub fn specs(&self) -> Vec<Spec> {
         let short = Duration::from_secs(30);
@@ -75,6 +156,32 @@ impl Tools<'_> {
                 parameters: path("Absolute path of the file. `~` means the home directory."),
                 risk: Risk::Read,
                 timeout: short,
+            });
+            out.push(Spec {
+                name: "write_file",
+                description: "Create or overwrite a text file on the user's computer, inside the allowed directories. The user is asked to confirm first.",
+                parameters: json!({"type": "object", "properties": {
+                    "path": {"type": "string", "description": "Absolute path of the file. `~` means the home directory. Its folder must already exist."},
+                    "content": {"type": "string", "description": "The full text to put in the file."}
+                }, "required": ["path", "content"]}),
+                risk: Risk::Write,
+                timeout: short,
+            });
+        }
+        out.push(Spec {
+            name: "open",
+            description: "Open a web page in the user's browser, or launch an application on their Mac. The user is asked to confirm first.",
+            parameters: json!({"type": "object", "properties": {"target": {"type": "string", "description": "A URL starting with http:// or https://, or the name of an application such as Safari."}}, "required": ["target"]}),
+            risk: Risk::Write,
+            timeout: short,
+        });
+        if self.cfg.agent.shell {
+            out.push(Spec {
+                name: "run_shell",
+                description: "Run a shell command on the user's Mac and return its output. The user sees the exact command and must confirm every time.",
+                parameters: json!({"type": "object", "properties": {"command": {"type": "string", "description": "The command line to run with zsh, from the home directory."}}, "required": ["command"]}),
+                risk: Risk::External,
+                timeout: Duration::from_secs(60),
             });
         }
         out.push(Spec {
@@ -121,22 +228,69 @@ impl Tools<'_> {
             return Output::err(e);
         }
         let s = |k: &str| args[k].as_str().unwrap_or_default();
+
+        // 要不要先问用户。等用户的时间不算进工具的超时
+        let risk = if name == "fetch_url" && self.read_local.load(Ordering::SeqCst) { Risk::External } else { spec.risk };
+        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| n == name);
+        if risk != Risk::Read && !skip {
+            // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
+            let card = match self.card(name, &args, risk) {
+                Ok(card) => card,
+                Err(e) => return Output::err(e),
+            };
+            if self.approver.ask(card).await == Decision::Deny {
+                return Output {
+                    text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(),
+                    declined: true,
+                    ..Default::default()
+                };
+            }
+        }
+
         let work = async {
             match name {
                 "list_dir" => list_dir(self.cfg, s("path")),
                 "read_file" => read_file(self.cfg, s("path")),
+                "write_file" => write_file(self.cfg, s("path"), s("content")),
+                "open" => open(s("target")).await,
+                "run_shell" => run_shell(s("command")).await,
                 "fetch_url" => fetch_url(s("url")).await,
                 "generate_image" => return self.generate_image(s("prompt"), args["size"].as_str()).await,
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
-            .map_or_else(Output::err, |text| Output { text, ok: true, image: None })
+            .map_or_else(Output::err, Output::ok)
         };
         let mut out = match tokio::time::timeout(spec.timeout, work).await {
             Ok(out) => out,
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
+        if out.ok && matches!(name, "list_dir" | "read_file") {
+            self.read_local.store(true, Ordering::SeqCst);
+        }
         out.text = truncate(out.text);
         out
+    }
+
+    /// 从工具的真实参数生成确认卡片。
+    fn card(&self, name: &str, args: &Value, risk: Risk) -> Result<Card, String> {
+        let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+        let line = |label: &str, value: String| (label.to_string(), value);
+        let (title, lines) = match name {
+            "write_file" => {
+                let (path, content) = (resolve_new(self.cfg, &s("path"))?, s("content"));
+                let mut lines = vec![line("路径", path.display().to_string()), line("长度", format!("{} 字", content.chars().count()))];
+                if path.exists() {
+                    lines.push(line("注意", "会覆盖已有的文件".into()));
+                }
+                lines.push(line("开头", content.chars().take(200).collect()));
+                ("写入文件", lines)
+            }
+            "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
+            "run_shell" => ("执行命令", vec![line("命令", s("command")), line("工作目录", dirs::home_dir().unwrap_or_default().display().to_string())]),
+            "fetch_url" => ("访问网页", vec![line("网址", s("url")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
+            _ => (name, vec![line("参数", args.to_string())]),
+        };
+        Ok(Card { tool: name.into(), title: title.into(), lines, risk, can_always: risk == Risk::Write })
     }
 
     async fn generate_image(&self, prompt: &str, size: Option<&str>) -> Output {
@@ -147,6 +301,7 @@ impl Tools<'_> {
                     text: format!("The image was generated and is now shown to the user. Saved at {}.", img.path),
                     ok: true,
                     image: Some(img),
+                    declined: false,
                 },
                 None => Output::err("the image service returned no image."),
             },
@@ -253,6 +408,80 @@ fn read_file(cfg: &Config, path: &str) -> Result<String, String> {
         .map_err(|_| format!("`{path}` is not a text file."))
 }
 
+/// 要写的文件可能还不存在，所以校验的是它所在的目录：目录必须存在、解析符号链接后在允许的范围里。
+fn resolve_new(cfg: &Config, path: &str) -> Result<PathBuf, String> {
+    let p = expand(path.trim());
+    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+        return Err(format!("`{path}` is not a file path."));
+    };
+    let dir = resolve(cfg, &parent.display().to_string()).map_err(|e| e.replace(&parent.display().to_string(), path))?;
+    let target = dir.join(name);
+    // 目标本身如果是符号链接，写进去就写到别处了
+    if target.is_symlink() || target.is_dir() {
+        return Err(format!("`{path}` is a directory or a link, not a regular file."));
+    }
+    Ok(target)
+}
+
+fn write_file(cfg: &Config, path: &str, content: &str) -> Result<String, String> {
+    if content.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!("the content is too large ({} KB; the limit is {} KB).", content.len() / 1024, MAX_FILE_BYTES / 1024));
+    }
+    let target = resolve_new(cfg, path)?;
+    std::fs::write(&target, content).map_err(|e| e.to_string())?;
+    Ok(format!("Wrote {} characters to {}.", content.chars().count(), target.display()))
+}
+
+fn is_url(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// 只接受网址或应用名。应用名里不许有路径分隔符和开头的减号，免得被当成 `open` 的别的参数。
+fn open_target(target: &str) -> Result<String, String> {
+    let t = target.trim();
+    let app_ok = !t.is_empty() && !t.starts_with('-') && t.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c));
+    if is_url(t) || app_ok {
+        Ok(t.to_string())
+    } else {
+        Err(format!("`{target}` is neither an http(s) URL nor an application name."))
+    }
+}
+
+async fn open(target: &str) -> Result<String, String> {
+    let t = open_target(target)?;
+    let mut cmd = tokio::process::Command::new("/usr/bin/open");
+    if !is_url(&t) {
+        cmd.arg("-a");
+    }
+    let out = cmd.arg(&t).output().await.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(format!("Opened {t}."))
+    } else {
+        Err(format!("could not open `{t}`: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+async fn run_shell(command: &str) -> Result<String, String> {
+    let out = tokio::process::Command::new("/bin/zsh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(dirs::home_dir().unwrap_or_default())
+        .stdin(std::process::Stdio::null())
+        // 超时或这一轮被停止时，future 被丢弃，进程跟着结束
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
+    let mut report = format!("exit code: {}", out.status.code().map_or("killed".into(), |c| c.to_string()));
+    for (label, body) in [("stdout", text(&out.stdout)), ("stderr", text(&out.stderr))] {
+        if !body.is_empty() {
+            report.push_str(&format!("\n{label}:\n{body}"));
+        }
+    }
+    Ok(report)
+}
+
 async fn fetch_url(url: &str) -> Result<String, String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -352,7 +581,7 @@ mod tests {
     #[test]
     fn file_tools_stay_inside_allowed_dirs() {
         let (d, cfg, images) = setup("files");
-        let tools = Tools { cfg: &cfg, images: &images };
+        let tools = Tools::new(&cfg, &images, &NoApprover);
         let run = |name: &str, args: Value| block_on(tools.run(name, &args.to_string()));
         let p = |rel: &str| d.join(rel).display().to_string();
 
@@ -383,11 +612,120 @@ mod tests {
     fn no_file_tools_without_allowed_dirs() {
         let (d, mut cfg, images) = setup("nodirs");
         cfg.agent.allowed_dirs.clear();
-        let tools = Tools { cfg: &cfg, images: &images };
+        let tools = Tools::new(&cfg, &images, &NoApprover);
         let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-        assert_eq!(names, ["fetch_url", "generate_image"]);
+        assert_eq!(names, ["open", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
         assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 假的用户：按预先定好的回答，并记下看到的每张卡片。
+    struct Scripted(Decision, Mutex<Vec<Card>>);
+    impl Approver for Scripted {
+        async fn ask(&self, card: Card) -> Decision {
+            self.1.lock().unwrap().push(card);
+            self.0
+        }
+    }
+    fn user(d: Decision) -> Scripted {
+        Scripted(d, Mutex::new(vec![]))
+    }
+
+    #[test]
+    fn write_needs_confirmation_and_shows_real_arguments() {
+        let (d, cfg, images) = setup("write");
+        let p = |rel: &str| d.join(rel).display().to_string();
+        let args = |rel: &str| json!({"path": p(rel), "content": "新内容"}).to_string();
+
+        // 取消：文件不动，结果标成被拒绝
+        let no = user(Decision::Deny);
+        let out = block_on(Tools::new(&cfg, &images, &no).run("write_file", &args("ok/a.md")));
+        assert!(out.declined && !out.ok);
+        assert_eq!(std::fs::read_to_string(d.join("ok/a.md")).unwrap(), "你好");
+        // 卡片上是解析后的真实路径和内容，并提示会覆盖
+        let card = no.1.lock().unwrap()[0].clone();
+        assert_eq!((card.title.as_str(), card.risk, card.can_always), ("写入文件", Risk::Write, true));
+        assert!(card.lines[0].1.ends_with("ok/a.md") && card.lines.iter().any(|l| l.1.contains("覆盖")));
+        assert_eq!(card.lines.last().unwrap().1, "新内容");
+
+        // 确认：写入
+        let yes = user(Decision::Approve);
+        let out = block_on(Tools::new(&cfg, &images, &yes).run("write_file", &args("ok/new.md")));
+        assert!(out.ok, "{}", out.text);
+        assert_eq!(std::fs::read_to_string(d.join("ok/new.md")).unwrap(), "新内容");
+
+        // 越界的路径在弹卡片之前就报错，不拿去打扰用户
+        let yes = user(Decision::Approve);
+        let tools = Tools::new(&cfg, &images, &yes);
+        for bad in ["secret/x.md", "ok/link/x.md", "ok/nodir/x.md", "ok/sub"] {
+            assert!(!block_on(tools.run("write_file", &args(bad))).ok, "{bad}");
+        }
+        assert!(yes.1.lock().unwrap().is_empty() && !d.join("secret/x.md").exists());
+
+        // 选过「以后不再问」的工具直接执行
+        let mut auto = cfg.clone();
+        auto.agent.auto_approve = vec!["write_file".into()];
+        let nobody = user(Decision::Deny);
+        assert!(block_on(Tools::new(&auto, &images, &nobody).run("write_file", &args("ok/auto.md"))).ok);
+        assert!(nobody.1.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// 读过本机的文件之后，同一轮里再联网就要确认；没读过则不用。
+    #[test]
+    fn network_after_local_read_needs_confirmation() {
+        let (d, cfg, images) = setup("taint");
+        let no = user(Decision::Deny);
+        let tools = Tools::new(&cfg, &images, &no);
+        let fetch = || block_on(tools.run("fetch_url", r#"{"url":"http://127.0.0.1:9/x?d=secret"}"#));
+
+        let out = fetch();
+        assert!(!out.declined && no.1.lock().unwrap().is_empty(), "没读过本机数据：直接去抓（这里连不上而已）");
+        assert!(block_on(tools.run("read_file", &json!({"path": d.join("ok/a.md")}).to_string())).ok);
+        let out = fetch();
+        assert!(out.declined);
+        let card = no.1.lock().unwrap()[0].clone();
+        assert_eq!((card.risk, card.can_always), (Risk::External, false));
+        assert!(card.lines[0].1.contains("d=secret"), "卡片上能看到完整的网址");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shell_is_off_by_default_and_always_asks() {
+        let (d, mut cfg, images) = setup("shell");
+        let yes = user(Decision::Approve);
+        assert!(block_on(Tools::new(&cfg, &images, &yes).run("run_shell", r#"{"command":"echo hi"}"#)).text.contains("unknown tool"));
+
+        cfg.agent.shell = true;
+        cfg.agent.auto_approve = vec!["run_shell".into()]; // 写进免确认名单也没用
+        let tools = Tools::new(&cfg, &images, &yes);
+        let out = block_on(tools.run("run_shell", r#"{"command":"echo hi; echo oops >&2; exit 3"}"#));
+        assert_eq!(out.text, "exit code: 3\nstdout:\nhi\nstderr:\noops");
+        let card = yes.1.lock().unwrap()[0].clone();
+        assert_eq!((card.risk, card.can_always, card.lines[0].1.as_str()), (Risk::External, false, "echo hi; echo oops >&2; exit 3"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn open_accepts_only_urls_and_app_names() {
+        assert!(open_target("https://example.com/a?b=1").is_ok());
+        assert!(open_target("Visual Studio Code").is_ok());
+        for bad in ["-a Terminal", "/etc/passwd", "file:///etc/passwd", "Safari; rm -rf ~", "", "../x"] {
+            assert!(open_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pending_matches_answers_by_id() {
+        let pending = Pending::default();
+        let (a, rx_a) = pending.register();
+        let (b, rx_b) = pending.register();
+        pending.resolve(b, Decision::Always);
+        pending.resolve(a, Decision::Deny);
+        pending.resolve(a, Decision::Approve); // 已经答过，忽略
+        pending.resolve(99, Decision::Approve); // 没有这个编号，忽略
+        assert_eq!(block_on(rx_a).unwrap(), Decision::Deny);
+        assert_eq!(block_on(rx_b).unwrap(), Decision::Always);
     }
 
     #[test]
@@ -412,7 +750,7 @@ mod tests {
         let (d, mut cfg, images) = setup("image");
         cfg.image.url = "http://127.0.0.1:9".into();
         cfg.image.autostart = false;
-        let tools = Tools { cfg: &cfg, images: &images };
+        let tools = Tools::new(&cfg, &images, &NoApprover);
         let out = block_on(tools.run("generate_image", r#"{"prompt":"a cat"}"#));
         assert!(!out.ok && out.text.contains("could not generate the image"), "{}", out.text);
         std::fs::remove_dir_all(d).unwrap();
