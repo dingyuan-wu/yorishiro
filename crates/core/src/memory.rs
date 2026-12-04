@@ -33,7 +33,7 @@ fn file(home: &Path, name: &str) -> std::result::Result<PathBuf, String> {
 }
 
 /// 把文件拆成（说明，正文）。开头两行 `---` 之间是元数据，只认 `description:` 这一项。
-fn split(text: &str) -> (String, &str) {
+pub(crate) fn split(text: &str) -> (String, &str) {
     let Some(rest) = text.strip_prefix("---\n") else { return (String::new(), text) };
     let Some((meta, body)) = rest.split_once("\n---") else { return (String::new(), text) };
     let description = meta.lines().find_map(|l| l.strip_prefix("description:")).unwrap_or_default().trim();

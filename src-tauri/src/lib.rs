@@ -12,7 +12,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, llm, memory, role};
+use yorishiro_core::{config, context, judge, llm, memory, role, skill};
 
 struct App {
     dir: PathBuf,
@@ -72,6 +72,11 @@ fn read_role_file(app: State<App>, slug: String, path: String) -> Result<Respons
 #[tauri::command]
 fn save_role_files(app: State<App>, slug: String, files: Vec<(String, String)>) -> Result<(), String> {
     role::save_files(&app.dir, &slug, &files).map_err(err)
+}
+
+#[tauri::command]
+fn list_skills(app: State<App>) -> Vec<skill::Skill> {
+    skill::list(&app.dir)
 }
 
 #[tauri::command]
@@ -205,6 +210,9 @@ async fn send(
             // 长期记忆只带索引，内容由她需要时自己用工具打开
             memory: Some(&memory::index(&app.dir)),
             summary: &db.summary(thread).map_err(err)?.map(|s| s.1).unwrap_or_default(),
+            skills: &skill::index(&app.dir),
+            // 用户用 /名字 指定的技能，整份放进上下文
+            active_skills: &skill::active(&app.dir, &history, cfg.history_budget),
         };
         let messages = context::assemble(&role.prompt, &history, cfg.history_budget, &extras);
         // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
@@ -309,6 +317,7 @@ async fn generate_image(app: State<'_, App>, req: ImageRequest) -> Result<Vec<Im
 pub fn run() {
     let dir = config::data_dir();
     std::fs::create_dir_all(&dir).expect("无法创建数据目录");
+    skill::seed(&dir);
     let db = Db::open(&dir.join("yorishiro.db")).expect("无法打开数据库");
     let images = ImageServer::new(&dir);
 
@@ -323,6 +332,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_roles,
+            list_skills,
             create_role,
             delete_role,
             role_files,

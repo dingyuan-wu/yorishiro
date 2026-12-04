@@ -138,6 +138,8 @@ export const api = {
   openDataDir: () => invoke<void>("open_data_dir"),
 
   listRoles: () => invoke<Role[]>("list_roles"),
+  /** 数据目录 skills/ 下的技能；对话里以 /名字 开头就是指定用它 */
+  listSkills: () => invoke<{ name: string; description: string }[]>("list_skills"),
   /** files 里必须有 prompt.md */
   createRole: (slug: string, files: RoleFile[]) => invoke<void>("create_role", { slug, files }),
   /** 移到废纸篓；最后一个角色不能删 */

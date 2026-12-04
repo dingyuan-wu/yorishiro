@@ -8,7 +8,7 @@ const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "
 const POKES = ["……", "嗯？", "在。", "？"];
 
 const TOOL_NAMES: Record<string, string> = {
-  memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
+  skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
 };
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
@@ -30,6 +30,7 @@ export default function App() {
   const [slug, setSlug] = useState<string>();
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
+  const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
   const [error, setError] = useState<string>();
@@ -201,6 +202,9 @@ export default function App() {
     portrait.current?.classList.add("hit");
   }
 
+  // 输入以 / 开头、还没打空格时，列出名字对得上的技能
+  const skillHints = /^\/[a-z0-9-]*$/.test(draft) ? skills.filter((s) => s.name.startsWith(draft.slice(1))) : [];
+
   async function send(e: FormEvent) {
     e.preventDefault();
     const text = draft.trim();
@@ -367,6 +371,17 @@ export default function App() {
             {error && <div className="err-line">{error}</div>}
           </div>
 
+          {skillHints.length > 0 && (
+            <ul className="skill-hints" aria-label="技能">
+              {skillHints.map((s) => (
+                <li key={s.name}>
+                  <button type="button" onClick={() => { setDraft(`/${s.name} `); input.current?.focus(); }}>
+                    <b>/{s.name}</b><span>{s.description}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <form id="composer" onSubmit={send}>
             <label htmlFor="input">TO {title}</label>
             <input
@@ -376,8 +391,17 @@ export default function App() {
               autoComplete="off"
               value={draft}
               placeholder={current ? `对${current.name}说点什么` : ""}
+              onKeyDown={(e) => {
+                // Tab 补全成第一个匹配的技能
+                if (e.key === "Tab" && skillHints.length) {
+                  e.preventDefault();
+                  setDraft(`/${skillHints[0].name} `);
+                }
+              }}
               onChange={(e) => {
                 setDraft(e.target.value);
+                // 刚打出 / 时取一次技能列表：技能是磁盘上的文件，随时可能增减
+                if (e.target.value === "/") api.listSkills().then(setSkills).catch(() => {});
                 if (busy) return;
                 setMood("listen");
                 later("typing", 1300, () => moodRef.current === "listen" && setMood("idle"));

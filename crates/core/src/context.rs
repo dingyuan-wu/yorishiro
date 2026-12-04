@@ -3,8 +3,8 @@
 //!
 //! 目标结构（现在做了 1、4、5，记忆和摘要接入时补 2、3）：
 //!   1. 人设 + 平台规则        固定，可缓存
-//!   2. 核心记忆               有上限
-//!   3. 检索到的往事 + 滚动摘要
+//!   2. 长期记忆的索引 + 对话摘要 + 技能的索引、用户指定的技能
+//!   3. （空）
 //!   4. 最近若干轮原文          受 budget 限制
 //!   5. 风格锚点 + 当前时间
 
@@ -103,6 +103,10 @@ pub struct Extras<'a> {
     pub memory: Option<&'a str>,
     /// 已经挤出窗口的那部分对话的摘要
     pub summary: &'a str,
+    /// 技能的索引：每个技能一行。空串表示没有技能
+    pub skills: &'a str,
+    /// 用户用 `/名字` 指定的技能（名字，正文），整份带上
+    pub active_skills: &'a [(String, String)],
 }
 
 /// 历史窗口从第几条开始。`budget` 只约束历史原文：从最新往回取，取到超预算为止，最新一条总是保留。
@@ -147,6 +151,18 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     }
     if !x.summary.trim().is_empty() {
         memory.push(format!("(Earlier in this conversation, summarised:\n{})", x.summary.trim()));
+    }
+    if !x.skills.is_empty() {
+        memory.push(format!(
+            "(Skills: written instructions for particular kinds of task. When a task matches one, open it with the `skill` tool and follow it:\n{}\n\
+             The user can also pick one by starting a message with /name.)",
+            x.skills
+        ));
+    }
+    for (name, body) in x.active_skills {
+        memory.push(format!(
+            "(The user asked for the skill `{name}` by writing /{name}. It is already open, so do not call the `skill` tool for it. Its instructions follow. Carry the task out by them, in your own voice.)\n\n{body}"
+        ));
     }
     if !memory.is_empty() {
         out.push(ChatMessage::new("system", memory.join("\n\n")));
@@ -229,6 +245,10 @@ mod tests {
         let empty = assemble("p", &h, 2, &Extras { memory: Some(""), ..Default::default() });
         assert!(empty[1].content.contains("is empty") && empty[1].content.contains("memory_write"));
         assert_eq!(assemble("p", &h, 2, &Extras::default()).len(), 2);
+        // 技能：索引和用户指定的那份正文都跟在人设后面
+        let active = [("weekly".to_string(), "先列提纲。".to_string())];
+        let out = assemble("p", &h, 2, &Extras { skills: "- weekly — Write the weekly report", active_skills: &active, ..Default::default() });
+        assert!(out[1].content.contains("- weekly — Write the weekly report") && out[1].content.contains("/weekly") && out[1].content.ends_with("先列提纲。"));
     }
 
     #[test]

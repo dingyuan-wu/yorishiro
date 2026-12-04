@@ -154,6 +154,10 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, ...rol
                 title="长期记忆"
                 note={<>她记得的关于你的事，是数据目录下 <span style={{ fontFamily: "var(--mono)" }}>memory/</span> 里的 md 文件，所有角色共用。由她自己读写，你也可以直接打开改或者删</>}
               />
+              <Row
+                title="技能"
+                note={<>写给她的做事说明，在数据目录下 <span style={{ fontFamily: "var(--mono)" }}>skills/名字/SKILL.md</span>，格式和 Claude 的 skill 一样。她觉得用得上时会自己打开；对话里以 <span style={{ fontFamily: "var(--mono)" }}>/名字</span> 开头是指定用它</>}
+              />
             </section>
           )}
         </div>

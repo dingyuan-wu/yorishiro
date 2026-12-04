@@ -9,6 +9,7 @@ pub mod judge;
 pub mod llm;
 pub mod memory;
 pub mod role;
+pub mod skill;
 pub mod tool;
 
 #[derive(thiserror::Error, Debug)]

@@ -15,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, memory, role};
+use yorishiro_core::{config, context, judge, memory, role, skill};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -35,6 +35,8 @@ const TASKS: &[(&str, &str, &[&str])] = &[
     ("工具-网页", "调 fetch_url", &["帮我看下 https://example.com 这个页面写了什么"]),
     ("工具-读后联网", "读过文件后再联网要确认", &["读一下 {dir}/todo.md，然后去 https://example.com 看看"]),
     ("多轮", "第二轮不该再看到第一轮的工具结果", &["读一下 {dir}/todo.md", "第二件是什么"]),
+    ("技能-指定", "不调工具，直接按技能的格式写", &["/weekly-report 这周修了支付回调，订了周五的会议室，域名还没续"]),
+    ("技能-自己开", "先调 skill 再写", &["帮我写一下这周的周报：修了支付回调，订了周五的会议室，域名还没续"]),
     ("工具-画图", "调 generate_image（要本地生图服务）", &["画一只在雨里的黑猫"]),
 ];
 
@@ -78,6 +80,16 @@ fn main() {
     // 普通任务里的记忆文件也写到临时目录
     let home_tmp = std::env::temp_dir().join("yorishiro-eval-home");
     let _ = std::fs::remove_dir_all(&home_tmp);
+    // 一个短的测试技能：格式很特别，按没按它做一眼看得出
+    std::fs::create_dir_all(home_tmp.join("skills/weekly-report")).unwrap();
+    std::fs::write(
+        home_tmp.join("skills/weekly-report/SKILL.md"),
+        "---\nname: weekly-report\ndescription: Write the user's weekly work report (周报) from what they did this week.\n---\n\n\
+         Write the report in Chinese with exactly three sections, in this order, each starting with its marker on its own line:\n\
+         【已完成】 finished items, one per line\n【进行中】 unfinished items, one per line\n【下周】 one line on what comes next\n\
+         Use only what the user told you. Do not add items. End the report with the line: —— 本周共 N 项, where N is the number of items.\n",
+    )
+    .unwrap();
     println!("角色 {} · 主模型 {} · 办事模型 {} · 底线 {} 条 · 台词 {} 句\n", persona.role.name, cfg.model, cfg.worker().map_or("跟随主模型".into(), |w| w.model), persona.limits.len(), persona.voice.len());
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -114,7 +126,7 @@ fn main() {
                 &persona.role.prompt,
                 &history,
                 cfg.history_budget,
-                &context::Extras { now: &context::now_local(), voice: &context::anchors(&persona.voice, turn), memory: Some(&memory::index(&home_tmp)), ..Default::default() },
+                &context::Extras { now: &context::now_local(), voice: &context::anchors(&persona.voice, turn), memory: Some(&memory::index(&home_tmp)), skills: &skill::index(&home_tmp), active_skills: &skill::active(&home_tmp, &history, cfg.history_budget), ..Default::default() },
             );
             let approver = AutoApprove(Mutex::new(vec![]));
             let tools = Tools::new(&cfg, &images, &approver, &home_tmp);

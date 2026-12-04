@@ -143,7 +143,17 @@ impl<'a, A: Approver> Tools<'a, A> {
     pub fn specs(&self) -> Vec<Spec> {
         let short = Duration::from_secs(30);
         let path = |what: &str| json!({"type": "object", "properties": {"path": {"type": "string", "description": what}}, "required": ["path"]});
-        let mut out = vec![
+        let mut out = vec![];
+        if !crate::skill::list(self.home).is_empty() {
+            out.push(Spec {
+                name: "skill",
+                description: "Open a skill: written instructions for a particular kind of task. The skills are listed under \"Skills\".",
+                parameters: json!({"type": "object", "properties": {"name": {"type": "string", "description": "The skill's name as listed."}}, "required": ["name"]}),
+                risk: Risk::Read,
+                timeout: short,
+            });
+        }
+        out.extend([
             Spec {
                 name: "memory_read",
                 description: "Open one of your long-term memory files about the user. The files are listed under \"Your long-term memory\".",
@@ -164,7 +174,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 risk: Risk::Read,
                 timeout: short,
             },
-        ];
+        ]);
         if !self.cfg.agent.allowed_dirs.is_empty() {
             out.push(Spec {
                 name: "list_dir",
@@ -272,6 +282,7 @@ impl<'a, A: Approver> Tools<'a, A> {
 
         let work = async {
             match name {
+                "skill" => crate::skill::read(self.home, s("name")),
                 "memory_read" => crate::memory::read(self.home, s("name")),
                 "memory_write" => crate::memory::write(self.home, s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),
@@ -293,7 +304,10 @@ impl<'a, A: Approver> Tools<'a, A> {
         if out.ok && matches!(name, "list_dir" | "read_file" | "memory_read") {
             self.read_local.store(true, Ordering::SeqCst);
         }
-        out.text = truncate(out.text);
+        // 技能的说明要完整给到模型，不受输出长度的限制
+        if name != "skill" {
+            out.text = truncate(out.text);
+        }
         out
     }
 
@@ -730,6 +744,21 @@ mod tests {
         assert!(nobody.1.lock().unwrap().is_empty(), "读写记忆不用确认");
         // 记忆里是私事：读过之后再联网要确认
         assert!(run("fetch_url", json!({"url": "http://127.0.0.1:9/"})).declined);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn skill_tool_exists_only_with_skills_and_is_not_truncated() {
+        let (d, cfg, images) = setup("skill");
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
+        assert!(tools.specs().iter().all(|s| s.name != "skill"), "没有技能就没有这个工具");
+        std::fs::create_dir_all(d.join("skills/long")).unwrap();
+        let body = "步".repeat(MAX_OUTPUT_CHARS + 500);
+        std::fs::write(d.join("skills/long/SKILL.md"), format!("---\nname: long\ndescription: A long one\n---\n\n{body}")).unwrap();
+        assert_eq!(tools.specs()[0].name, "skill");
+        let out = block_on(tools.run("skill", r#"{"name":"long"}"#));
+        assert!(out.ok && out.text == body, "技能说明完整给到模型");
+        assert!(block_on(tools.run("skill", r#"{"name":"nope"}"#)).text.contains("Available:\n- long — A long one"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

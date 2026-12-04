@@ -387,3 +387,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .card p b { color: var(--ink); font-weight: 500; }
 .btn.chip { min-height: 32px; padding: 0 12px; font: 500 12px var(--mono); }
 
+
+/* ---- 输入 / 时的技能列表，贴在输入框上方 */
+.skill-hints { list-style: none; margin: 0 14px 8px; padding: 6px; border: 1px solid var(--line); border-radius: 14px; background: var(--white); max-height: 180px; overflow: auto; }
+.skill-hints button { display: flex; gap: 12px; align-items: baseline; width: 100%; padding: 8px 10px; border: 0; border-radius: 9px; background: none; text-align: left; cursor: pointer; color: var(--ink); }
+.skill-hints button:hover, .skill-hints li:first-child button { background: rgba(13,13,13,.06); }
+.skill-hints b { font: 500 12px var(--mono); white-space: nowrap; }
+.skill-hints span { font-size: 12px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
