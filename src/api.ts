@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface Role {
   slug: string;
@@ -30,6 +31,15 @@ export interface Card {
 
 export type Decision = "approve" | "always" | "deny";
 
+/** 回复之后的检查结果 */
+export interface Judged {
+  /** 哪条回复 */
+  id: number;
+  /** 被越过的底线的原文；非空时这条回复已经不再发给模型 */
+  violated: string[];
+  mood: "calm" | "pleased" | "annoyed";
+}
+
 export interface Message {
   id: number;
   sender: "user" | "assistant";
@@ -55,6 +65,8 @@ export interface Config {
   /** 默认的主模型，models 里的一个名字 */
   default_model: string;
   history_budget: number;
+  /** 回复之后检查底线和情绪 */
+  judge: boolean;
   image: { url: string; command: string[]; autostart: boolean };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
@@ -73,6 +85,7 @@ export interface ConfigPatch {
   models?: Model[];
   default_model?: string;
   history_budget?: number;
+  judge?: boolean;
   image_url?: string;
   image_autostart?: boolean;
   agent_model?: string;
@@ -134,6 +147,10 @@ export const api = {
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
   cancel: () => invoke<void>("cancel"),
+  /** 订阅回复之后的检查结果；返回取消订阅的函数 */
+  onJudged: (fn: (j: Judged) => void) => listen<Judged>("judged", (e) => fn(e.payload)),
+  /** 把一张 PNG 存成角色的立绘 */
+  setAvatar: (slug: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, png: Array.from(png) }),
   resolveConfirm: (id: number, decision: Decision) => invoke<void>("resolve_confirm", { id, decision }),
   /** 读历史消息里工具产出的图片 */
   toolImage: (path: string) => invoke<ArrayBuffer>("tool_image", { path }),

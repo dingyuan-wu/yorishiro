@@ -50,6 +50,30 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   const [newSlug, setNewSlug] = useState("");
   const [armed, arm] = useArmed();
   const fail = (e: unknown) => toast(String(e));
+  /** 生成立绘：null 表示没在填提示词 */
+  const [artPrompt, setArtPrompt] = useState<string | null>(null);
+  const [drawing, setDrawing] = useState(false);
+  const upload = useRef<HTMLInputElement>(null);
+
+  async function saveAvatar(slug: string, png: Uint8Array) {
+    await api.setAvatar(slug, png);
+    setAvatar(URL.createObjectURL(new Blob([png.slice()], { type: "image/png" })));
+    setBinaries((b) => (b.includes("avatar.png") ? b : [...b, "avatar.png"]));
+    toast("立绘已保存");
+  }
+  async function draw(slug: string) {
+    if (!artPrompt?.trim() || drawing) return;
+    setDrawing(true);
+    try {
+      const [image] = await api.generateImage(artPrompt, "1024x1024");
+      await saveAvatar(slug, Uint8Array.from(atob(image.b64), (c) => c.charCodeAt(0)));
+      setArtPrompt(null);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setDrawing(false);
+    }
+  }
 
   // 文件下拉
   const [open, setOpen] = useState(false);
@@ -441,6 +465,46 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
               </svg>
             )}
           </div>
+          {/* 立绘存在角色目录里，所以要先有目录：新建时创建之后才能设 */}
+          {editing.mode === "edit" && (
+            <>
+              <div className="re-art">
+                <button className="btn" onClick={() => upload.current?.click()}>上传</button>
+                <button className="btn ink" disabled={drawing} onClick={() => setArtPrompt(artPrompt === null ? "" : null)}>
+                  {drawing ? "生成中…" : "生成"}
+                </button>
+                <input
+                  ref={upload}
+                  type="file"
+                  accept="image/png"
+                  hidden
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file) saveAvatar(editing.slug, new Uint8Array(await file.arrayBuffer())).catch(fail);
+                  }}
+                />
+              </div>
+              {artPrompt !== null && (
+                <form className="field" onSubmit={(e) => { e.preventDefault(); draw(editing.slug); }}>
+                  <textarea
+                    autoFocus
+                    rows={3}
+                    value={artPrompt}
+                    aria-label="立绘的提示词"
+                    placeholder="用英文描述她的样子，回车开始画，约 30 秒"
+                    onChange={(e) => setArtPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        draw(editing.slug);
+                      }
+                    }}
+                  />
+                </form>
+              )}
+            </>
+          )}
           <div className="score">
             <span className="mono">CHECKS</span>
             <b>{checks.filter((c) => c.ok).length} / {checks.length}</b>

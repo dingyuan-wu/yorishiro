@@ -4,14 +4,14 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
-use tauri::{Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use yorishiro_core::agent::{self, Cancel};
 use yorishiro_core::db::{Db, Message};
 use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, llm, role};
+use yorishiro_core::{config, context, judge, llm, role};
 
 struct App {
     dir: PathBuf,
@@ -123,6 +123,22 @@ impl Approver for Ask<'_> {
     }
 }
 
+/// 回复之后的检查结果，作为全局事件 `judged` 发给界面
+#[derive(Clone, Serialize)]
+struct Judged {
+    /// 哪条回复
+    id: i64,
+    /// 被越过的底线的原文；非空时这条回复已经不再发给模型
+    violated: Vec<String>,
+    /// calm / pleased / annoyed
+    mood: String,
+}
+
+#[tauri::command]
+fn set_avatar(app: State<App>, slug: String, png: Vec<u8>) -> Result<(), String> {
+    role::set_avatar(&app.dir, &slug, &png).map_err(err)
+}
+
 #[tauri::command]
 fn resolve_confirm(app: State<App>, id: u64, decision: Decision) {
     app.pending.resolve(id, decision);
@@ -160,6 +176,7 @@ fn history(app: State<App>, role: String) -> Result<Vec<Message>, String> {
 
 #[tauri::command]
 async fn send(
+    handle: AppHandle,
     app: State<'_, App>,
     role: String,
     text: String,
@@ -167,7 +184,8 @@ async fn send(
     model: Option<String>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let role = role::load(&app.dir, &role).map_err(err)?;
+    let persona = role::persona(&app.dir, &role).map_err(err)?;
+    let role = &persona.role;
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
 
     // 锁只在同步段内持有，不跨 await
@@ -176,7 +194,10 @@ async fn send(
         let thread = db.main_thread(&role.slug).map_err(err)?;
         db.append(thread, "user", &text).map_err(err)?;
         let history = db.history(thread).map_err(err)?;
-        (thread, context::assemble(&role.prompt, &history, cfg.history_budget, &context::now_local()))
+        // 第几轮：决定这次带哪几句台词做风格锚点
+        let turn = history.iter().filter(|m| m.sender == "user").count();
+        let voice = context::anchors(&persona.voice, turn);
+        (thread, context::assemble(&role.prompt, &history, cfg.history_budget, &context::now_local(), &voice))
     };
 
     app.cancel.reset();
@@ -216,7 +237,25 @@ async fn send(
         message.tools = outcome.calls;
         message
     };
-    on_event.send(StreamEvent::Done { message }).map_err(err)
+    let (id, reply) = (message.id, message.content.clone());
+    on_event.send(StreamEvent::Done { message }).map_err(err)?;
+
+    // 回复已经交出去了，检查放到后台，不让用户等。有办事模型就用它判，通常比本地小模型判得准
+    if cfg.judge {
+        let judge_cfg = cfg.worker().unwrap_or_else(|| cfg.clone());
+        let limits = persona.limits;
+        tauri::async_runtime::spawn(async move {
+            // 判定失败（模型不通等）就当没发生，不打扰对话
+            let Ok(verdict) = judge::judge(&judge_cfg, &limits, &text, &reply).await else { return };
+            if !verdict.violated.is_empty() {
+                if let Ok(db) = handle.state::<App>().db.lock() {
+                    let _ = db.set_in_context(id, false);
+                }
+            }
+            let _ = handle.emit("judged", Judged { id, violated: verdict.violated, mood: verdict.mood });
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -271,6 +310,7 @@ pub fn run() {
             send,
             cancel,
             resolve_confirm,
+            set_avatar,
             set_in_context,
             tool_image,
             open_data_dir,

@@ -1,7 +1,7 @@
 //! 上下文拼装：纯函数，输入角色资料和历史，输出发给模型的消息列表。
 //! 人格稳不稳主要取决于这里，所以不碰 IO，方便单测和长对话回放。
 //!
-//! 目标结构（现在做了 1、4 和 5 里的时间，其余接入记忆和摘要时补）：
+//! 目标结构（现在做了 1、4、5，记忆和摘要接入时补 2、3）：
 //!   1. 人设 + 平台规则        固定，可缓存
 //!   2. 核心记忆               有上限
 //!   3. 检索到的往事 + 滚动摘要
@@ -77,10 +77,19 @@ pub fn now_local() -> String {
     }
 }
 
+/// 每一轮带几句台词做风格锚点
+const ANCHORS: usize = 4;
+
+/// 从台词里挑几句。每一轮往后挪一格，这样长聊下来每句都会轮到，而同一轮重试时挑到的又是同一批。
+pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
+    (0..ANCHORS.min(voice.len())).map(|i| voice[(turn * ANCHORS + i) % voice.len()].as_str()).collect()
+}
+
 /// `budget` 只约束历史原文；从最新往回取，取到超预算为止。最新一条总是保留。
-/// `now` 非空时作为最后一条 system 消息：放在末尾，不破坏前面内容的前缀缓存。
+/// `now`（当前时间）和 `voice`（风格锚点）合成最后一条 system 消息：
+/// 放在末尾离模型下一句最近，也不破坏前面内容的前缀缓存。两者都空就不加。
 // ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
-pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str) -> Vec<ChatMessage> {
+pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str, voice: &[&str]) -> Vec<ChatMessage> {
     let mut used = 0;
     let mut recent: Vec<ChatMessage> = history
         .iter()
@@ -98,8 +107,19 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str) ->
 
     let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
     out.extend(recent);
+    let mut note = vec![];
     if !now.is_empty() {
-        out.push(ChatMessage::new("system", format!("(Current local time: {now})")));
+        note.push(format!("(Current local time: {now})"));
+    }
+    if !voice.is_empty() {
+        let lines: Vec<_> = voice.iter().map(|l| format!("「{l}」")).collect();
+        note.push(format!(
+            "(A reminder of how you sound. Lines in your voice: {}. Do not repeat them word for word; match their length and tone.)",
+            lines.join(" ")
+        ));
+    }
+    if !note.is_empty() {
+        out.push(ChatMessage::new("system", note.join("\n")));
     }
     out
 }
@@ -117,6 +137,22 @@ mod tests {
             created_at: 0,
             tools: vec![],
         }
+    }
+
+    #[test]
+    fn voice_anchors_rotate_and_go_last() {
+        let voice: Vec<String> = (0..6).map(|i| format!("句{i}")).collect();
+        assert_eq!(anchors(&voice, 0), ["句0", "句1", "句2", "句3"]);
+        assert_eq!(anchors(&voice, 1), ["句4", "句5", "句0", "句1"], "下一轮往后挪，到头了绕回来");
+        assert_eq!(anchors(&voice[..2], 5), ["句0", "句1"], "不够四句就全用");
+        assert!(anchors(&[], 3).is_empty());
+
+        let h = vec![msg(1, "user", "在吗", true)];
+        let out = assemble("p", &h, 100, "T", &anchors(&voice, 0));
+        assert_eq!(out.len(), 3, "时间和锚点合成一条");
+        let last = &out[2].content;
+        assert!(last.starts_with("(Current local time: T)\n(A reminder") && last.contains("「句0」 「句1」"));
+        assert_eq!(assemble("p", &h, 100, "", &[]).len(), 2, "都没有就不加");
     }
 
     #[test]
@@ -145,7 +181,7 @@ mod tests {
             msg(3, "user", "六七八", true),
             msg(4, "assistant", "九十", true),
         ];
-        let out = assemble("你是测试角色\n", &h, 5, "");
+        let out = assemble("你是测试角色\n", &h, 5, "", &[]);
         assert_eq!(out[0].role, "system");
         assert!(out[0].content.starts_with("你是测试角色\n\n## Platform rules"));
         let texts: Vec<_> = out[1..].iter().map(|m| m.content.as_str()).collect();
@@ -157,13 +193,13 @@ mod tests {
     #[test]
     fn latest_message_survives_even_over_budget() {
         let h = vec![msg(1, "user", "很长很长的一条消息", true)];
-        assert_eq!(assemble("p", &h, 1, "").len(), 2);
+        assert_eq!(assemble("p", &h, 1, "", &[]).len(), 2);
     }
 
     #[test]
     fn time_goes_last() {
         let h = vec![msg(1, "user", "几点了", true)];
-        let out = assemble("p", &h, 100, "2026-12-03 21:30 Thu");
+        let out = assemble("p", &h, 100, "2026-12-03 21:30 Thu", &[]);
         assert_eq!(out.len(), 3);
         assert_eq!(out[2].role, "system");
         assert!(out[2].content.contains("21:30"));

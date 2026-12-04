@@ -5,6 +5,7 @@ pub mod config;
 pub mod context;
 pub mod db;
 pub mod image;
+pub mod judge;
 pub mod llm;
 pub mod role;
 pub mod tool;

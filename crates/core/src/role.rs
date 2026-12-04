@@ -18,6 +18,73 @@ pub struct Role {
     pub prompt: String,
 }
 
+/// 聊天时用到的角色资料：除了提示词，还有判定用的底线和定语气用的台词。
+#[derive(Debug, Clone)]
+pub struct Persona {
+    pub role: Role,
+    /// `character_bible.md` 里的底线，最多 10 条
+    pub limits: Vec<String>,
+    /// `voice_samples.jsonl` 里的正例台词
+    pub voice: Vec<String>,
+}
+
+const MAX_LIMITS: usize = 10;
+const MAX_LIMIT_CHARS: usize = 200;
+const MAX_AVATAR_BYTES: usize = 10 * 1024 * 1024;
+
+/// 标题含「底线」的小节下的列表项。这是和角色还原 skill 的约定，编辑器里的检查清单用的是同一个取法。
+fn parse_limits(bible: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut out = vec![];
+    for line in bible.lines().map(str::trim) {
+        if line.starts_with('#') {
+            inside = line.contains("底线");
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        // 列表项：`- x`、`* x` 或 `1. x`
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| {
+            let (n, rest) = line.split_once(". ")?;
+            n.chars().all(|c| c.is_ascii_digit()).then_some(rest)
+        });
+        if let Some(item) = item.map(str::trim).filter(|i| !i.is_empty()) {
+            out.push(item.chars().take(MAX_LIMIT_CHARS).collect());
+        }
+    }
+    out.truncate(MAX_LIMITS);
+    out
+}
+
+/// 每行一个 JSON，取 `polarity` 为 positive 的 `line`。写坏的行跳过。
+fn parse_voice(jsonl: &str) -> Vec<String> {
+    jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["polarity"] == "positive")
+        .filter_map(|v| v["line"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(String::from))
+        .collect()
+}
+
+/// 角色连同底线和台词。这两个文件没有也没关系，对应的功能就不起作用。
+pub fn persona(dir: &Path, slug: &str) -> Result<Persona> {
+    let role = load(dir, slug)?;
+    let read = |file: &str| std::fs::read_to_string(dir.join("roles").join(&role.slug).join(file)).unwrap_or_default();
+    Ok(Persona { limits: parse_limits(&read("character_bible.md")), voice: parse_voice(&read("voice_samples.jsonl")), role })
+}
+
+/// 把一张 PNG 存成角色的立绘。
+pub fn set_avatar(dir: &Path, slug: &str, png: &[u8]) -> Result<()> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(Error::Msg("立绘要用 PNG 图片".into()));
+    }
+    if png.len() > MAX_AVATAR_BYTES {
+        return Err(Error::Msg("图片太大，上限 10 MB".into()));
+    }
+    Ok(std::fs::write(resolve(dir, slug, "avatar.png")?, png)?)
+}
+
 const DEFAULT_SLUG: &str = "yori";
 const DEFAULT_JSON: &str = r#"{ "name": "Yori", "description": "默认角色，换成你想要的人" }"#;
 const DEFAULT_PROMPT: &str = "# Yori\n\n## Language\n- Always reply in **Chinese (中文)**. The instructions below are in English; your replies never are.\n\n## 1. Who you are\nYou are Yori, an assistant who lives on this computer. You talk like someone the user already knows: short, direct, no pleasantries. You don't end by asking whether there is anything else you can do. When something is done, you say it is done.\n";
@@ -185,6 +252,37 @@ fn delete_to(dir: &Path, slug: &str, trash: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_limits_voice_and_avatar() {
+        let bible = "# X\n\n### Relationship with the user（与用户的关系）\n- not a limit\n\n### Hard limits（底线）\n\
+                     1. Never lies\n2. Never uses pet names\n- dash item\n* star item\nplain text\n12. twelve\n\n## After\n- outside\n";
+        assert_eq!(parse_limits(bible), ["Never lies", "Never uses pet names", "dash item", "star item", "twelve"]);
+        let many: String = (1..=14).map(|i| format!("{i}. limit {i}\n")).collect();
+        assert_eq!(parse_limits(&format!("## 底线\n{many}")).len(), 10, "最多 10 条");
+        assert_eq!(parse_limits(&format!("## 底线\n- {}", "长".repeat(300)))[0].chars().count(), 200, "每条截到 200 字");
+        assert!(parse_limits("# no such section\n- a").is_empty());
+
+        let jsonl = "{\"polarity\":\"positive\",\"line\":\"在。\"}\n{not json\n\n{\"polarity\":\"negative\",\"line\":\"还有什么可以帮你的吗？\"}\n{\"polarity\":\"positive\",\"line\":\" 交给我。 \"}\n";
+        assert_eq!(parse_voice(jsonl), ["在。", "交给我。"]);
+
+        let d = std::env::temp_dir().join(format!("yori-persona-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        list(&d).unwrap();
+        // 只有 prompt.md 的角色也能用，底线和台词是空的
+        let p = persona(&d, "yori").unwrap();
+        assert!(p.limits.is_empty() && p.voice.is_empty());
+        std::fs::write(d.join("roles/yori/character_bible.md"), bible).unwrap();
+        std::fs::write(d.join("roles/yori/voice_samples.jsonl"), jsonl).unwrap();
+        let p = persona(&d, "yori").unwrap();
+        assert_eq!((p.limits.len(), p.voice.len()), (5, 2));
+
+        assert!(set_avatar(&d, "yori", b"GIF89a").is_err());
+        assert!(set_avatar(&d, "../yori", b"\x89PNG\r\n\x1a\nxx").is_err());
+        set_avatar(&d, "yori", b"\x89PNG\r\n\x1a\nxx").unwrap();
+        assert!(files(&d, "yori").unwrap().contains(&"avatar.png".to_string()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn file_ops_stay_inside_role_dir() {

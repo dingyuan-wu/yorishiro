@@ -333,11 +333,15 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
         </div>
       </div>
 
+      <Row title="底线判定" note="每句回复之后检查有没有越过角色的底线，越线的那句不再发给模型；同时判断情绪，反映到立绘上。每轮多一次模型调用">
+        <Switch on={cfg.judge} label="底线判定" onChange={(on) => save({ judge: on })} />
+      </Row>
+
       <header style={{ marginTop: 26 }}>
         <h2 className="h">TOOLS</h2>
         <p>角色办事时用哪个模型、能碰哪些地方。</p>
       </header>
-      <Row title="办事模型" note="单独指定后，由它不带人设地调用工具，再由主模型用角色的口吻转述">
+      <Row title="办事模型" note="单独指定后，由它不带人设地调用工具，再由主模型用角色的口吻转述。底线判定也交给它">
         <div className="seg wrap">
           <button aria-pressed={!cfg.agent.model} onClick={() => save({ agent_model: "" })}>跟随主模型</button>
           {cfg.models.map((m) => (

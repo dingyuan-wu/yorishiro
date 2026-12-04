@@ -57,6 +57,9 @@ pub struct Config {
     pub default_model: String,
     #[serde(default = "default_history_budget")]
     pub history_budget: usize,
+    /// 回复之后检查有没有越过角色的底线，并判断情绪。每轮多一次模型调用
+    #[serde(default = "yes")]
+    pub judge: bool,
     #[serde(default)]
     pub image: crate::image::ImageConfig,
     #[serde(default)]
@@ -65,6 +68,10 @@ pub struct Config {
 
 fn default_history_budget() -> usize {
     24000
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// 办事（调用工具）相关的配置，都可以不写。
@@ -144,6 +151,7 @@ pub struct Patch {
     pub models: Option<Vec<Model>>,
     pub default_model: Option<String>,
     pub history_budget: Option<usize>,
+    pub judge: Option<bool>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
     pub agent_model: Option<String>,
@@ -184,6 +192,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     t.insert("default_model".into(), patch.default_model.clone().unwrap_or(current.default_model).into());
     if let Some(n) = patch.history_budget {
         t.insert("history_budget".into(), (n as i64).into());
+    }
+    if let Some(on) = patch.judge {
+        t.insert("judge".into(), on.into());
     }
     let nested: [(&str, &str, Option<toml::Value>); 6] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
@@ -252,7 +263,9 @@ mod tests {
         assert_eq!(c.models, [Model { name: "qwen".into(), base_url: "http://a/v1".into(), model: "qwen".into(), api_key: "k".into() }]);
         assert_eq!((c.default_model.as_str(), c.model.as_str()), ("qwen", "qwen"));
 
-        let c = save(&d, &Patch { history_budget: Some(8000), image_autostart: Some(false), ..Default::default() }).unwrap();
+        assert!(c.judge, "没写就是开");
+        let c = save(&d, &Patch { history_budget: Some(8000), image_autostart: Some(false), judge: Some(false), ..Default::default() }).unwrap();
+        assert!(!c.judge);
         assert_eq!((c.history_budget, c.models.len(), c.api_key.as_str()), (8000, 1, "k"));
         assert_eq!(c.image.url, "http://127.0.0.1:9000", "设置页不管的键保留");
         assert!(!c.image.autostart);

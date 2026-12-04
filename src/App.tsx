@@ -37,6 +37,9 @@ export default function App() {
   const [activity, setActivity] = useState<string>();
   const [liveImages, setLiveImages] = useState<string[]>([]);
   /** 这一轮里出现过的确认卡片；decision 有值表示已经回应 */
+  /** 这次运行里判出越线的回复，以及越的是哪几条 */
+  const [flags, setFlags] = useState<Record<number, string[]>>({});
+  const busyRef = useRef(false);
   const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
@@ -57,6 +60,7 @@ export default function App() {
   const timers = useRef<Record<string, number>>({});
   const pokes = useRef(0);
   const busy = streaming !== null;
+  busyRef.current = busy;
   const current = roles.find((r) => r.slug === slug);
 
   /** 同名的定时器只留最后一个 */
@@ -138,6 +142,19 @@ export default function App() {
   useEffect(() => {
     log.current?.scrollTo(0, log.current.scrollHeight);
   }, [messages, streaming, error, activity, liveImages, confirms]);
+
+  // 回复之后的检查：越线的那条变灰并注明原因；情绪反映到立绘上
+  useEffect(() => {
+    const off = api.onJudged((j) => {
+      if (j.violated.length) {
+        setFlags((f) => ({ ...f, [j.id]: j.violated }));
+        setMessages((all) => all.map((m) => (m.id === j.id ? { ...m, in_context: false } : m)));
+      }
+      // 用户已经在说下一句、她已经在想了，就不打断
+      if (!busyRef.current && j.mood !== "calm") setMood(j.mood === "pleased" ? "pleased" : "poke", 2600);
+    });
+    return () => void off.then((f) => f());
+  }, []);
 
   // 生成中不切换角色，否则回复会显示到别的角色下面
   function nextRole() {
@@ -235,6 +252,8 @@ export default function App() {
     try {
       await api.setInContext(m.id, !m.in_context);
       setMessages((all) => all.map((x) => (x.id === m.id ? { ...x, in_context: !m.in_context } : x)));
+      // 手动改过，就不再显示自动判定的原因
+      setFlags(({ [m.id]: _, ...rest }) => rest);
       if (m.in_context) setMood("poke", 1900);
     } catch (e) {
       flash(String(e));
@@ -318,7 +337,11 @@ export default function App() {
                     <div className={m.in_context ? "msg her" : "msg her out"}>{m.content}</div>
                     <Tools tools={m.tools} />
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
-                      {m.in_context ? `这句不像${current?.name ?? "她"}` : "已标记，不再发给模型 · 撤销"}
+                      {m.in_context
+                        ? `这句不像${current?.name ?? "她"}`
+                        : flags[m.id]
+                          ? `越过了底线：${flags[m.id].join("；")} · 不再发给模型 · 撤销`
+                          : "已标记，不再发给模型 · 撤销"}
                     </button>
                   </div>
                 )}
