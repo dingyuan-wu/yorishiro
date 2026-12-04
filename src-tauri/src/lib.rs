@@ -14,7 +14,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, library, llm, memory, role, schedule, skill, subagent, suggest};
+use yorishiro_core::{config, context, judge, library, llm, mcp, memory, role, schedule, skill, subagent, suggest};
 
 struct App {
     dir: PathBuf,
@@ -264,7 +264,9 @@ fn data_overview(app: State<App>) -> Result<Overview, String> {
 
 /// 工具说明有多大（估算 token）
 fn definitions_size(cfg: &Config, app: &App) -> usize {
-    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir);
+    // 外面接进来的工具只算已经问到手的，这里不联网
+    let mcp_tools = mcp::cached(&cfg.mcp);
+    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).with_mcp(&mcp_tools);
     tools.definitions().iter().map(|t| context::estimate_tokens(&t.to_string())).sum()
 }
 
@@ -367,7 +369,7 @@ fn prepare(app: &App, db: &Db, cfg: &Config, persona: &role::Persona, thread: i6
         skills: &skill::index(&app.dir),
         // 用户用 /名字 指定的技能，整份放进上下文
         active_skills: &skill::active(&app.dir, live, cfg.history_budget),
-        abilities: &Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).abilities(),
+        abilities: &Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).with_mcp(&mcp::cached(&cfg.mcp)).abilities(),
         plan: &yorishiro_core::tool::open_plan(&app.dir, &role.slug),
     };
     // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
@@ -451,7 +453,8 @@ async fn speak(handle: &AppHandle, slug: &str, cfg: &Config, notice: &str, mut r
     };
     // 以 user 的身份放在最后：有的模型模板不接受连着两条 assistant。通知的开头写明了它不是用户说的
     messages.push(ChatMessage::new("user", notice));
-    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).for_role(slug);
+    let mcp_tools = mcp::cached(&cfg.mcp);
+    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).for_role(slug).with_mcp(&mcp_tools);
     let definitions = if with_tools { tools.definitions() } else { vec![] };
     let outcome = agent::respond(cfg, messages, &definitions, &Cancel::default(), tools, |_| {}).await.map_err(err)?;
     // 模型没说出话来也要把结果交出去，不然画好的图、到点的提醒就没人知道了
@@ -495,6 +498,22 @@ async fn fire(handle: &AppHandle, entry: &schedule::Entry) -> Result<(), String>
     Ok(())
 }
 
+/// 接进来的 MCP 服务现在的状态。`refresh` 为真时全部重新连一次
+#[tauri::command]
+async fn mcp_status(app: State<'_, App>, refresh: bool) -> Result<Vec<mcp::Status>, String> {
+    let cfg = config::load(&app.dir).map_err(err)?;
+    Ok(mcp::catalog(&cfg.mcp, refresh).await.1)
+}
+
+/// 用设置页里还没保存的配置试连一个 MCP 服务，返回它有哪些工具
+#[tauri::command]
+async fn test_mcp(server: mcp::Server) -> Result<Vec<String>, String> {
+    server.check()?;
+    // 试连时列出全部工具，不受“只接这几个”的限制
+    let all = mcp::Server { tools: vec![], disabled: false, ..server };
+    Ok(mcp::list(&all).await?.into_iter().map(|t| t.remote).collect())
+}
+
 /// 现在排着的定时任务，所有角色的
 #[tauri::command]
 fn schedules(app: State<App>) -> Vec<schedule::Entry> {
@@ -535,6 +554,9 @@ async fn send(
     let quick = cfg.clone().with_thinking(switchable.then_some(false));
     let cfg = cfg.with_thinking(thinking.filter(|_| switchable));
 
+    // 外面接进来的工具：清单有缓存，第一次或过期了才真的去问
+    let (mcp_tools, _) = mcp::catalog(&cfg.mcp, false).await;
+
     // 锁只在同步段内持有，不跨 await
     let (thread, messages, job) = {
         let db = app.db.lock().map_err(err)?;
@@ -557,7 +579,7 @@ async fn send(
     app.cancel.reset();
     let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.slug.clone(), model: model.clone() };
-    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner);
+    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -701,6 +723,8 @@ pub fn run() {
             context_usage,
             plan,
             schedules,
+            mcp_status,
+            test_mcp,
             cancel_schedule,
             compact,
             send,
@@ -727,6 +751,13 @@ pub fn run() {
             if let (Some((w, h)), Some(window)) = (saved, app.get_webview_window("main")) {
                 let _ = window.set_size(tauri::LogicalSize::new(w.max(640.0), h.max(420.0)));
             }
+            // 启动时先把外面接进来的工具问一遍，第一句话就不用等
+            let dir = app.state::<App>().dir.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(cfg) = config::load(&dir) {
+                    mcp::catalog(&cfg.mcp, false).await;
+                }
+            });
             // 定时任务：每二十秒看一次有没有到点的。刚启动时先看一次，把应用关着时错过的补上
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {

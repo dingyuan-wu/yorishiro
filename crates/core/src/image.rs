@@ -169,7 +169,7 @@ impl ImageServer {
         let (program, args) = cfg
             .command
             .split_first()
-            .ok_or_else(|| Error::Msg("config.toml 里 [image].command 为空，应用不负责拉起服务".into()))?;
+            .ok_or_else(|| Error::Msg("config.yaml 里 image 的 command 为空，应用不负责拉起服务".into()))?;
 
         std::fs::create_dir_all(self.log_file.parent().unwrap())?;
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&self.log_file)?;

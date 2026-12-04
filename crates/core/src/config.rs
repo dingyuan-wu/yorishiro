@@ -1,41 +1,65 @@
-//! 数据目录与 config.toml。
+//! 数据目录与配置文件 config.yaml。
+//!
+//! 早先用的是 TOML（`config.toml`）。第一次读到旧文件时自动转成 YAML，旧文件改名成 `config.toml.bak` 留着。
+//! 内存里的通用结构仍然用 `toml::Table`：它只是一棵「键 → 值」的树，和文件是什么格式无关。
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const TEMPLATE: &str = r#"# Yorishiro 配置。改完直接生效，不用重启。
+const FILE: &str = "config.yaml";
+/// 旧版的配置文件。第一次读到时转成 YAML，原文件改名留着
+const LEGACY: &str = "config.toml";
 
-# 可以配多个模型，任何 OpenAI 兼容接口都可以：Ollama / LiteLLM / DeepSeek / OpenAI ...
-# default_model 是默认的主模型，对话时可以临时换成别的。
-default_model = "local"
+const TEMPLATE: &str = r#"# Yorishiro 配置。改完直接生效，不用重启。
+# 用缩进表示层级，缩进用空格，不要用 Tab。
+
+# 默认的主模型，填下面 models 里的一个名字。对话时可以临时换成别的。
+default_model: local
 
 # 发给模型的历史原文上限（估算 token）。越小人设占比越高，越不容易漂。
-history_budget = 24000
+history_budget: 24000
 
 # 一次发给模型的全部内容的上限（估算 token），按你的模型能装下多少来设。
 # 快到上限时会自动少带历史、丢掉这一轮里较早的工具结果，免得请求被模型拒绝。
-context_limit = 64000
+context_limit: 64000
 
-# 顶层的键都要写在 [[models]] 前面，写在后面会被算进那个模型里。
-[[models]]
-name     = "local"       # 自己起的名字，界面上显示它
-base_url = "http://localhost:11434/v1"
-model    = ""            # 必填：服务端的模型名
-api_key  = ""
-# thinking = true        # 这个模型的思考可以开关（本地的思考型模型）。设了之后，对话里选中它时旁边多一个「思考」开关
+# 可以配多个模型，任何 OpenAI 兼容接口都可以：oMLX / Ollama / LM Studio / DeepSeek ...
+# 每个模型以「- name:」开头。
+models:
+  - name: local            # 自己起的名字，界面上显示它
+    base_url: http://localhost:11434/v1
+    model: ""              # 必填：服务端的模型名
+    api_key: ""
+    # thinking: true       # 这个模型的思考可以开关（本地的思考型模型）。设了之后，对话里选中它时旁边多一个「思考」开关
+    # extra:               # 原样并进请求的额外参数
+    #   chat_template_kwargs:
+    #     enable_thinking: false
 
-# 办事相关。搜索默认用 Exa 的公开接口（不用 key），搜索的关键词会发给它；不想联网搜索就设成空串。
-# [agent]
-# search_url = "https://mcp.exa.ai/mcp"
-# calendar   = true                      # 看和加系统的日历、提醒事项；第一次用时系统会弹授权框
-# feishu_cli = "/完整路径/lark-cli"        # 填了才有飞书的工具（只读：看会话、看消息、搜消息）
+# 办事相关。搜索默认用 Exa 的公开接口，搜索的关键词会发给它；不想联网搜索就把 search_url 设成 ""。
+# agent:
+#   search_url: https://mcp.exa.ai/mcp
+#   search_key: ""                  # Exa 的 key（https://dashboard.exa.ai/api-keys）。不填用公开接口，用多了会被限流
+#   calendar: true                  # 看和加系统的日历、提醒事项；第一次用时系统会弹授权框
+#   feishu_cli: /完整路径/lark-cli    # 填了才有飞书的工具（只读：看会话、看消息、搜消息）
+#   allowed_dirs:                   # 角色能读写的目录，不写就不能读写文件
+#     - ~/Documents/notes
 
-# 本地生图服务（仓库里的 mflux-server）。不写这一节就用下面的默认值。
-# [image]
-# url       = "http://127.0.0.1:8188"
-# command   = ["/opt/homebrew/bin/uv", "run", "--project", "<仓库>/mflux-server", "<仓库>/mflux-server/server.py", "--port", "8188"]
-# autostart = true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
+# 接入外部的工具服务（MCP）。每个服务以「- name:」开头，url 和 command 二选一。也可以在设置的“外部工具”里加。
+# mcp:
+#   - name: exa                     # 自己起的名字：小写字母、数字、连字符
+#     url: https://mcp.exa.ai/mcp   # HTTP 的服务
+#     headers:                      # 需要密钥时
+#       Authorization: Bearer xxx
+#     tools: [web_search_exa]       # 可选：只接这几个工具，不写就全接（一个服务最多 30 个）
+#   - name: files
+#     command: [npx, -y, "@modelcontextprotocol/server-filesystem", /某个目录]   # 在本机启动的服务
+
+# 本地生图服务（仓库里的 mflux-server）。不写这一节就用默认值。
+# image:
+#   url: http://127.0.0.1:8188
+#   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
+#   autostart: true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
 "#;
 
 /// 一个可用的模型
@@ -92,6 +116,9 @@ pub struct Config {
     pub image: crate::image::ImageConfig,
     #[serde(default)]
     pub agent: AgentConfig,
+    /// 接进来的 MCP 服务（`[[mcp]]`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<crate::mcp::Server>,
 }
 
 fn default_context_limit() -> usize {
@@ -120,6 +147,8 @@ pub struct AgentConfig {
     pub shell: bool,
     /// 搜索服务的地址（Exa 的 MCP 接口，不用 key）。设成空串就没有搜索工具
     pub search_url: String,
+    /// 搜索服务的 key，用请求头带上。不填就用不带 key 的公开接口（有限流）
+    pub search_key: String,
     /// 能不能看和加系统的日历、提醒事项。第一次用时系统会弹授权框
     pub calendar: bool,
     /// 飞书命令行工具 lark-cli 的完整路径。为空就没有飞书的工具。
@@ -129,7 +158,7 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), calendar: true, feishu_cli: String::new() }
+        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), search_key: String::new(), calendar: true, feishu_cli: String::new() }
     }
 }
 
@@ -193,13 +222,67 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// 读 config.toml；不存在时先写一份模板。
-pub fn load(dir: &Path) -> Result<Config> {
-    let path = dir.join("config.toml");
+fn yaml_error(e: impl std::fmt::Display) -> Error {
+    Error::Msg(format!("{FILE} 格式错误：{e}"))
+}
+
+/// 把一棵配置树写成 YAML。顶层的每一节前面空一行，读起来分得开。
+fn to_yaml(table: &toml::Table) -> Result<String> {
+    // 模型和外部服务的每一项，把名字排在第一行：一眼看得出这一段是谁
+    let mut table = table.clone();
+    for list in ["models", "mcp"] {
+        for item in table.get_mut(list).and_then(|v| v.as_array_mut()).into_iter().flatten().filter_map(|v| v.as_table_mut()) {
+            if let Some(name) = item.remove("name") {
+                let rest = std::mem::take(item);
+                item.insert("name".into(), name);
+                item.extend(rest);
+            }
+        }
+    }
+    let body = serde_saphyr::to_string(&table).map_err(|e| Error::Msg(e.to_string()))?;
+    let mut out = String::new();
+    for line in body.lines() {
+        // 顶层的键、而且它下面还有内容（以冒号结尾）：这是一节的开头
+        if !out.is_empty() && !line.starts_with([' ', '-', '#']) && line.ends_with(':') {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn write(dir: &Path, text: &str) -> Result<()> {
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    std::fs::write(&tmp, text)?;
+    // 里面有密钥，只让本人读写
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(std::fs::rename(tmp, dir.join(FILE))?)
+}
+
+/// 读出配置文件的原文。文件不存在时：有旧版的 TOML 就转过来，没有就写一份模板。
+fn read(dir: &Path) -> Result<String> {
+    let path = dir.join(FILE);
     if !path.exists() {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(&path, TEMPLATE)?;
+        let legacy = dir.join(LEGACY);
+        if legacy.exists() {
+            let table: toml::Table = toml::from_str(&std::fs::read_to_string(&legacy)?)?;
+            write(dir, &format!("# Yorishiro 配置。由旧的 {LEGACY} 转换而来，原文件留在 {LEGACY}.bak。\n{}", to_yaml(&table)?))?;
+            // 备份里也有密钥，同样只让本人读写
+            #[cfg(unix)]
+            std::fs::set_permissions(&legacy, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            std::fs::rename(&legacy, dir.join(format!("{LEGACY}.bak")))?;
+        } else {
+            std::fs::write(&path, TEMPLATE)?;
+        }
     }
-    Ok(toml::from_str::<Config>(&std::fs::read_to_string(path)?)?.normalize())
+    Ok(std::fs::read_to_string(path)?)
+}
+
+pub fn load(dir: &Path) -> Result<Config> {
+    Ok(serde_saphyr::from_str::<Config>(&read(dir)?).map_err(yaml_error)?.normalize())
 }
 
 /// 设置页能改的字段，`None` 表示不动。
@@ -212,6 +295,8 @@ pub struct Patch {
     pub context_limit: Option<usize>,
     pub judge: Option<bool>,
     pub suggest: Option<bool>,
+    /// 整个 MCP 服务列表，给了就整体替换
+    pub mcp: Option<Vec<crate::mcp::Server>>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
     pub agent_model: Option<String>,
@@ -240,8 +325,7 @@ fn check_models(models: &[Model]) -> Result<()> {
 // ponytail: 注释会丢；要保留就换 toml_edit
 pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     let current = load(dir)?; // 保证文件存在且当前内容合法
-    let path = dir.join("config.toml");
-    let mut t: toml::Table = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut t: toml::Table = serde_saphyr::from_str(&read(dir)?).map_err(yaml_error)?;
     // 文件统一写成新格式：模型都在 models 里，顶层不再留旧版的三项
     let models = patch.models.clone().unwrap_or(current.models);
     check_models(&models)?;
@@ -259,6 +343,19 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if let Some(on) = patch.suggest {
         t.insert("suggest".into(), on.into());
     }
+    if let Some(servers) = &patch.mcp {
+        for (i, s) in servers.iter().enumerate() {
+            s.check().map_err(|e| Error::Msg(format!("{}：{e}", if s.name.is_empty() { "新服务" } else { &s.name })))?;
+            if servers[..i].iter().any(|o| o.name == s.name) {
+                return Err(Error::Msg(format!("有两个服务都叫 {}", s.name)));
+            }
+        }
+        // 空的就不留这一节
+        match servers.is_empty() {
+            true => t.remove("mcp"),
+            false => t.insert("mcp".into(), toml::Value::try_from(servers).map_err(|e| Error::Msg(e.to_string()))?),
+        };
+    }
     if let Some(on) = patch.judge {
         t.insert("judge".into(), on.into());
     }
@@ -275,13 +372,10 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
         t.entry(section)
             .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
-            .ok_or_else(|| Error::Msg(format!("config.toml 里的 {section} 不是一个表")))?
+            .ok_or_else(|| Error::Msg(format!("{FILE} 里的 {section} 下面应该是一组键值")))?
             .insert(k.into(), v);
     }
-    let body = toml::to_string(&t).map_err(|e| Error::Msg(e.to_string()))?;
-    let tmp = dir.join("config.toml.tmp");
-    std::fs::write(&tmp, format!("# Yorishiro 配置，由设置页写入。可以手改，但注释不会保留。\n{body}"))?;
-    std::fs::rename(tmp, path)?;
+    write(dir, &format!("# Yorishiro 配置，由设置页写入。可以手改，但注释不会保留。\n{}", to_yaml(&t)?))?;
     load(dir)
 }
 
@@ -293,7 +387,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("yori-cfg-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("config.toml"), config).unwrap();
+        // 以 `#` 或者 YAML 的键开头的当作新格式，其余当作旧的 TOML（顺便测到迁移）
+        let yaml = config.is_empty() || config == TEMPLATE || config.lines().any(|l| l.contains(": ") && !l.contains(" = "));
+        std::fs::write(d.join(if yaml { FILE } else { LEGACY }), config).unwrap();
         d
     }
     fn model(name: &str, url: &str) -> Model {
@@ -302,14 +398,14 @@ mod tests {
 
     #[test]
     fn template_parses() {
-        let c = toml::from_str::<Config>(TEMPLATE).unwrap().normalize();
+        let c = serde_saphyr::from_str::<Config>(TEMPLATE).unwrap().normalize();
         assert_eq!((c.history_budget, c.context_limit), (24000, 64000));
         assert_eq!((c.models.len(), c.default_model.as_str()), (1, "local"));
         assert_eq!(c.base_url, "http://localhost:11434/v1");
         assert!(c.model.is_empty(), "模板里模型名留空，等用户填");
         assert!(c.image.autostart && !c.image.command.is_empty());
         // 顶层的键没有掉进 [[models]] 里
-        let raw: toml::Table = toml::from_str(TEMPLATE).unwrap();
+        let raw: toml::Table = serde_saphyr::from_str(TEMPLATE).unwrap();
         assert!(raw.contains_key("history_budget") && raw["models"][0].as_table().unwrap().len() == 4);
     }
 
@@ -335,11 +431,55 @@ mod tests {
         assert_eq!((c.history_budget, c.models.len(), c.api_key.as_str()), (8000, 1, "k"));
         assert_eq!(c.image.url, "http://127.0.0.1:9000", "设置页不管的键保留");
         assert!(!c.image.autostart);
-        let file = std::fs::read_to_string(d.join("config.toml")).unwrap();
-        // 顶层（第一个小节之前）不再有旧版的三项
-        let top = file.split("\n[").next().unwrap();
-        assert!(file.contains("[[models]]") && !top.contains("base_url") && !top.contains("api_key"), "{file}");
+        let file = std::fs::read_to_string(d.join(FILE)).unwrap();
+        // 顶层（没有缩进的行）不再有旧版的三项，模型都在 models 下面
+        let top: Vec<&str> = file.lines().filter(|l| !l.starts_with([' ', '-', '#'])).collect();
+        assert!(file.contains("\nmodels:\n- name: qwen") && top.iter().all(|l| !l.starts_with("base_url") && !l.starts_with("api_key") && !l.starts_with("model:")), "{file}");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn old_toml_is_converted_to_yaml_once() {
+        let old = "default_model = \"qwen\"\nhistory_budget = 8000\n\n[agent]\nshell = true\nallowed_dirs = [\"~/notes\"]\n\n[[models]]\nbase_url = \"http://a/v1\"\nname = \"qwen\"\nmodel = \"q\"\napi_key = \"k: 1\"\nextra = { chat_template_kwargs = { enable_thinking = false } }\n";
+        let d = dir("migrate", old);
+        assert!(d.join(LEGACY).exists() && !d.join(FILE).exists());
+        let c = load(&d).unwrap();
+        assert_eq!((c.default_model.as_str(), c.history_budget, c.agent.shell, c.models[0].api_key.as_str()), ("qwen", 8000, true, "k: 1"));
+        assert_eq!(c.models[0].extra["chat_template_kwargs"]["enable_thinking"].as_bool(), Some(false));
+        // 旧文件改名留着；新文件是 YAML，键的先后和原来一样，各节之间空一行
+        assert!(!d.join(LEGACY).exists() && std::fs::read_to_string(d.join("config.toml.bak")).unwrap() == old);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(d.join(FILE)).unwrap().permissions()) & 0o777, 0o600, "里面有密钥，只让本人读写");
+        let file = std::fs::read_to_string(d.join(FILE)).unwrap();
+        assert!(file.contains("default_model: qwen\nhistory_budget: 8000\n\nagent:\n  shell: true\n"), "{file}");
+        assert!(file.contains("\nmodels:\n- name: qwen\n  base_url: http://a/v1\n  model: q\n"), "名字排到第一行，其余的先后不变：{file}");
+        assert!( file.contains("    chat_template_kwargs:\n      enable_thinking: false"), "{file}");
+        // 再读一次不再转；在设置里保存之后还是 YAML，没改的内容不动
+        std::fs::write(d.join(LEGACY), "default_model = \"别的\"").unwrap();
+        assert_eq!(load(&d).unwrap().default_model, "qwen", "已经有 YAML 了，旧文件不再管");
+        let c = save(&d, &Patch { judge: Some(false), ..Default::default() }).unwrap();
+        assert!(!c.judge && c.agent.allowed_dirs == ["~/notes"] && c.models[0].api_key == "k: 1");
+        // 缩进写错了：报错里说得出是哪个文件、哪一行
+        std::fs::write(d.join(FILE), "models:\n  - name: a\n   model: b\n").unwrap();
+        let e = load(&d).unwrap_err().to_string();
+        assert!(e.contains("config.yaml 格式错误") && e.contains("line 3"), "{e}");
+    }
+
+    #[test]
+    fn mcp_servers_are_saved_and_checked() {
+        use crate::mcp::Server;
+        let d = dir("mcp", TEMPLATE);
+        let exa = Server { name: "exa".into(), url: "https://mcp.exa.ai/mcp".into(), ..Default::default() };
+        let files = Server { name: "files".into(), command: vec!["npx".into(), "-y".into(), "x".into()], disabled: true, ..Default::default() };
+        let c = save(&d, &Patch { mcp: Some(vec![exa.clone(), files.clone()]), ..Default::default() }).unwrap();
+        assert_eq!(c.mcp, [exa.clone(), files]);
+        assert_eq!(load(&d).unwrap().mcp.len(), 2, "写进文件、读得回来");
+        assert!(save(&d, &Patch { mcp: Some(vec![exa.clone(), exa.clone()]), ..Default::default() }).unwrap_err().to_string().contains("都叫 exa"));
+        assert!(save(&d, &Patch { mcp: Some(vec![Server { name: "Bad".into(), url: "http://x".into(), ..Default::default() }]), ..Default::default() }).is_err());
+        // 不带 mcp 的保存不动它；清空就把这一节去掉
+        assert_eq!(save(&d, &Patch { judge: Some(false), ..Default::default() }).unwrap().mcp.len(), 2);
+        assert!(save(&d, &Patch { mcp: Some(vec![]), ..Default::default() }).unwrap().mcp.is_empty());
+        assert!(!std::fs::read_to_string(d.join(FILE)).unwrap().contains("\nmcp:"));
     }
 
     #[test]

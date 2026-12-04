@@ -17,10 +17,11 @@ macOS 桌面应用，Tauri 2 + Rust 内核 + React 前端，数据都留在本�
 - **有技能**：写给角色的做事说明，放在 `~/.yorishiro/skills/<名字>/SKILL.md`，格式和 Claude 的 skill 一样。她觉得用得上时自己打开；对话里以 `/名字` 开头是指定用它。自带一份角色还原的技能（[skills/](skills/)）。
 - **能看图**：在输入框里粘贴图片（截图、复制的图），随下一句话一起发给她。需要模型支持图片输入。
 - **资料库**：每个角色的对话里画的图、写的文件、看过的网页，汇总在右侧栏的“资料库”一页里（⌘L），可以搜索、按类型筛选，点一下打开，也能跳回产出它的那条回复。
+- **能接外部的工具服务（MCP）**：在设置的“外部工具”里添加，或者在配置里加一段 `[[mcp]]`，那个服务的工具她就能用，不用改程序。每个服务可以单独开关。
 - **多个模型**：任何 OpenAI 兼容接口（oMLX / Ollama / LM Studio / DeepSeek …），可以配多个，对话时随时切换；办事可以单独指定一个模型。
 - **都在本机**：对话存 SQLite，原始消息永久保留。会发到外面的只有三样：发给模型的内容（模型配在别处时）、她抓的网页地址、搜索词（发给 Exa，可以在配置里关掉）。
 
-还没做：快捷面板与全局快捷键、接入 MCP、应用关着时也能触发的定时任务。
+还没做：快捷面板与全局快捷键、应用关着时也能触发的定时任务。
 
 进度和设计见 [docs/](docs/)：[界面](docs/ui-design.md)、[内核](docs/rust-architecture.md)、[工具调用的计划](docs/agent-plan.md)和[任务](docs/agent-tasks.md)、[角色待办](docs/roles-todo.md)。
 
@@ -37,58 +38,75 @@ make test      # 内核测试 + 前端类型检查
 
 开发版和装好的版本用的是同一个数据目录。想分开就给开发版另指一个：`YORISHIRO_HOME=~/.yorishiro-dev make dev`。
 
-首次启动会在 `~/.yorishiro/` 生成 `config.toml` 和一个默认角色。先把模型填上，在应用的设置里填或者直接改文件都行：
+首次启动会在 `~/.yorishiro/` 生成 `config.yaml` 和一个默认角色。先把模型填上，在应用的设置里填或者直接改文件都行：
 
-```toml
-default_model = "local"      # 默认的主模型，对话时可以在顶栏临时换
-history_budget = 24000       # 历史原文的 token 上限，越小越不容易漂
-context_limit  = 64000       # 一次发给模型的全部内容的上限，按模型能装下多少来设
+```yaml
+default_model: local        # 默认的主模型，对话时可以在顶栏临时换
+history_budget: 24000       # 历史原文的 token 上限，越小越不容易漂
+context_limit: 64000        # 一次发给模型的全部内容的上限，按模型能装下多少来设
 
-[[models]]                   # 可以配多个；顶层的键要写在它前面
-name     = "local"           # 自己起的名字
-base_url = "http://localhost:11434/v1"
-model    = "你的模型名"
-api_key  = ""
+models:                     # 可以配多个，每个以「- name:」开头
+  - name: local             # 自己起的名字
+    base_url: http://localhost:11434/v1
+    model: 你的模型名
+    api_key: ""
+  - name: deepseek
+    base_url: https://api.deepseek.com/v1
+    model: deepseek-chat
+    api_key: sk-...
 
-[[models]]
-name     = "deepseek"
-base_url = "https://api.deepseek.com/v1"
-model    = "deepseek-chat"
-api_key  = "sk-..."
-
-[agent]
-model        = "deepseek"    # 可选：办事（调用工具）单独用哪个模型
-allowed_dirs = ["~/Documents/notes"]   # 角色能读的目录，不写就不能读文件
-search_url   = "https://mcp.exa.ai/mcp"   # 搜索服务，默认就是它，不用 key；设成 "" 关掉搜索
-calendar     = true          # 看和加系统的日历、提醒事项，默认开；第一次用时系统会弹授权框
-feishu_cli   = "/完整路径/lark-cli"     # 可选：填了才有飞书的工具（只读）。要写完整路径
+agent:
+  model: deepseek           # 可选：办事（调用工具）单独用哪个模型
+  allowed_dirs:             # 角色能读写的目录，不写就不能读写文件
+    - ~/Documents/notes
+  search_url: https://mcp.exa.ai/mcp   # 搜索服务，默认就是它；设成 "" 关掉搜索
+  search_key: ""            # 可选：Exa 的 key。不填用公开接口，用多了会被限流
+  calendar: true            # 看和加系统的日历、提醒事项，默认开；第一次用时系统会弹授权框
+  feishu_cli: /完整路径/lark-cli   # 可选：填了才有飞书的工具（只读）。要写完整路径
 ```
 
-本地的思考型模型可以加一行 `thinking = true`（设置里也有开关）：对话里选中它时，模型下拉旁边会多一个“思考”开关，不用为此配两个模型。
+用缩进表示层级，缩进用空格。密钥、以及 `no`、`on`、`1.10` 这类容易被当成别的类型的值，加上引号。
 
-模型还可以带一项 `extra`，里面的参数会原样并进请求。各家服务不一样的开关放这里，比如本地的思考型模型默认会先推理再回复，很慢，可以关掉：
+本地的思考型模型可以给它加一行 `thinking: true`（设置里也有开关）：对话里选中它时，模型下拉旁边会多一个“思考”开关，不用为此配两个模型。
 
-```toml
-extra = { chat_template_kwargs = { enable_thinking = false } }
+接外部的工具服务（MCP），可以在设置的“外部工具”里加，也可以写在文件里。每个服务 `url` 和 `command` 二选一：
+
+```yaml
+mcp:
+  - name: exa                       # 自己起的名字：小写字母、数字、连字符
+    url: https://mcp.exa.ai/mcp     # HTTP 的服务
+    # headers:                      # 需要密钥时
+    #   Authorization: Bearer xxx
+    # tools: [web_search_exa]       # 只接这几个工具，不写就全接（一个服务最多 30 个）
+  - name: files
+    command: [npx, -y, "@modelcontextprotocol/server-filesystem", /某个目录]   # 在本机启动的服务
 ```
 
-旧版把唯一的模型直接写在顶层（`base_url` / `model` / `api_key`），仍然能读，在设置里保存一次后会转成上面的格式。
+模型还可以带一项 `extra`，里面的参数会原样并进请求。各家服务不一样的开关放这里：
 
-配置每次发消息时重新读取，改完不用重启。数据目录可用环境变量 `YORISHIRO_HOME` 覆盖。
+```yaml
+    extra:
+      chat_template_kwargs:
+        enable_thinking: false
+```
+
+配置每次发消息时重新读取，改完不用重启。在设置里保存会重写这个文件，手写的注释不会保留。数据目录可用环境变量 `YORISHIRO_HOME` 覆盖。
+
+早先的版本用的是 `config.toml`。升级后第一次启动会自动转成 `config.yaml`，旧文件改名成 `config.toml.bak` 留着。
 
 ### 生图（可选）
 
-先按 [mflux-server/README.md](mflux-server/README.md) 准备好模型。默认配置就能用：应用会用 `uv` 拉起仓库里的 `mflux-server`（端口 8188），日志在数据目录的 `logs/mflux-server.log`。需要改的话在 `config.toml` 里加：
+先按 [mflux-server/README.md](mflux-server/README.md) 准备好模型。默认配置就能用：应用会用 `uv` 拉起仓库里的 `mflux-server`（端口 8188），日志在数据目录的 `logs/mflux-server.log`。需要改的话在 `config.yaml` 里加：
 
-```toml
-[image]
-url       = "http://127.0.0.1:8188"
-command   = ["/opt/homebrew/bin/uv", "run", "--project", "<仓库>/mflux-server", "<仓库>/mflux-server/server.py", "--port", "8188"]
-autostart = true   # 生图时服务没在跑就自动拉起
+```yaml
+image:
+  url: http://127.0.0.1:8188
+  command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
+  autostart: true   # 生图时服务没在跑就自动拉起
 ```
 
 - 应用拉起的进程记在数据目录的 `mflux-server.pid`，应用崩溃或 `tauri dev` 重启后能认回来继续管理。
-- 服务若已由别处拉起（如 launchd），侧栏显示「外部运行」，只用不停。`command = []` 表示应用从不拉起服务。
+- 服务若已由别处拉起（如 launchd），侧栏显示「外部运行」，只用不停。`command: []` 表示应用从不拉起服务。
 - 前端调用：`api.generateImage(prompt, size?, seed?)`，返回本地路径、seed 和 PNG 的 base64。
 
 ## 角色
@@ -107,11 +125,12 @@ roles/rem/
 
 ```
 crates/core/     内核，不依赖界面框架，可单独测试
-  config.rs      数据目录与 config.toml
+  config.rs      数据目录与 config.yaml
   role.rs        读取角色目录
   db.rs          SQLite：thread / message，带迁移
   context.rs     上下文拼装（纯函数）
   llm.rs         流式调用模型
+  mcp.rs         MCP 客户端：接外部的工具服务
   image.rs       生图服务的拉起 / 停止 / 状态 / 生图
   agent.rs       工具循环
   subagent.rs    子代理：另起一轮工具循环做一件交出来的事

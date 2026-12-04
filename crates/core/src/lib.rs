@@ -9,6 +9,7 @@ pub mod image;
 pub mod judge;
 pub mod library;
 pub mod llm;
+pub mod mcp;
 pub mod memory;
 pub mod role;
 pub mod schedule;
@@ -25,7 +26,7 @@ pub enum Error {
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
     Http(#[from] reqwest::Error),
-    #[error("config.toml 格式错误：{0}")]
+    #[error("旧的 config.toml 格式错误，转不成 config.yaml：{0}")]
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),

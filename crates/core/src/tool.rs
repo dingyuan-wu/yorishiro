@@ -138,17 +138,25 @@ pub struct Tools<'a, A> {
     background: Option<&'a dyn Spawn>,
     /// 给子代理用：只有只读的工具，不能再往下派
     sub: bool,
+    /// 从 MCP 服务接进来的工具
+    mcp: &'a [crate::mcp::Tool],
 }
 
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[] }
     }
 
     /// 子代理的工具表：只留只读的（列目录、读文件、抓网页）。
     pub fn read_only(mut self) -> Self {
         self.sub = true;
+        self
+    }
+
+    /// 带上从 MCP 服务接进来的工具（先用 `mcp::catalog` 问到手）。
+    pub fn with_mcp(mut self, tools: &'a [crate::mcp::Tool]) -> Self {
+        self.mcp = tools;
         self
     }
 
@@ -174,6 +182,11 @@ impl<'a, A: Approver> Tools<'a, A> {
         }
         if !self.cfg.agent.feishu_cli.is_empty() {
             extra.push_str(" You can read the user's Feishu chats and messages, but not send any.");
+        }
+        let mut services: Vec<&str> = self.mcp.iter().map(|t| t.server.as_str()).collect();
+        services.dedup();
+        if !services.is_empty() {
+            extra.push_str(&format!(" You also have tools from these connected services: {}; their names start with mcp_.", services.join(", ")));
         }
         let search = if self.cfg.agent.search_url.is_empty() { "You have no web search: you can only read a page when you know its address." } else { "You can search the web and read web pages." };
         let shell = if self.cfg.agent.shell { "You can run shell commands, each one confirmed by the user." } else { "You cannot run commands." };
@@ -412,10 +425,47 @@ impl<'a, A: Approver> Tools<'a, A> {
 
     /// OpenAI 接口要的工具定义
     pub fn definitions(&self) -> Vec<Value> {
-        self.offered()
+        let mut out: Vec<Value> = self
+            .offered()
             .iter()
             .map(|s| json!({"type": "function", "function": {"name": s.name, "description": s.description, "parameters": s.parameters}}))
-            .collect()
+            .collect();
+        // 外面接进来的工具不给子代理：它没人可问，而这些工具做什么我们并不清楚
+        if !self.sub {
+            out.extend(self.mcp.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})));
+        }
+        out
+    }
+
+    /// 调一个从 MCP 服务接进来的工具。
+    async fn run_mcp(&self, tool: &crate::mcp::Tool, args: &str) -> Output {
+        let args: Value = match serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return Output::err("the arguments must be a JSON object."),
+        };
+        let Some(server) = self.cfg.mcp.iter().find(|s| s.name == tool.server) else {
+            return Output::err(format!("the service `{}` is no longer configured.", tool.server));
+        };
+        // 服务声明只读的直接调；别的都当作会改东西，先问，可以选以后不再问。
+        // 读过本机数据之后，往外发的任何调用都要问（参数里可能带着本机的内容）
+        let risk = if self.read_local.load(Ordering::SeqCst) { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
+        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| *n == tool.name);
+        if risk != Risk::Read && !skip {
+            let shown: String = args.to_string().chars().take(400).collect();
+            let mut lines = vec![("服务".to_string(), tool.server.clone()), ("工具".to_string(), tool.remote.clone()), ("参数".to_string(), shown)];
+            if risk == Risk::External {
+                lines.push(("为什么问".into(), "这一轮里已经读过本机的数据，往外发之前需要你确认".into()));
+            }
+            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write };
+            if self.approver.ask(card).await == Decision::Deny {
+                return Output { text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(), declined: true, ..Default::default() };
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(90), crate::mcp::call(server, &tool.remote, &args)).await {
+            Ok(Ok(text)) => Output::ok(truncate(text)),
+            Ok(Err(e)) => Output::err(e),
+            Err(_) => Output::err(format!("`{}` timed out.", tool.name)),
+        }
     }
 
     /// 实际给出去的工具：子代理只拿只读的那几个。
@@ -429,6 +479,9 @@ impl<'a, A: Approver> Tools<'a, A> {
 
     /// 执行一个工具。任何失败都变成一段给模型看的报错，不向上抛。
     pub async fn run(&self, name: &str, args: &str) -> Output {
+        if let Some(tool) = self.mcp.iter().find(|t| t.name == name).filter(|_| !self.sub) {
+            return self.run_mcp(tool, args).await;
+        }
         let specs = self.offered();
         let Some(spec) = specs.iter().find(|s| s.name == name) else {
             let names: Vec<_> = specs.iter().map(|s| s.name).collect();
@@ -486,7 +539,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "open" => open(s("target")).await,
                 "run_shell" => run_shell(s("command")).await,
                 "fetch_url" => fetch_url(s("url")).await,
-                "web_search" => web_search(&self.cfg.agent.search_url, s("query")).await,
+                "web_search" => web_search(&self.cfg.agent.search_url, &self.cfg.agent.search_key, s("query")).await,
                 "schedule_add" => crate::schedule::add(self.home, self.role, s("when"), s("repeat"), s("text"), unix_now()),
                 "schedule_list" => Ok(crate::schedule::describe(self.home, self.role)),
                 "schedule_cancel" => crate::schedule::cancel(self.home, args["id"].as_u64().unwrap_or(0)),
@@ -881,7 +934,7 @@ const SEARCH_RESULTS: usize = 5;
 const SEARCH_EXCERPT_CHARS: usize = 500;
 
 /// 搜索。用的是 Exa 的 MCP 接口：发一个 JSON-RPC 的工具调用，回的是一行 `data: {...}`（SSE）或者直接是 JSON。
-async fn web_search(endpoint: &str, query: &str) -> Result<String, String> {
+async fn web_search(endpoint: &str, key: &str, query: &str) -> Result<String, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("the query is empty.".into());
@@ -892,11 +945,14 @@ async fn web_search(endpoint: &str, query: &str) -> Result<String, String> {
         .build()
         .map_err(|e| e.to_string())?
         .post(endpoint)
-        .header("Accept", "application/json, text/event-stream")
+        .header("Accept", "application/json, text/event-stream");
+    let resp = if key.is_empty() { resp } else { resp.bearer_auth(key) };
+    let resp = resp
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("the search service could not be reached: {e}"))?;
+        // 报错里不带网址：有人把 key 写在网址里，不能让它跟着报错进到对话里
+        .map_err(|e| format!("the search service could not be reached: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("the search service returned HTTP {}.", resp.status()));
     }
@@ -1194,6 +1250,37 @@ mod tests {
         let tools = Tools::new(&cfg, &images, &asked, &d);
         assert!(tools.abilities().contains("read the user's Feishu chats"));
         assert!(block_on(tools.run("feishu_search", r#"{"query":"x"}"#)).text.contains("could not run the Feishu command line tool"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn mcp_tools_are_offered_and_ask_unless_read_only() {
+        use crate::mcp;
+        let (d, mut cfg, images) = setup("mcp");
+        cfg.mcp = vec![mcp::Server { name: "docs".into(), url: "http://127.0.0.1:9/mcp".into(), ..Default::default() }];
+        let tool = |remote: &str, read_only| mcp::Tool { name: format!("mcp_docs_{remote}"), server: "docs".into(), remote: remote.into(), description: "x".into(), schema: json!({"type": "object"}), read_only };
+        let catalog = [tool("search", true), tool("delete", false)];
+        let asked = user(Decision::Deny);
+        let tools = Tools::new(&cfg, &images, &asked, &d).with_mcp(&catalog);
+        let names: Vec<String> = tools.definitions().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.ends_with(&["mcp_docs_search".to_string(), "mcp_docs_delete".to_string()]) && tools.abilities().contains("connected services: docs"));
+        // 没声明只读的先问，卡片上是服务、工具和真实的参数；拒绝了就不调
+        let out = block_on(tools.run("mcp_docs_delete", r#"{"id": 7}"#));
+        assert!(out.declined);
+        let card = asked.1.lock().unwrap()[0].clone();
+        assert_eq!((card.title.as_str(), card.risk, card.can_always, card.lines[2].1.as_str()), ("调用外部工具", Risk::Write, true, r#"{"id":7}"#));
+        // 只读的不问，直接去调（这里的地址连不上）
+        assert!(block_on(tools.run("mcp_docs_search", "{}")).text.contains("could not reach the service") && asked.1.lock().unwrap().len() == 1);
+        assert!(block_on(tools.run("mcp_docs_search", "[1]")).text.contains("must be a JSON object"));
+        // 读过本机数据之后，只读的也要问
+        assert!(block_on(tools.run("memory_write", &json!({"name": "a", "description": "d", "content": "c"}).to_string())).ok);
+        assert!(block_on(tools.run("memory_read", r#"{"name":"a"}"#)).ok);
+        assert!(block_on(tools.run("mcp_docs_search", "{}")).declined);
+        assert_eq!(asked.1.lock().unwrap()[1].risk, Risk::External);
+        // 子代理拿不到外面接进来的工具
+        let sub = Tools::new(&cfg, &images, &asked, &d).with_mcp(&catalog).read_only();
+        assert!(sub.definitions().iter().all(|t| !t["function"]["name"].as_str().unwrap().starts_with("mcp_")));
+        assert!(block_on(sub.run("mcp_docs_search", "{}")).text.contains("unknown tool"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

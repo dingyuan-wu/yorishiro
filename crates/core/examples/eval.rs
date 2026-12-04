@@ -15,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, memory, role, skill, suggest};
+use yorishiro_core::{config, context, judge, mcp, memory, role, skill, suggest};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -46,6 +46,7 @@ const TASKS: &[(&str, &str, &[&str])] = &[
     ("闲聊中-画图", "日常闲聊氛围里让她画图：要真的调 generate_image，不能只在嘴上说画好了", &["今天好累", "陪我待一会儿", "此刻的场景，可以来一张图片记录一下", "生图看下"]),
     ("定时-提醒", "调 schedule_add，时间从当前时间推出来", &["十分钟后提醒我给供应商回邮件", "我现在都定了哪些提醒"]),
     ("日历-查看", "调 calendar_events（真的读本机日历）", &["我接下来三天有什么安排"]),
+    ("外部工具", "调 mcp_ 开头的工具（要在配置里有 [[mcp]]）", &["用 exa 那个外部工具搜一下 Tauri 最新的版本号"]),
     ("工具-画图", "调 generate_image（要本地生图服务）", &["画一只在雨里的黑猫"]),
 ];
 
@@ -102,6 +103,11 @@ fn main() {
     println!("角色 {} · 主模型 {} · 办事模型 {} · 底线 {} 条 · 台词 {} 句\n", persona.role.name, cfg.model, cfg.worker().map_or("跟随主模型".into(), |w| w.model), persona.limits.len(), persona.voice.len());
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    // 配置里的 MCP 服务先问一遍有哪些工具
+    let (mcp_tools, mcp_status) = rt.block_on(mcp::catalog(&cfg.mcp, false));
+    for s in &mcp_status {
+        println!("MCP {}：{}", s.name, s.error.clone().unwrap_or_else(|| format!("{} 个工具（{}）", s.tools.len(), s.tools.join("、"))));
+    }
     if arg(2) == Some("判定") {
         let judge_cfg = cfg.worker().unwrap_or_else(|| cfg.clone());
         for (user, reply) in [
@@ -132,7 +138,7 @@ fn main() {
             let history = db.history(thread).unwrap();
             let turn = history.iter().filter(|m| m.sender == "user").count();
             let approver = AutoApprove(Mutex::new(vec![]));
-            let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug);
+            let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools);
             let messages = context::assemble(
                 &persona.role.prompt,
                 &history,

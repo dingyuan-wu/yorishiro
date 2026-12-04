@@ -54,6 +54,22 @@ export interface Message {
   thinking: string;
 }
 
+/** 一个外部的工具服务（MCP）。url 和 command 二选一 */
+export interface McpServer {
+  name: string;
+  url: string;
+  /** 在本机启动的命令和参数 */
+  command?: string[];
+  /** HTTP 请求带的头，放密钥用 */
+  headers?: Record<string, string>;
+  /** 启动本机命令时加的环境变量 */
+  env?: Record<string, string>;
+  /** 只接这几个工具；界面上不改它，保存时原样带回去 */
+  tools?: string[];
+  /** 停用：配置留着，但不连接 */
+  disabled?: boolean;
+}
+
 /** 一个可用的模型 */
 export interface Model {
   /** 自己起的名字，配置里靠它引用，界面上显示它 */
@@ -62,7 +78,7 @@ export interface Model {
   /** 服务端的模型名 */
   model: string;
   api_key: string;
-  /** 原样并进请求体的额外参数，只能在 config.toml 里改；界面上保存时原样带回去 */
+  /** 原样并进请求体的额外参数，只能在 config.yaml 里改；界面上保存时原样带回去 */
   extra?: Record<string, unknown>;
   /** 这个模型的思考能不能开关。能的话对话里选中它时旁边多一个「思考」开关 */
   thinking?: boolean;
@@ -72,6 +88,8 @@ export interface Config {
   models: Model[];
   /** 默认的主模型，models 里的一个名字 */
   default_model: string;
+  /** 接进来的外部工具服务 */
+  mcp?: McpServer[];
   history_budget: number;
   /** 一次发给模型的全部内容的上限 */
   context_limit: number;
@@ -100,6 +118,8 @@ export interface ConfigPatch {
   context_limit?: number;
   judge?: boolean;
   suggest?: boolean;
+  /** 整个外部工具服务的列表，给了就整体替换 */
+  mcp?: McpServer[];
   image_url?: string;
   image_autostart?: boolean;
   agent_model?: string;
@@ -230,6 +250,10 @@ export const api = {
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
   /** 手动压缩：把较早的对话并进摘要。返回压了多少条 */
   compact: (role: string) => invoke<number>("compact", { role }),
+  /** 接进来的 MCP 服务的状态。refresh 为真时全部重新连一次 */
+  mcpStatus: (refresh: boolean) => invoke<{ name: string; enabled: boolean; tools: string[]; error: string | null }[]>("mcp_status", { refresh }),
+  /** 用还没保存的配置试连一个服务，返回它有哪些工具 */
+  testMcp: (server: McpServer) => invoke<string[]>("test_mcp", { server }),
   /** 现在排着的定时任务，所有角色的 */
   schedules: () => invoke<{ id: number; role: string; at: number; repeat: string; text: string }[]>("schedules"),
   cancelSchedule: (id: number) => invoke<void>("cancel_schedule", { id }),
