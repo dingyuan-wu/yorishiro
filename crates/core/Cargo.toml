@@ -1,0 +1,20 @@
+[package]
+name = "yorishiro-core"
+version = "0.1.0"
+edition = "2021"
+description = "Yorishiro 的内核：角色、存储、上下文拼装、模型调用。不依赖任何界面框架。"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+toml = "0.8"
+thiserror = "2"
+dirs = "6"
+tokio = { version = "1", features = ["time"] }
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }

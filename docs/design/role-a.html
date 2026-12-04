@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yorishiro 角色 · A 表单 + 试聊</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@500;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="settings.css">
+<link rel="stylesheet" href="role.css">
+<style>
+/* A：和设置页同一个骨架。左边分节，中间表单，右边是她的预览和试聊——改一句人设，马上聊一句看像不像。 */
+body { padding: 14px; }
+.shell { display: grid; grid-template-columns: 220px minmax(0, 1fr) 340px; height: 100%; overflow: hidden; backdrop-filter: none; background: rgba(251,251,249,.92); }
+.nav { display: flex; flex-direction: column; gap: 4px; padding: 20px 14px; border-right: 1px solid var(--line); }
+.nav .back { align-self: flex-start; margin-bottom: 18px; }
+.nav h1 { margin: 0 8px 4px; font: 900 44px/.85 var(--dot); }
+.nav .mode { margin: 0 8px 16px; color: var(--red); }
+.nav button[data-nav] { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border: 0; border-radius: 14px; background: none; text-align: left; font-weight: 500; }
+.nav button[data-nav] span { font: 500 11px var(--mono); color: var(--mute); }
+.nav button[data-nav]:hover { background: rgba(13,13,13,.06); }
+.nav button[data-nav][aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.nav button[data-nav][aria-pressed="true"] span { color: var(--red); }
+.nav button[data-nav]:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.nav .save { margin-top: auto; }
+.body { padding: 30px clamp(24px, 4vw, 56px); }
+.pane { max-width: 600px; display: grid; gap: 16px; animation: in .35s var(--ease) both; }
+@keyframes in { from { opacity: 0; transform: translateY(10px); } }
+.pane > header p { margin: 8px 0 0; color: var(--mute); }
+.pane .h { font-size: 34px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.side { display: flex; flex-direction: column; gap: 14px; padding: 20px; border-left: 1px solid var(--line); min-height: 0; }
+.side .slab { height: 150px; flex: none; }
+.who { display: flex; align-items: baseline; justify-content: space-between; }
+.who b { font: 900 34px/1 var(--dot); }
+#try-log { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 18px; background: rgba(13,13,13,.05); }
+.t { max-width: 88%; padding: 7px 12px; border-radius: 16px; font-size: 13px; animation: in .3s var(--ease) both; }
+.t.me { align-self: flex-end; background: var(--ink); color: var(--lit); border-bottom-right-radius: 5px; }
+.t.her { align-self: flex-start; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); border-bottom-left-radius: 5px; }
+#try { display: flex; gap: 6px; padding: 4px 4px 4px 16px; border-radius: 99px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); }
+#try input { flex: 1; min-width: 0; min-height: 40px; border: 0; outline: 0; background: none; }
+#try button { width: 40px; height: 40px; border: 0; border-radius: 50%; background: var(--red); color: #fff; }
+</style>
+</head>
+<body>
+<div class="demo">演示状态<div class="seg"><button data-mode-btn="new" aria-pressed="false">新建</button><button data-mode-btn="edit" aria-pressed="true">编辑</button></div></div>
+
+<div class="shell panel">
+  <nav class="nav" aria-label="角色的各部分">
+    <a class="btn back" href="settings.html">← 角色列表</a>
+    <h1>ROLE</h1>
+    <div class="mode mono"><span data-live="mode">EDIT</span> · roles/<span data-live="slug">rin</span></div>
+    <button data-nav="base" aria-pressed="true"><span>01</span>基本</button>
+    <button data-nav="persona" aria-pressed="false"><span>02</span>人设</button>
+    <button data-nav="rules" aria-pressed="false"><span>03</span>底线</button>
+    <button data-nav="voice" aria-pressed="false"><span>04</span>台词</button>
+    <button data-nav="art" aria-pressed="false"><span>05</span>立绘</button>
+    <button class="btn pri save" data-save><span data-only="new">创建角色</span><span data-only="edit">保存</span></button>
+  </nav>
+
+  <div class="body scroll">
+    <section class="pane" data-pane="base">
+      <header><h2 class="h">BASE</h2><p>名字和放在哪个目录。</p></header>
+      <div class="two">
+        <div class="field"><label for="name">名字</label><div class="in"><input id="name" data-k="name" placeholder="比如：凛"></div></div>
+        <div class="field"><label for="slug">目录名</label><div class="in"><input id="slug" data-k="slug" placeholder="rin"></div><span class="err">只能用小写字母、数字和连字符</span></div>
+      </div>
+      <div class="field"><label for="desc">一句话描述</label><div class="in"><input id="desc" data-k="desc" placeholder="显示在角色列表里"></div></div>
+      <div class="row"><div><b>设为默认角色</b><small>打开应用时先看到她</small></div><button class="sw" data-switch aria-pressed="false" aria-label="设为默认角色"></button></div>
+      <div class="row" data-only="new"><div><b>从已有目录导入</b><small>角色还原 skill 的产物可以直接导入</small></div><button class="btn">选择目录</button></div>
+    </section>
+
+    <section class="pane" data-pane="persona" hidden>
+      <header><h2 class="h">PERSONA</h2><p>把她写成一个人，而不是一串规则。每条判断带上原因。</p></header>
+      <div class="total"><div class="lab"><span class="mono">人设总长度</span><span><b>0</b> <span class="cnt">/ 1500 字</span></span></div><div class="bar"></div></div>
+      <div class="field"><div class="lab"><label for="who">这个人是谁</label><small class="cnt">0 字</small></div><textarea id="who" data-k="who" data-count rows="4" placeholder="身份、看重什么、为什么看重、怎么对待人"></textarea></div>
+      <div class="field"><div class="lab"><label for="rel">和用户的关系</label><small class="cnt">0 字</small></div><textarea id="rel" data-k="rel" data-count rows="3" placeholder="用户对她来说是谁、怎么称呼、态度基调"></textarea></div>
+      <div class="field"><div class="lab"><label for="choose">遇事怎么选</label><small class="cnt">0 字</small></div><textarea id="choose" data-k="choose" data-count rows="4" placeholder="不会……，因为……"></textarea></div>
+      <div class="field"><div class="lab"><label for="voice">怎么说话</label><small class="cnt">0 字</small></div><textarea id="voice" data-k="voice" data-count rows="3" placeholder="自称、句子长短、标志性表达及其频率"></textarea></div>
+    </section>
+
+    <section class="pane" data-pane="rules" hidden>
+      <header><h2 class="h">RULES</h2><p>她绝不会做的事。每条要能单独判断“这句回复有没有违背”，运行时会逐条检查。</p></header>
+      <div class="mono">已有 <span data-live="lines">0</span> / 10 条</div>
+      <ul class="lines" id="lines"></ul>
+      <form class="add field" id="line-add"><div class="in"><input aria-label="新的底线" placeholder="写一条，回车添加" maxlength="200"></div><button class="btn ink">添加</button></form>
+      <p class="hint">如实承认是 AI、真实后果优先、不伤害用户这三条由程序统一加上，不用在这里写。</p>
+    </section>
+
+    <section class="pane" data-pane="voice" hidden>
+      <header><h2 class="h">VOICE</h2><p>语气主要靠例子定型。正例是她会说的，反例是她不会说的。</p></header>
+      <ul class="samples" id="samples"></ul>
+      <div class="row"><div><b>添加台词</b><small>从原作摘录，或自己写</small></div><button class="btn">添加正例</button><button class="btn">添加反例</button></div>
+    </section>
+
+    <section class="pane" data-pane="art" hidden>
+      <header><h2 class="h">ART</h2><p>一张主立绘，加六个表情。可以上传，也可以让本机生图服务画。</p></header>
+      <div class="row"><div><b>主立绘</b><small>生成一张约 20–30 秒</small></div><button class="btn">上传</button><button class="btn ink" data-gen>生成</button></div>
+      <div class="exprs"><div>平静</div><div>在听</div><div>在想</div><div>说话</div><div>不耐烦</div><div>还行</div></div>
+    </section>
+  </div>
+
+  <aside class="side" aria-label="预览与试聊">
+    <div class="mono">PREVIEW · 试聊用的是还没保存的内容</div>
+    <div class="slab"><svg viewBox="0 0 92 62" aria-hidden="true"><rect x="18" y="8" width="22" height="22" rx="3" fill="#F6F6F2"/><rect x="52" y="8" width="22" height="22" rx="3" fill="#F6F6F2"/><circle cx="29" cy="19" r="3" fill="var(--red)"/><circle cx="63" cy="19" r="3" fill="var(--red)"/><circle cx="38" cy="48" r="2.6" fill="#F6F6F2"/><circle cx="46" cy="48" r="2.6" fill="#F6F6F2"/><circle cx="54" cy="48" r="2.6" fill="#F6F6F2"/></svg></div>
+    <div class="who"><b data-live="name">凛</b><span class="mono">底线 <span data-live="lines">0</span> 条</span></div>
+    <div id="try-log" class="scroll" aria-live="polite"></div>
+    <form id="try"><input aria-label="试着和她说一句" placeholder="试着和她说一句"><button aria-label="发送">↑</button></form>
+  </aside>
+</div>
+<div id="toast" role="status"><i></i>已保存</div>
+<script src="settings.js"></script>
+<script src="role.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+[package]
+name = "yorishiro"
+version = "0.1.0"
+description = "住着不同角色的本地个人助手"
+edition = "2021"
+
+[lib]
+# 加 _lib 后缀，避免和 bin 同名
+name = "yorishiro_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+yorishiro-core = { path = "../crates/core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync"] }

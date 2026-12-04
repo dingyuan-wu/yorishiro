@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yorishiro 设置 · A 分栏</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@500;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="settings.css">
+<style>
+/* A：左边分类、右边内容的经典两栏。分类多了也放得下。 */
+body { padding: 14px; }
+.shell { backdrop-filter: none; background: rgba(251,251,249,.92); display: grid; grid-template-columns: 250px minmax(0, 1fr); height: 100%; overflow: hidden; }
+.nav { display: flex; flex-direction: column; gap: 4px; padding: 20px 14px; border-right: 1px solid var(--line); }
+.nav .back { align-self: flex-start; margin-bottom: 18px; }
+.nav h1 { margin: 0 8px 18px; font: 900 44px/.85 var(--dot); letter-spacing: -.01em; }
+.nav button[data-nav] { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border: 0; border-radius: 14px; background: none; text-align: left; font-weight: 500; transition: background .2s; }
+.nav button[data-nav] span { font: 500 11px var(--mono); color: var(--mute); }
+.nav button[data-nav]:hover { background: rgba(13,13,13,.06); }
+.nav button[data-nav][aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.nav button[data-nav][aria-pressed="true"] span { color: var(--red); }
+.nav button[data-nav]:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.nav .ver { margin: auto 12px 0; }
+.body { padding: 34px clamp(28px, 6vw, 84px); }
+.pane { max-width: 620px; animation: in .35s var(--ease) both; }
+@keyframes in { from { opacity: 0; transform: translateY(10px); } }
+.pane > header { margin-bottom: 18px; }
+.pane > header p { margin: 8px 0 0; color: var(--mute); }
+.pane .h { font-size: 38px; }
+.stack { display: grid; gap: 14px; margin-bottom: 8px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.readout { display: flex; align-items: baseline; justify-content: space-between; }
+.readout > b { font: 800 40px/1 var(--dot); }
+</style>
+</head>
+<body>
+<div class="shell panel">
+  <nav class="nav" aria-label="设置分类">
+    <a class="btn back" href="main.html">← 返回对话</a>
+    <h1>SET<br>TINGS</h1>
+    <button data-nav="model" aria-pressed="true"><span>01</span>模型</button>
+    <button data-nav="role" aria-pressed="false"><span>02</span>角色</button>
+    <button data-nav="look" aria-pressed="false"><span>03</span>立绘与外观</button>
+    <button data-nav="image" aria-pressed="false"><span>04</span>生图服务</button>
+    <button data-nav="keys" aria-pressed="false"><span>05</span>快捷键</button>
+    <button data-nav="data" aria-pressed="false"><span>06</span>数据</button>
+    <div class="ver mono">YORISHIRO v0.1.0</div>
+  </nav>
+
+  <div class="body scroll">
+    <section class="pane" data-pane="model">
+      <header><h2 class="h">MODEL</h2><p>对话用的模型。任何 OpenAI 兼容接口都可以，改完直接生效。</p></header>
+      <div class="stack">
+        <div class="field"><label for="a-url">BASE URL</label><div class="in"><input id="a-url" value="http://localhost:11434/v1"></div></div>
+        <div class="two">
+          <div class="field"><label for="a-model">MODEL</label><div class="in"><input id="a-model" placeholder="必填"></div></div>
+          <div class="field"><label for="a-key">API KEY</label><div class="in"><input id="a-key" type="password" placeholder="本地模型可留空"><button type="button" data-reveal>显示</button></div></div>
+        </div>
+      </div>
+      <div class="row"><div><b>测试连接</b><small data-test-out>还没测过</small></div><button class="btn ink" data-test>测试</button></div>
+      <div class="row" style="display:block">
+        <div class="budget-head">
+          <div><b>历史预算</b><small>每次发给模型的历史原文上限。</small></div>
+          <div class="budget-num"><b data-out="budget">24000</b><span class="mono">TOKENS</span></div>
+        </div>
+        <div class="meter">
+          <div class="meter-dots"></div><div class="meter-fill"></div><i class="meter-def"></i>
+          <input type="range" data-range="budget" data-default="24000" min="8000" max="64000" step="1000" value="24000" aria-label="历史预算">
+        </div>
+        <div class="meter-scale mono"><span>8K · 人设更稳</span><button type="button" data-reset="budget" hidden>恢复默认 24K</button><span>记得更久 · 64K</span></div>
+      </div>
+    </section>
+
+    <section class="pane" data-pane="role" hidden>
+      <header><h2 class="h">ROLES</h2><p>每个角色是数据目录里的一个文件夹，放着人设和头像。</p></header>
+      <ul class="roles">
+        <li><span class="av">凛</span><div><b>凛</b><small>roles/rin</small></div><button class="btn">编辑人设</button></li>
+        <li><span class="av">澪</span><div><b>澪</b><small>roles/mio</small></div><button class="btn">编辑人设</button></li>
+        <li><span class="av">Y</span><div><b>Yori</b><small>roles/yori · 默认</small></div><button class="btn">编辑人设</button></li>
+      </ul>
+      <div class="row" style="margin-top:14px"><div><b>添加角色</b><small>新建一个目录，或从角色还原 skill 的产物导入</small></div><button class="btn ink">新建</button></div>
+    </section>
+
+    <section class="pane" data-pane="look" hidden>
+      <header><h2 class="h">LOOK</h2><p>立绘怎么出现，界面用什么颜色。</p></header>
+      <div class="row"><div><b>显示立绘</b><small>也可以在对话窗口右上角切换，或按 ⌘\</small></div><button class="sw" data-switch aria-pressed="true" aria-label="显示立绘"></button></div>
+      <div class="row"><div><b>视线跟随</b><small>她的眼睛跟着鼠标走</small></div><button class="sw" data-switch aria-pressed="true" aria-label="视线跟随"></button></div>
+      <div class="row"><div><b>被戳时有反应</b><small>点一下立绘，她会换表情、说一句话</small></div><button class="sw" data-switch aria-pressed="true" aria-label="被戳时有反应"></button></div>
+      <div class="row"><div><b>外观</b><small>默认跟随系统</small></div>
+        <div class="seg" data-group="theme"><button aria-pressed="true">跟随系统</button><button aria-pressed="false">浅色</button><button aria-pressed="false">深色</button></div></div>
+      <div class="row"><div><b>强调色</b><small>只用在主按钮、指示灯和她的眼睛上</small></div>
+        <div data-group="accent" style="display:flex;gap:8px">
+          <button class="swatch" data-accent="#E3241B" aria-pressed="true" aria-label="红" style="background:#E3241B"></button>
+          <button class="swatch" data-accent="#1F3FE0" aria-pressed="false" aria-label="蓝" style="background:#1F3FE0"></button>
+          <button class="swatch" data-accent="#0A7D4B" aria-pressed="false" aria-label="绿" style="background:#0A7D4B"></button>
+          <button class="swatch" data-accent="#B5179E" aria-pressed="false" aria-label="品红" style="background:#B5179E"></button>
+        </div></div>
+    </section>
+
+    <section class="pane" data-pane="image" hidden>
+      <header><h2 class="h">IMAGE</h2><p>本机的生图服务，用来画立绘和表情。一张大约 20–30 秒。</p></header>
+      <div class="row"><div><b><i class="led" data-svc-led></i>　<span data-svc-text>已停止</span></b><small>由本应用拉起，退出时一起停掉</small></div><button class="btn ink" data-svc>启动</button></div>
+      <div class="row"><div><b>需要时自动启动</b><small>生图时服务没在跑就先拉起</small></div><button class="sw" data-switch aria-pressed="true" aria-label="需要时自动启动"></button></div>
+      <div class="stack" style="margin-top:14px"><div class="field"><label for="a-img">URL</label><div class="in"><input id="a-img" value="http://127.0.0.1:8188"></div></div></div>
+    </section>
+
+    <section class="pane" data-pane="keys" hidden>
+      <header><h2 class="h">KEYS</h2><p>全局快捷键在任何应用里都能用。</p></header>
+      <div class="row"><div><b>呼出快捷面板</b><small>全局</small></div><span class="keys"><span class="key">⌘</span><span class="key">⇧</span><span class="key">Space</span></span></div>
+      <div class="row"><div><b>显示 / 隐藏立绘</b></div><span class="keys"><span class="key">⌘</span><span class="key">\</span></span></div>
+      <div class="row"><div><b>切换角色</b></div><span class="keys"><span class="key">⌘</span><span class="key">K</span></span></div>
+      <div class="row"><div><b>搜索主线</b></div><span class="keys"><span class="key">⌘</span><span class="key">F</span></span></div>
+      <div class="row"><div><b>打开设置</b></div><span class="keys"><span class="key">⌘</span><span class="key">,</span></span></div>
+    </section>
+
+    <section class="pane" data-pane="data" hidden>
+      <header><h2 class="h">DATA</h2><p>对话、角色和配置都在本机，不上传。</p></header>
+      <div class="row"><div><b>数据目录</b><small style="font-family:var(--mono)">~/Library/Application Support/Yorishiro</small></div><button class="btn">在访达中显示</button></div>
+      <div class="row"><div><b>配置文件</b><small style="font-family:var(--mono)">config.toml</small></div><button class="btn">用编辑器打开</button></div>
+      <div class="row"><div><b>导出主线对话</b><small>导出为 Markdown</small></div><button class="btn">导出</button></div>
+    </section>
+  </div>
+</div>
+<div id="saved" role="status"><i></i>已保存</div>
+<script src="settings.js"></script>
+</body>
+</html>

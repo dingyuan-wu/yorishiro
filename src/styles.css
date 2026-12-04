@@ -1,0 +1,229 @@
+/* 颜色用系统色，深浅色自动跟随 macOS */
+:root {
+  color-scheme: light dark;
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --line: color-mix(in srgb, CanvasText 12%, transparent);
+  --soft: color-mix(in srgb, CanvasText 6%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: Canvas;
+  color: CanvasText;
+  overflow: hidden;
+}
+
+.app {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  height: 100%;
+}
+
+.roles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 8px;
+  border-right: 1px solid var(--line);
+  background: var(--soft);
+  overflow-y: auto;
+}
+
+.role {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.role.active {
+  background: var(--line);
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: AccentColor;
+  color: AccentColorText;
+  font-weight: 600;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+}
+
+.chat header {
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.messages {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.day {
+  align-self: center;
+  margin: 8px 0;
+  font-size: 12px;
+  opacity: 0.5;
+}
+
+.bubble {
+  max-width: 72%;
+  padding: 8px 12px;
+  border-radius: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.bubble.user {
+  align-self: flex-end;
+  background: AccentColor;
+  color: AccentColorText;
+}
+
+.bubble.assistant {
+  align-self: flex-start;
+  background: var(--soft);
+}
+
+.error {
+  align-self: center;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, red 14%, transparent);
+  font-size: 13px;
+  user-select: text;
+}
+
+textarea {
+  margin: 0 20px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  color: inherit;
+  font: inherit;
+  resize: none;
+  outline: none;
+}
+
+textarea:focus {
+  border-color: AccentColor;
+}
+
+/* 侧栏底部的生图面板 */
+.image-panel {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 4px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.image-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.image-status .label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-status button {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.image-status button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: GrayText;
+}
+
+.dot.on {
+  background: #34c759;
+}
+
+.dot.busy {
+  background: #ff9f0a;
+}
+
+.image-panel input {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: Canvas;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+.image-panel input:focus {
+  border-color: AccentColor;
+}
+
+.hint {
+  opacity: 0.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.error-text {
+  opacity: 1;
+  color: #ff453a;
+}
+
+.thumb {
+  width: 100%;
+  border-radius: 8px;
+}

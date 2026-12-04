@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yorishiro 角色 · C 文件 + 检查清单</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@500;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="settings.css">
+<link rel="stylesheet" href="role.css">
+<style>
+/* C：角色本来就是一个目录里的几个文件，那就直接编辑文件。右边的清单实时检查写得够不够。 */
+body { padding: 14px; }
+.shell { display: grid; grid-template-columns: 230px minmax(0, 1fr) 300px; height: 100%; overflow: hidden; backdrop-filter: none; background: rgba(251,251,249,.92); }
+.files { display: flex; flex-direction: column; gap: 4px; padding: 20px 14px; border-right: 1px solid var(--line); }
+.files .back { align-self: flex-start; margin-bottom: 18px; }
+.files h1 { margin: 0 8px 4px; font: 900 44px/.85 var(--dot); }
+.files .mode { margin: 0 8px 16px; color: var(--red); }
+.files button[data-file] { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px; border: 0; border-radius: 14px; background: none; text-align: left; font: 13px var(--mono); }
+.files button[data-file]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ink); }
+.files button[data-file].empty::before { background: none; box-shadow: inset 0 0 0 1px var(--mute); }
+.files button[data-file]:hover { background: rgba(13,13,13,.06); }
+.files button[data-file][aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.files button[data-file][aria-pressed="true"]::before { background: var(--red); box-shadow: none; }
+.files button[data-file]:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.files .art { margin: 14px 4px 0; display: grid; gap: 8px; }
+.files .slab { height: 104px; }
+.files .save { margin-top: auto; }
+.ed { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ed header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+.ed header b { font: 500 13px var(--mono); }
+#editor { flex: 1; min-height: 0; width: 100%; padding: 22px 26px; border: 0; outline: 0; resize: none; background: none; color: var(--ink); font: 13.5px/1.85 var(--mono); tab-size: 2; }
+.checks { display: flex; flex-direction: column; gap: 14px; padding: 20px; border-left: 1px solid var(--line); }
+.checks .score { display: flex; align-items: baseline; justify-content: space-between; }
+.checks .score b { font: 900 46px/.9 var(--dot); }
+.checks ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.checks li { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; border-top: 1px dashed var(--line); font-size: 13px; color: var(--mute); }
+.checks li::before { content: ""; flex: none; width: 9px; height: 9px; margin-top: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--red); }
+.checks li.ok { color: var(--ink); }
+.checks li.ok::before { background: var(--ink); box-shadow: none; }
+.new-id { display: grid; gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--line); grid-template-columns: 1fr 1fr; }
+</style>
+</head>
+<body>
+<div class="demo">演示状态<div class="seg"><button data-mode-btn="new" aria-pressed="false">新建</button><button data-mode-btn="edit" aria-pressed="true">编辑</button></div></div>
+
+<div class="shell panel">
+  <nav class="files" aria-label="角色目录里的文件">
+    <a class="btn back" href="settings.html">← 角色列表</a>
+    <h1>ROLE</h1>
+    <div class="mode mono"><span data-live="mode">EDIT</span> · roles/<span data-live="slug">rin</span></div>
+    <button data-file="role.json" aria-pressed="false">role.json</button>
+    <button data-file="prompt.md" aria-pressed="true">prompt.md</button>
+    <button data-file="character_bible.md" aria-pressed="false">character_bible.md</button>
+    <button data-file="voice_samples.jsonl" aria-pressed="false">voice_samples.jsonl</button>
+    <div class="art">
+      <div class="slab"><svg viewBox="0 0 92 62" aria-hidden="true"><rect x="18" y="8" width="22" height="22" rx="3" fill="#F6F6F2"/><rect x="52" y="8" width="22" height="22" rx="3" fill="#F6F6F2"/><circle cx="29" cy="19" r="3" fill="var(--red)"/><circle cx="63" cy="19" r="3" fill="var(--red)"/><circle cx="38" cy="48" r="2.6" fill="#F6F6F2"/><circle cx="46" cy="48" r="2.6" fill="#F6F6F2"/><circle cx="54" cy="48" r="2.6" fill="#F6F6F2"/></svg></div>
+      <div style="display:flex;gap:6px"><button class="btn" style="flex:1">上传</button><button class="btn ink" style="flex:1" data-gen>生成</button></div>
+    </div>
+    <button class="btn pri save" data-save><span data-only="new">创建角色</span><span data-only="edit">保存　⌘S</span></button>
+  </nav>
+
+  <section class="ed">
+    <div class="new-id" data-only="new">
+      <div class="field"><label for="name">名字</label><div class="in"><input id="name" data-k="name" placeholder="比如：凛"></div></div>
+      <div class="field"><label for="slug">目录名</label><div class="in"><input id="slug" data-k="slug" placeholder="rin"></div><span class="err">只能用小写字母、数字和连字符</span></div>
+    </div>
+    <header><b>roles/<span data-live="slug">rin</span>/<span data-live="file">prompt.md</span></b><span style="display:flex;gap:8px"><button class="btn">在编辑器中打开</button><button class="btn">在访达中显示</button></span></header>
+    <label for="editor" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">文件内容</label>
+    <textarea id="editor" class="scroll" spellcheck="false"></textarea>
+  </section>
+
+  <aside class="checks scroll" aria-label="检查清单">
+    <div class="score"><span class="mono">CHECKS</span><b data-live="pass">0 / 6</b></div>
+    <p class="hint">按角色还原 skill 的完成标准实时检查。没过的项不妨碍保存。</p>
+    <ul>
+      <li data-check="name"><span></span></li>
+      <li data-check="length"><span></span></li>
+      <li data-check="dialogs"><span></span></li>
+      <li data-check="relation"><span></span></li>
+      <li data-check="rules"><span></span></li>
+      <li data-check="voice"><span></span></li>
+    </ul>
+    <p class="hint" style="margin-top:auto">底线从 character_bible.md 里标题含“底线”的小节读取，运行时逐条检查回复有没有违背。平台规则由程序统一追加。</p>
+  </aside>
+</div>
+<div id="toast" role="status"><i></i>已保存</div>
+<script src="settings.js"></script>
+<script src="role.js"></script>
+</body>
+</html>

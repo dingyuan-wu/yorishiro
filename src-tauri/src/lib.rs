@@ -1,0 +1,209 @@
+//! Tauri 外壳：只把前端的调用转给 yorishiro-core，不放业务逻辑。
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tauri::ipc::{Channel, Response};
+use tokio::sync::Notify;
+use tauri::{Manager, RunEvent, State};
+use yorishiro_core::db::{Db, Message};
+use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
+use yorishiro_core::role::Role;
+use yorishiro_core::config::{Config, Patch};
+use yorishiro_core::{config, context, llm, role};
+
+struct App {
+    dir: PathBuf,
+    db: Mutex<Db>,
+    images: ImageServer,
+    /// 停止当前这次生成。同一时间只有一次生成，所以一个信号就够
+    cancel: Notify,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum StreamEvent {
+    Delta { text: String },
+    Done { message: Message },
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[tauri::command]
+fn list_roles(app: State<App>) -> Result<Vec<Role>, String> {
+    role::list(&app.dir).map_err(err)
+}
+
+#[tauri::command]
+fn create_role(app: State<App>, slug: String, files: Vec<(String, String)>) -> Result<(), String> {
+    role::create(&app.dir, &slug, &files).map_err(err)
+}
+
+#[tauri::command]
+fn delete_role(app: State<App>, slug: String) -> Result<(), String> {
+    role::delete(&app.dir, &slug).map_err(err)
+}
+
+#[tauri::command]
+fn role_files(app: State<App>, slug: String) -> Result<Vec<String>, String> {
+    role::files(&app.dir, &slug).map_err(err)
+}
+
+/// 返回原始字节（前端拿到的是 ArrayBuffer），文本和图片都走这一个命令
+#[tauri::command]
+fn read_role_file(app: State<App>, slug: String, path: String) -> Result<Response, String> {
+    role::read_file(&app.dir, &slug, &path).map(Response::new).map_err(err)
+}
+
+#[tauri::command]
+fn save_role_files(app: State<App>, slug: String, files: Vec<(String, String)>) -> Result<(), String> {
+    role::save_files(&app.dir, &slug, &files).map_err(err)
+}
+
+#[tauri::command]
+fn get_config(app: State<App>) -> Result<Config, String> {
+    config::load(&app.dir).map_err(err)
+}
+
+#[tauri::command]
+fn save_config(app: State<App>, patch: Patch) -> Result<Config, String> {
+    config::save(&app.dir, &patch).map_err(err)
+}
+
+/// 用设置页里还没保存的值测试，所以三个值由前端传
+#[tauri::command]
+async fn test_connection(app: State<'_, App>, base_url: String, model: String, api_key: String) -> Result<(), String> {
+    let cfg = Config { base_url, model, api_key, ..config::load(&app.dir).map_err(err)? };
+    llm::ping(&cfg).await.map_err(err)
+}
+
+#[tauri::command]
+fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
+    app.db.lock().map_err(err)?.set_in_context(id, on).map_err(err)
+}
+
+/// 没有生成在进行时什么都不会发生（notify_waiters 不留存信号）
+#[tauri::command]
+fn cancel(app: State<App>) {
+    app.cancel.notify_waiters();
+}
+
+#[tauri::command]
+fn open_data_dir(app: State<App>) -> Result<(), String> {
+    // ponytail: 只支持 macOS；要跨平台时换 tauri-plugin-opener
+    std::process::Command::new("open").arg(&app.dir).spawn().map(drop).map_err(err)
+}
+
+#[tauri::command]
+fn history(app: State<App>, role: String) -> Result<Vec<Message>, String> {
+    let db = app.db.lock().map_err(err)?;
+    let thread = db.main_thread(&role).map_err(err)?;
+    db.history(thread).map_err(err)
+}
+
+#[tauri::command]
+async fn send(
+    app: State<'_, App>,
+    role: String,
+    text: String,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let role = role::load(&app.dir, &role).map_err(err)?;
+    let cfg = config::load(&app.dir).map_err(err)?;
+
+    // 锁只在同步段内持有，不跨 await
+    let (thread, messages) = {
+        let db = app.db.lock().map_err(err)?;
+        let thread = db.main_thread(&role.slug).map_err(err)?;
+        db.append(thread, "user", &text).map_err(err)?;
+        let history = db.history(thread).map_err(err)?;
+        (thread, context::assemble(&role.prompt, &history, cfg.history_budget, &context::now_local()))
+    };
+
+    let reply = llm::stream(&cfg, &messages, app.cancel.notified(), |t| {
+        let _ = on_event.send(StreamEvent::Delta { text: t.into() });
+    })
+    .await
+    .map_err(err)?;
+    // 一个字都没收到就被停止：不存，也不发 Done
+    if reply.is_empty() {
+        return Ok(());
+    }
+
+    let message = app
+        .db
+        .lock()
+        .map_err(err)?
+        .append(thread, "assistant", &reply)
+        .map_err(err)?;
+    on_event.send(StreamEvent::Done { message }).map_err(err)
+}
+
+#[tauri::command]
+async fn image_status(app: State<'_, App>) -> Result<Status, String> {
+    let cfg = config::load(&app.dir).map_err(err)?;
+    Ok(app.images.status(&cfg.image).await)
+}
+
+#[tauri::command]
+async fn image_start(app: State<'_, App>) -> Result<(), String> {
+    let cfg = config::load(&app.dir).map_err(err)?;
+    app.images.start(&cfg.image).await.map_err(err)
+}
+
+#[tauri::command]
+fn image_stop(app: State<App>) {
+    app.images.stop();
+}
+
+#[tauri::command]
+async fn generate_image(app: State<'_, App>, req: ImageRequest) -> Result<Vec<Image>, String> {
+    let cfg = config::load(&app.dir).map_err(err)?;
+    image::generate(&app.images, &cfg.image, &req).await.map_err(err)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let dir = config::data_dir();
+    std::fs::create_dir_all(&dir).expect("无法创建数据目录");
+    let db = Db::open(&dir.join("yorishiro.db")).expect("无法打开数据库");
+    let images = ImageServer::new(&dir);
+
+    tauri::Builder::default()
+        .manage(App {
+            dir,
+            db: Mutex::new(db),
+            images,
+            cancel: Notify::new(),
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_roles,
+            create_role,
+            delete_role,
+            role_files,
+            read_role_file,
+            save_role_files,
+            get_config,
+            save_config,
+            test_connection,
+            history,
+            send,
+            cancel,
+            set_in_context,
+            open_data_dir,
+            image_status,
+            image_start,
+            image_stop,
+            generate_image
+        ])
+        .build(tauri::generate_context!())
+        .expect("启动失败")
+        // 退出时停掉本应用拉起的生图服务，不留一个占着几 GB 内存的后台进程
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<App>().images.stop();
+            }
+        });
+}

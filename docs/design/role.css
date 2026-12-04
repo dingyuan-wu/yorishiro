@@ -1,0 +1,50 @@
+/* 角色新建 / 编辑三版共用的部件。颜色和基础控件在 settings.css。 */
+.field textarea { width: 100%; min-height: 96px; padding: 12px 14px; border: 0; outline: 0; border-radius: 12px; resize: vertical;
+  background: var(--white); box-shadow: inset 0 0 0 1px var(--line); font: 14px/1.7 "IBM Plex Sans", "Noto Sans SC", sans-serif; color: var(--ink); transition: box-shadow .2s; }
+.field textarea:focus { box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 4px rgba(227,36,27,.14); }
+.field { align-content: start; }
+.field .lab { display: flex; justify-content: space-between; align-items: baseline; }
+.field .lab small, .cnt { font: 11px var(--mono); color: var(--mute); }
+.field.bad .in { box-shadow: inset 0 0 0 1.5px var(--red); }
+.field .err { display: none; font: 11px var(--mono); color: var(--red); } .field.bad .err { display: block; }
+.hint { margin: 0; font-size: 12px; color: var(--mute); }
+
+/* 人设总长度：点阵进度条，超了变红 */
+.total { display: grid; gap: 6px; }
+.total .lab { display: flex; justify-content: space-between; align-items: baseline; }
+.total b { font: 800 22px/1 var(--dot); }
+.bar { --f: 0; height: 8px; background: radial-gradient(circle, #B4B4AE 1.5px, transparent 1.8px) 0 50% / 10px 8px repeat-x; position: relative; }
+.bar::after { content: ""; position: absolute; inset: 0 auto 0 0; width: calc(100% * min(var(--f), 1)); background: radial-gradient(circle, var(--ink) 2.7px, transparent 3px) 0 50% / 10px 8px repeat-x; }
+.total.over b, .total.over .cnt { color: var(--red); }
+.total.over .bar::after { background-image: radial-gradient(circle, var(--red) 2.7px, transparent 3px); }
+
+/* 底线：一条一行，可删 */
+.lines { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; counter-reset: n; }
+.lines li { counter-increment: n; display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; border-radius: 12px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); animation: pop .3s var(--ease); }
+@keyframes pop { from { opacity: 0; transform: translateY(6px); } }
+.lines li::before { content: counter(n, decimal-leading-zero); font: 500 11px var(--mono); color: var(--red); }
+.lines li span { flex: 1; min-width: 0; }
+.x { flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--mute); font-size: 16px; line-height: 1; }
+.x:hover { background: rgba(13,13,13,.08); color: var(--red); }
+.add { display: flex; gap: 8px; } .add .in { flex: 1; }
+
+/* 台词样本 */
+.samples { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.samples li { display: grid; grid-template-columns: auto auto 1fr auto; align-items: center; gap: 10px; padding: 6px 6px 6px 10px; border-radius: 12px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); }
+.pill { padding: 2px 9px; border-radius: 99px; background: var(--ink); color: var(--lit); font: 500 11px var(--mono); white-space: nowrap; }
+.pill.neg { background: none; box-shadow: inset 0 0 0 1px var(--red); color: var(--red); }
+.samples small { font: 11px var(--mono); color: var(--mute); white-space: nowrap; }
+
+/* 小号的点阵设备：预览用 */
+.slab { position: relative; border-radius: 26px; background: var(--slab); box-shadow: inset 0 0 0 1px #333, inset 0 2px 0 #3d3d3d, 0 20px 34px -18px rgba(0,0,0,.55);
+  background-image: radial-gradient(#2B2B2B 1.3px, transparent 1.5px); background-size: 10px 10px; display: grid; place-items: center; overflow: hidden; }
+.slab svg { width: 62%; }
+.slab .busy { position: absolute; inset: auto 12px 12px; padding: 6px 10px; border-radius: 9px; background: var(--red); color: #fff; font: 500 12px var(--mono); text-align: center; }
+.exprs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.exprs div { aspect-ratio: 1; display: grid; place-items: center; border-radius: 14px; border: 1px dashed var(--mute); font: 11px var(--mono); color: var(--mute); }
+.exprs div.done { border: 0; background: var(--slab); color: var(--lit); }
+
+/* 右上角的演示开关：不是界面的一部分，只用来在「新建」和「编辑」两种状态间切换 */
+body { padding-top: 56px !important; }
+.demo { position: fixed; top: 9px; right: 16px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 12px; border-radius: 99px; border: 1px dashed var(--mute); background: var(--panel); font: 500 11px var(--mono); letter-spacing: .08em; color: var(--mute); }
+.demo .seg button { min-height: 30px; padding: 0 12px; font-size: 12px; }

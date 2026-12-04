@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yorishiro · 点阵机能 + 气泡对话</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@500;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<style>
+/* 整体风格沿用第 1 版（浅灰、点阵、黑色设备、红色点缀）；对话区的结构沿用第 2 版（浮起的圆角面板、双侧气泡、等宽双按钮卡片、胶囊输入框）。 */
+:root {
+  --bg: #E6E6E2; --panel: #F3F3F0; --white: #FBFBF9; --ink: #0D0D0D; --mute: #5C5C58; --line: rgba(13,13,13,.14);
+  --red: #E3241B; --slab: #0D0D0D; --lit: #F6F6F2;
+  --mono: "IBM Plex Mono", monospace; --dot: "Doto", monospace;
+  --side: 380px; --ease: cubic-bezier(.2,.8,.2,1);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--ink); overflow: hidden;
+  font: 14px/1.65 "IBM Plex Sans", "Noto Sans SC", sans-serif;
+  background-image: radial-gradient(rgba(13,13,13,.13) 1px, transparent 1.2px);
+  background-size: 14px 14px;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+#stage { display: grid; grid-template-rows: minmax(0, 1fr); grid-template-columns: var(--side) minmax(0, 1fr); height: 100%; transition: grid-template-columns .6s var(--ease); }
+#stage[data-portrait="off"] { grid-template-columns: 0px minmax(0, 1fr); }
+
+/* ---------- 左：设备（第 1 版） ---------- */
+.device { position: relative; overflow: hidden; }
+.device-in { width: var(--side); height: 100%; padding: 26px 8px 26px 26px; display: flex; flex-direction: column; gap: 18px; transition: opacity .3s, transform .6s var(--ease); }
+[data-portrait="off"] .device-in { opacity: 0; transform: translateX(-40px); }
+.tag { display: flex; justify-content: space-between; font: 500 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.live { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
+.live i { width: 7px; height: 7px; border-radius: 50%; background: var(--red); animation: pulse 1.6s infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+
+.slab { position: relative; aspect-ratio: 1; border-radius: 34px; background: var(--slab); padding: 18px;
+  box-shadow: inset 0 0 0 1px #333, inset 0 2px 0 #3d3d3d, 0 24px 40px -18px rgba(0,0,0,.55); }
+.slab::before, .slab::after { content: ""; position: absolute; top: 14px; width: 6px; height: 6px; border-radius: 50%; background: #333; }
+.slab::before { left: 14px; } .slab::after { right: 14px; }
+#portrait { display: block; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 22px; background: none; }
+#portrait:focus-visible { outline: 2px solid var(--red); outline-offset: 4px; }
+#portrait svg { width: 100%; height: 100%; display: block; }
+#portrait.hit { animation: hit .4s var(--ease); }
+@keyframes hit { 30% { transform: scale(.94) rotate(-1.5deg); } 60% { transform: scale(1.02) rotate(1deg); } }
+.gaze { transform: translate(calc(var(--lx, 0) * 10px), calc(var(--ly, 0) * 8px)); transition: transform .18s ease-out; }
+.eyes { transform-box: fill-box; transform-origin: center; animation: blink 4.6s infinite; }
+@keyframes blink { 0%, 94%, 100% { transform: scaleY(1); } 96.5% { transform: scaleY(.1); } }
+.lit { fill: var(--lit); } .hot { fill: var(--red); }
+.x, .m { display: none; }
+[data-mood="idle"] .x-idle, [data-mood="listen"] .x-idle, [data-mood="talk"] .x-idle,
+[data-mood="think"] .x-think, [data-mood="poke"] .x-poke, [data-mood="pleased"] .x-pleased,
+[data-mood="idle"] .m-idle, [data-mood="listen"] .m-listen, [data-mood="talk"] .m-talk,
+[data-mood="think"] .m-think, [data-mood="poke"] .m-poke, [data-mood="pleased"] .m-pleased { display: inline; }
+.m-talk rect { transform-box: fill-box; transform-origin: center; animation: eq .42s ease-in-out infinite alternate; }
+.m-talk rect:nth-child(2) { animation-delay: -.3s; } .m-talk rect:nth-child(3) { animation-delay: -.12s; }
+.m-talk rect:nth-child(4) { animation-delay: -.36s; } .m-talk rect:nth-child(5) { animation-delay: -.2s; }
+@keyframes eq { from { transform: scaleY(.25); } to { transform: scaleY(1); } }
+.m-think circle { animation: dots 1s infinite; } .m-think circle:nth-child(2) { animation-delay: .18s; } .m-think circle:nth-child(3) { animation-delay: .36s; }
+@keyframes dots { 0%, 60%, 100% { opacity: .2; } 30% { opacity: 1; } }
+#bubble { position: absolute; left: 34px; right: 34px; bottom: 30px; padding: 7px 12px; border-radius: 10px; background: var(--red); color: #fff;
+  font: 500 13px var(--mono); text-align: center; opacity: 0; transform: translateY(8px); transition: .25s var(--ease); pointer-events: none; }
+#bubble.on { opacity: 1; transform: none; }
+
+.name { font: 900 92px/.8 var(--dot); letter-spacing: -.02em; margin: 6px 0 0; }
+.name small { display: block; margin-top: 12px; font: 500 12px var(--mono); letter-spacing: .1em; color: var(--mute); }
+.specs { margin: auto 0 0; padding: 0; list-style: none; font: 12px var(--mono); }
+.specs li { display: flex; align-items: baseline; gap: 8px; padding: 7px 0; border-top: 1px dashed var(--line); }
+.specs li span:first-child { color: var(--mute); letter-spacing: .1em; }
+.specs li i { flex: 1; border-bottom: 1px dotted var(--mute); transform: translateY(-3px); opacity: .5; }
+#mood { font-weight: 500; color: var(--red); }
+
+/* ---------- 右：对话（结构来自第 2 版，用第 1 版的颜色和字体） ---------- */
+.chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 14px; border-radius: 30px;
+  background: rgba(251,251,249,.72); backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: inset 0 0 0 1px var(--line), inset 0 1px 0 #fff, 0 30px 60px -30px rgba(0,0,0,.35); transition: margin .6s var(--ease); }
+[data-portrait="off"] .chat { margin: 14px max(14px, calc((100vw - 860px) / 2)); }
+.bar { display: flex; align-items: center; gap: 14px; padding: 12px 12px 12px 26px; border-bottom: 1px solid var(--line); }
+.bar h1 { margin: 0; font: 800 26px/1 var(--dot); letter-spacing: .02em; }
+.bar .sub { display: inline-flex; align-items: center; gap: 8px; font: 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.bar .sub i { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+[data-mood="talk"] .bar .sub i, [data-mood="think"] .bar .sub i { animation: pulse .5s infinite; }
+/* 立绘隐藏后，顶栏的迷你点阵脸 */
+.mini { display: none; align-items: center; padding: 5px 8px; border-radius: 99px; background: var(--slab); }
+[data-portrait="off"] .mini { display: inline-flex; animation: pop .4s var(--ease); }
+@keyframes pop { from { transform: scale(.6); opacity: 0; } }
+.mini svg { width: 34px; height: 18px; }
+.mini .mm { display: none; }
+[data-mood="idle"] .mini .mm-idle, [data-mood="listen"] .mini .mm-idle, [data-mood="pleased"] .mini .mm-idle,
+[data-mood="think"] .mini .mm-think, [data-mood="talk"] .mini .mm-talk, [data-mood="poke"] .mini .mm-poke { display: inline; }
+.mini .mm-talk { animation: pulse .4s infinite; }
+.toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border: 0; border-radius: 99px; background: var(--ink); color: var(--lit); font: 500 12px var(--mono); letter-spacing: .06em; transition: transform .25s var(--ease), background .25s; }
+.toggle:hover { transform: translateY(-2px); background: var(--red); }
+.toggle:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
+.toggle[aria-pressed="false"] .slash { display: none; }
+
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px; display: flex; flex-direction: column; gap: 14px; scrollbar-width: thin; scrollbar-color: rgba(13,13,13,.25) transparent; }
+.day { align-self: center; font: 11px var(--mono); letter-spacing: .3em; color: var(--mute); }
+.msg { max-width: 80%; padding: 10px 16px; border-radius: 22px; animation: rise .45s var(--ease) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.97); } }
+.msg.me { align-self: flex-end; background: var(--ink); color: var(--lit); border-bottom-right-radius: 6px; }
+.msg.her { align-self: flex-start; background: var(--white); box-shadow: inset 0 0 0 1px var(--line), 0 6px 14px -10px rgba(0,0,0,.3); border-bottom-left-radius: 6px; font-size: 15px; }
+.unlike { align-self: flex-start; margin: -8px 0 0 16px; min-height: 28px; padding: 0; border: 0; background: none; font: 11px var(--mono); color: var(--mute); text-decoration: underline dotted; text-underline-offset: 4px; }
+.card { padding: 16px 18px; border-radius: 24px; background: var(--white); box-shadow: inset 0 0 0 1.5px var(--ink), 0 14px 28px -18px rgba(0,0,0,.4); display: grid; gap: 10px; animation: rise .45s var(--ease) both; }
+.card header { display: flex; justify-content: space-between; font: 500 11px var(--mono); letter-spacing: .16em; color: var(--mute); }
+.card header span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
+.card header span:first-child::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+.card strong { font: 600 17px/1.3 "IBM Plex Sans", "Noto Sans SC", sans-serif; }
+.card p { margin: 0; font: 12px var(--mono); color: var(--mute); }
+.card .acts { display: flex; gap: 8px; margin-top: 2px; }
+.card button { flex: 1; min-height: 44px; border: 0; border-radius: 99px; background: rgba(13,13,13,.08); font-weight: 500; transition: background .2s; }
+.card button:not(:disabled):hover { background: rgba(13,13,13,.14); }
+.card button[data-confirm] { background: var(--red); color: #fff; font-weight: 600; }
+.card button[data-confirm]:not(:disabled):hover { background: #C41D15; }
+.card button:disabled { opacity: .45; cursor: default; }
+
+#composer { display: flex; align-items: center; gap: 10px; margin: 0 14px 14px; padding: 5px 5px 5px 22px; border-radius: 99px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .3s; }
+#composer:focus-within { box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 5px rgba(227,36,27,.14); }
+#composer label { font: 500 11px var(--mono); letter-spacing: .1em; color: var(--mute); }
+#input { flex: 1; min-height: 44px; border: 0; outline: 0; background: none; color: var(--ink); font: inherit; font-size: 15px; }
+#input::placeholder { color: #8A8A85; }
+#composer button { width: 44px; height: 44px; border: 0; border-radius: 50%; background: var(--red); color: #fff; display: grid; place-items: center; transition: transform .3s var(--ease); }
+#composer button:hover { transform: rotate(90deg) scale(1.06); }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="stage" data-portrait="on" data-mood="idle">
+
+  <aside class="device" aria-label="角色">
+    <div class="device-in">
+      <div class="tag"><span>YORISHIRO / 依り代</span><span class="live"><i></i>LIVE</span></div>
+
+      <div class="slab">
+        <button id="portrait" aria-label="戳一下凛">
+          <svg viewBox="0 0 170 170" aria-hidden="true">
+            <defs><pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="1.5" fill="#2B2B2B"/></pattern></defs>
+            <rect width="170" height="170" fill="url(#grid)"/>
+            <g class="gaze"><g class="eyes">
+              <g class="x x-idle lit">
+                <rect x="41.8" y="51.8" width="26.4" height="26.4" rx="3.2"/><rect x="101.8" y="51.8" width="26.4" height="26.4" rx="3.2"/>
+                <circle class="hot" cx="55" cy="65" r="3.2"/><circle class="hot" cx="115" cy="65" r="3.2"/>
+              </g>
+              <g class="x x-think lit">
+                <circle cx="45" cy="65" r="3.2"/><circle cx="55" cy="65" r="3.2"/><circle cx="65" cy="65" r="3.2"/><circle cx="55" cy="55" r="3.2"/>
+                <circle cx="105" cy="65" r="3.2"/><circle cx="115" cy="65" r="3.2"/><circle cx="125" cy="65" r="3.2"/><circle cx="115" cy="55" r="3.2"/>
+              </g>
+              <g class="x x-poke hot">
+                <circle cx="45" cy="45" r="3.2"/><circle cx="55" cy="55" r="3.2"/><circle cx="45" cy="65" r="3.2"/><circle cx="55" cy="65" r="3.2"/><circle cx="65" cy="65" r="3.2"/>
+                <circle cx="125" cy="45" r="3.2"/><circle cx="115" cy="55" r="3.2"/><circle cx="105" cy="65" r="3.2"/><circle cx="115" cy="65" r="3.2"/><circle cx="125" cy="65" r="3.2"/>
+              </g>
+              <g class="x x-pleased lit">
+                <circle cx="45" cy="70" r="3.2"/><circle cx="55" cy="60" r="3.2"/><circle cx="65" cy="70" r="3.2"/>
+                <circle cx="105" cy="70" r="3.2"/><circle cx="115" cy="60" r="3.2"/><circle cx="125" cy="70" r="3.2"/>
+              </g>
+            </g></g>
+            <g class="m m-idle lit"><circle cx="75" cy="115" r="3.2"/><circle cx="85" cy="115" r="3.2"/><circle cx="95" cy="115" r="3.2"/></g>
+            <g class="m m-listen lit"><circle cx="85" cy="115" r="3.2"/></g>
+            <g class="m m-talk lit"><rect x="61.8" y="100" width="6.4" height="30" rx="3.2"/><rect x="71.8" y="100" width="6.4" height="30" rx="3.2"/><rect x="81.8" y="100" width="6.4" height="30" rx="3.2"/><rect x="91.8" y="100" width="6.4" height="30" rx="3.2"/><rect x="101.8" y="100" width="6.4" height="30" rx="3.2"/></g>
+            <g class="m m-think lit"><circle cx="75" cy="115" r="3.2"/><circle cx="85" cy="115" r="3.2"/><circle cx="95" cy="115" r="3.2"/></g>
+            <g class="m m-poke hot"><circle cx="65" cy="115" r="3.2"/><circle cx="75" cy="115" r="3.2"/><circle cx="85" cy="115" r="3.2"/><circle cx="95" cy="115" r="3.2"/><circle cx="105" cy="115" r="3.2"/></g>
+            <g class="m m-pleased lit"><circle cx="65" cy="110" r="3.2"/><circle cx="75" cy="118" r="3.2"/><circle cx="85" cy="121" r="3.2"/><circle cx="95" cy="118" r="3.2"/><circle cx="105" cy="110" r="3.2"/></g>
+          </svg>
+        </button>
+        <div id="bubble" role="status"></div>
+      </div>
+
+      <h2 class="name">RIN<small>凛 · 话少，直接，不替人找借口</small></h2>
+
+      <ul class="specs">
+        <li><span>MOOD</span><i></i><span id="mood">平静</span></li>
+        <li><span>MEMORY</span><i></i><span>[N] 条</span></li>
+        <li><span>CONTEXT</span><i></i><span>[N] %</span></li>
+      </ul>
+    </div>
+  </aside>
+
+  <main class="chat">
+    <div class="bar">
+      <h1>RIN</h1>
+      <span class="sub"><i></i>主线对话</span>
+      <span class="mini" aria-hidden="true">
+        <svg viewBox="0 0 34 18">
+          <g class="mm mm-idle" fill="#F6F6F2"><rect x="5" y="4" width="8" height="8" rx="1.5"/><rect x="21" y="4" width="8" height="8" rx="1.5"/></g>
+          <g class="mm mm-think" fill="#F6F6F2"><rect x="5" y="3" width="8" height="4" rx="1.5"/><rect x="21" y="3" width="8" height="4" rx="1.5"/></g>
+          <g class="mm mm-talk" fill="#F6F6F2"><rect x="5" y="4" width="8" height="8" rx="1.5"/><rect x="21" y="4" width="8" height="8" rx="1.5"/><rect x="14" y="14" width="6" height="3" rx="1.5"/></g>
+          <g class="mm mm-poke" fill="#E3241B"><rect x="5" y="7" width="8" height="3" rx="1.5"/><rect x="21" y="7" width="8" height="3" rx="1.5"/></g>
+        </svg>
+      </span>
+      <button class="toggle" data-toggle-portrait aria-pressed="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M4 4l16 16"/></svg>
+        <span data-label>隐藏立绘</span>
+      </button>
+    </div>
+
+    <div id="log" aria-live="polite">
+      <div class="day">TODAY</div>
+      <div class="msg me">明天下午有什么安排？顺便帮我把周报发给组里。</div>
+      <div class="msg her">三件事。两点评审，四点和供应商通话，六点你自己约的健身——上周你也是这么说的，然后没去。</div>
+      <button class="unlike" data-unlike>这句不像她</button>
+      <section class="card" data-card aria-label="系统：发送邮件前确认">
+        <header><span>SYSTEM</span><span>发送前确认</span></header>
+        <strong>周报 · 第 49 周</strong>
+        <p>发给 产品组（6 人）　·　附件 weekly-49.md</p>
+        <div class="acts"><button>查看正文</button><button data-confirm>发送</button></div>
+      </section>
+      <div class="msg her">周报我放在上面了，确认了再发。</div>
+    </div>
+
+    <form id="composer">
+      <label for="input">TO RIN</label>
+      <input id="input" autocomplete="off" placeholder="说点什么，她会抬头看你">
+      <button aria-label="发送"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+    </form>
+  </main>
+</div>
+<script src="yori.js"></script>
+</body>
+</html>

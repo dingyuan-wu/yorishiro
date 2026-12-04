@@ -1,0 +1,26 @@
+//! Yorishiro 内核。界面层（src-tauri）只做转发，逻辑都在这里，方便脱离界面测试。
+
+pub mod config;
+pub mod context;
+pub mod db;
+pub mod image;
+pub mod llm;
+pub mod role;
+
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("config.toml 格式错误：{0}")]
+    Toml(#[from] toml::de::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Msg(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
