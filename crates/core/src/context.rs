@@ -110,6 +110,32 @@ pub struct Extras<'a> {
     pub skills: &'a str,
     /// 用户用 `/名字` 指定的技能（名字，正文），整份带上
     pub active_skills: &'a [(String, String)],
+    /// 她现在实际能做什么、不能做什么（`Tools::abilities`）。空串表示这一轮没有工具
+    pub abilities: &'a str,
+    /// 还没做完的任务清单
+    pub plan: &'a str,
+}
+
+/// 最近几条回复里用工具做过的事，给下一轮参考。工具的结果本身不进历史，
+/// 没有这个的话，用户说一句「继续」她就不知道自己刚才查到了什么、做到了哪。
+fn work_log(window: &[&Message]) -> String {
+    const REPLIES: usize = 3;
+    const MAX: usize = 2400;
+    let cut = |s: &str, n: usize| -> String {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s }
+    };
+    let mut recent: Vec<&&Message> = window.iter().rev().filter(|m| !m.tools.is_empty()).take(REPLIES).collect();
+    recent.reverse();
+    let mut out = String::new();
+    for call in recent.iter().flat_map(|m| &m.tools) {
+        let line = format!("- {} {} → {}: {}\n", call.name, cut(&call.args, 160), call.status, cut(&call.result, 200));
+        if out.len() + line.len() > MAX {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.trim_end().to_string()
 }
 
 /// 给模型的回复和这一轮的工具来回留的余量
@@ -156,6 +182,9 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
 
     let mut memory = vec![];
+    if !x.abilities.is_empty() {
+        memory.push(x.abilities.to_string());
+    }
     match x.memory {
         Some("") => memory.push(
             "(Your long-term memory about the user is empty. When the user tells you something lasting about themselves, \
@@ -193,6 +222,7 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     // ponytail: 图片只发最近带图的那一条，更早的换成一句说明。本地模型每张图都要重新看一遍，很慢；
     // 要让她一直看得到旧图时，改成按张数或大小设上限
     let pictured = window.iter().rev().find(|m| m.in_context && !m.images.is_empty()).map(|m| m.id);
+    let shown: Vec<&Message> = window.iter().filter(|m| m.in_context).collect();
     out.extend(window.iter().filter(|m| m.in_context).map(|m| {
         let mut c = ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone());
         if Some(m.id) == pictured {
@@ -213,6 +243,20 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
             "(A reminder of how you sound, in case the conversation has pulled you away from it. Samples of your tone: {}. \
              They have nothing to do with the current topic: never reuse their words or content. Only match their length and tone.)",
             lines.join(" ")
+        ));
+    }
+    let log = work_log(&shown);
+    if !log.is_empty() {
+        note.push(format!(
+            "(What you did with your tools in your last few replies, oldest first, results cut short. \
+             Rely on this instead of doing the same work again; if you need a full result, call the tool again:\n{log})"
+        ));
+    }
+    if !x.plan.is_empty() {
+        note.push(format!(
+            "(Your to-do list for the task in progress. If the user wants you to go on, continue with the first unfinished step, \
+             and update the list with the plan tool as steps finish. If the user has moved on to something else, leave it:\n{})",
+            x.plan
         ));
     }
     if !note.is_empty() {
@@ -299,6 +343,23 @@ mod tests {
         assert_eq!(live(&h, 0).len(), 5);
         assert_eq!(live(&h, 3).iter().map(|m| m.id).collect::<Vec<_>>(), [4, 5]);
         assert!(live(&h, 9).is_empty());
+    }
+
+    #[test]
+    fn abilities_plan_and_recent_work_are_carried() {
+        use crate::db::ToolRecord;
+        let call = |name: &str, result: &str| ToolRecord { name: name.into(), args: r#"{"path":"a.md"}"#.into(), result: result.into(), status: "ok".into(), image: None };
+        let mut h = vec![msg(1, "user", "读一下", true), msg(2, "assistant", "读了。", true), msg(3, "user", "继续", true)];
+        h[1].tools = vec![call("read_file", &"长".repeat(500)), call("write_file", "Saved.")];
+        let x = Extras { abilities: "(You cannot run commands.)", plan: "[x] 读\n[ ] 写", ..Default::default() };
+        let out = assemble("p", &h, 10_000, &x);
+        assert!(out[1].content.starts_with("(You cannot run commands.)"), "能力说明跟在人设后面");
+        let note = &out.last().unwrap().content;
+        assert!(note.contains(r#"- read_file {"path":"a.md"} → ok: 长长"#) && note.contains("…\n- write_file") && note.contains("→ ok: Saved."));
+        assert!(note.contains("[x] 读\n[ ] 写"));
+        assert!(note.chars().count() < 1200, "结果只带开头");
+        // 没用过工具、没有清单：末尾什么都不加
+        assert_eq!(assemble("p", &h[2..], 10_000, &Extras::default()).len(), 2);
     }
 
     #[test]

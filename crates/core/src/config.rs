@@ -24,6 +24,10 @@ base_url = "http://localhost:11434/v1"
 model    = ""            # 必填：服务端的模型名
 api_key  = ""
 
+# 办事相关。搜索默认用 Exa 的公开接口（不用 key），搜索的关键词会发给它；不想联网搜索就设成空串。
+# [agent]
+# search_url = "https://mcp.exa.ai/mcp"
+
 # 本地生图服务（仓库里的 mflux-server）。不写这一节就用下面的默认值。
 # [image]
 # url       = "http://127.0.0.1:8188"
@@ -93,7 +97,7 @@ fn yes() -> bool {
 }
 
 /// 办事（调用工具）相关的配置，都可以不写。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     /// 单独的办事模型，`models` 里的一个名字。为空表示办事也用主模型
@@ -104,6 +108,14 @@ pub struct AgentConfig {
     pub auto_approve: Vec<String>,
     /// 是否开放执行命令的工具。默认关
     pub shell: bool,
+    /// 搜索服务的地址（Exa 的 MCP 接口，不用 key）。设成空串就没有搜索工具
+    pub search_url: String,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into() }
+    }
 }
 
 impl Config {

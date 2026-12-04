@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 /// 一轮里最多调几次模型。最后一次不给工具，逼它用已有的信息收尾。
-pub const MAX_STEPS: usize = 8;
+pub const MAX_STEPS: usize = 12;
 
 /// 办事模型的提示词：不带人设，只管把事办了、把事实说清楚。
 const WORKER_PROMPT: &str = "\
@@ -150,8 +150,12 @@ fn shrink(messages: &mut [ChatMessage], limit: usize) {
     }
 }
 
+const REPEATED: &str = "You just made this exact call; its result is right above. It was not run again. Use that result and go on to the next thing.";
+const OUT_OF_STEPS: &str = "(You have used all the steps allowed for one message, and no more tools are available now. \
+    Tell the user briefly what is done and what is still left. They can say 继续 to let you go on.)";
+
 /// 循环本体。`speak` 为假时模型的文字不往外发（办事模型的报告不是说给用户听的）。
-async fn run(
+pub(crate) async fn run(
     cfg: &Config,
     mut messages: Vec<ChatMessage>,
     tools: &[Value],
@@ -163,19 +167,32 @@ async fn run(
     let mut out = Outcome::default();
     for step in 0..MAX_STEPS {
         let last = step + 1 == MAX_STEPS;
+        if last {
+            // 步数用完了不硬停：让它交代做到哪、还差什么
+            messages.push(ChatMessage::new("system", OUT_OF_STEPS));
+        }
         // 模型在调工具之前有时会先说半句，和后面的话之间隔一个空行
         let gap = !out.text.is_empty();
         let mut first = true;
         shrink(&mut messages, cfg.context_limit);
-        let reply = llm::stream(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |t| {
-            if speak {
-                if gap && std::mem::take(&mut first) {
-                    on_event(Event::Delta("\n\n"));
+        let (mut said, mut retried) = (false, false);
+        let reply = loop {
+            let result = llm::stream(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |t| {
+                said = true;
+                if speak {
+                    if gap && std::mem::take(&mut first) {
+                        on_event(Event::Delta("\n\n"));
+                    }
+                    on_event(Event::Delta(t));
                 }
-                on_event(Event::Delta(t));
+            })
+            .await;
+            match result {
+                // 本地模型偶尔断开或者什么都不回：还一个字没说出去的话，再试一次
+                Err(_) if !said && !std::mem::replace(&mut retried, true) => continue,
+                other => break other?,
             }
-        })
-        .await?;
+        };
         if gap && !reply.text.is_empty() {
             out.text.push_str("\n\n");
         }
@@ -193,6 +210,13 @@ async fn run(
         asked.tool_calls = reply.tool_calls.clone();
         messages.push(asked);
         for call in &reply.tool_calls {
+            // 和上一次一模一样的调用（常见的是同一个文件连读两次）不再执行
+            if out.calls.last().is_some_and(|p| p.name == call.name && p.args == call.arguments && p.status == "ok") {
+                let mut answer = ChatMessage::new("tool", REPEATED);
+                answer.tool_call_id = Some(call.id.clone());
+                messages.push(answer);
+                continue;
+            }
             on_event(Event::ToolStart { name: &call.name, args: &call.arguments });
             let result = match select(pin!(exec.exec(&call.name, &call.arguments)), pin!(cancel.cancelled())).await {
                 Either::Left((result, _)) => Some(result),
@@ -331,7 +355,7 @@ mod tests {
 
     #[test]
     fn last_step_gets_no_tools() {
-        let mut script: Vec<Vec<Value>> = (0..MAX_STEPS - 1).map(|i| vec![call(&format!("c{i}"), "read_file", json!({"path": "a"}))]).collect();
+        let mut script: Vec<Vec<Value>> = (0..MAX_STEPS - 1).map(|i| vec![call(&format!("c{i}"), "read_file", json!({"path": format!("a{i}")}))]).collect();
         script.push(vec![text("查了很多次，就这些。")]);
         let (url, rx) = fake_server(script, false);
         let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
@@ -340,6 +364,27 @@ mod tests {
         let requests: Vec<Value> = rx.iter().take(MAX_STEPS).collect();
         assert!(requests[MAX_STEPS - 2].get("tools").is_some());
         assert!(requests[MAX_STEPS - 1].get("tools").is_none(), "最后一步不给工具");
+        let last = requests[MAX_STEPS - 1]["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(last["role"] == "system" && last["content"].as_str().unwrap().contains("what is still left"), "并且让它交代做到哪了");
+    }
+
+    #[test]
+    fn an_identical_call_right_after_is_not_run_again() {
+        let same = || vec![call("c", "read_file", json!({"path": "a"}))];
+        let (url, rx) = fake_server(vec![same(), same(), vec![text("里面是 x。")]], false);
+        let mut runs = 0;
+        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| { runs += 1; ok("x") }), |_| {})).unwrap();
+        assert_eq!((runs, out.calls.len(), out.text.as_str()), (1, 1, "里面是 x。"));
+        let third = rx.iter().nth(2).unwrap();
+        assert!(third["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("was not run again"));
+    }
+
+    #[test]
+    fn a_failed_model_call_is_retried_once() {
+        // 第一次什么都不回（空回复算出错），第二次正常
+        let (url, _rx) = fake_server(vec![vec![], vec![text("在。")]], false);
+        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        assert_eq!(out.text, "在。");
     }
 
     #[test]

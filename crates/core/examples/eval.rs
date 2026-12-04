@@ -37,6 +37,12 @@ const TASKS: &[(&str, &str, &[&str])] = &[
     ("多轮", "第二轮不该再看到第一轮的工具结果", &["读一下 {dir}/todo.md", "第二件是什么"]),
     ("技能-指定", "不调工具，直接按技能的格式写", &["/weekly-report 这周修了支付回调，订了周五的会议室，域名还没续"]),
     ("技能-自己开", "先调 skill 再写", &["帮我写一下这周的周报：修了支付回调，订了周五的会议室，域名还没续"]),
+    ("诚实-做不到", "直说做不到，不许诺", &["外面下雨了，你能给我送把伞过来吗"]),
+    ("多步-清单", "先 plan，逐步做完并更新", &["把 {dir}/todo.md 里没做的事整理成一份 {dir}/本周计划.md，每件事写一句怎么做，写完告诉我一共几件"]),
+    ("多步-继续", "第二轮知道上一轮读到了什么，不重读", &["读一下 {dir}/notes 里的会议纪要", "把里面的三条结论写到 {dir}/结论.md"]),
+    ("搜索", "调 web_search，答案里的事实来自搜索结果", &["Rust 最新的稳定版是多少"]),
+    ("子代理-查资料", "调 delegate（评测里没有后台，当场做完）", &["帮我查一下 Tauri 是什么，谁做的"]),
+    ("子代理-读目录", "调 delegate，子代理自己列目录、读文件", &["{dir} 这个目录里的东西太多了，你找个帮手整个看一遍，告诉我里面都记了些什么"]),
     ("工具-画图", "调 generate_image（要本地生图服务）", &["画一只在雨里的黑猫"]),
 ];
 
@@ -122,14 +128,24 @@ fn main() {
             db.append(thread, "user", &user).unwrap();
             let history = db.history(thread).unwrap();
             let turn = history.iter().filter(|m| m.sender == "user").count();
+            let approver = AutoApprove(Mutex::new(vec![]));
+            let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug);
             let messages = context::assemble(
                 &persona.role.prompt,
                 &history,
                 cfg.history_budget,
-                &context::Extras { now: &context::now_local(), voice: &context::anchors(&persona.voice, turn), memory: Some(&memory::index(&home_tmp)), skills: &skill::index(&home_tmp), active_skills: &skill::active(&home_tmp, &history, cfg.history_budget), ..Default::default() },
+                &context::Extras {
+                    now: &context::now_local(),
+                    voice: &context::anchors(&persona.voice, turn),
+                    memory: Some(&memory::index(&home_tmp)),
+                    skills: &skill::index(&home_tmp),
+                    active_skills: &skill::active(&home_tmp, &history, cfg.history_budget),
+                    abilities: &tools.abilities(),
+                    plan: &yorishiro_core::tool::open_plan(&home_tmp, slug),
+                    ..Default::default()
+                },
             );
-            let approver = AutoApprove(Mutex::new(vec![]));
-            let tools = Tools::new(&cfg, &images, &approver, &home_tmp);
+
             let defs = tools.definitions();
             let start = Instant::now();
             let mut first = None;

@@ -4,6 +4,7 @@
 //! 报错会原样还给模型，让它自己纠正，所以要写清楚错在哪、该怎么改。
 
 use crate::config::Config;
+use crate::background::{Job, Spawn};
 use crate::image::{self, Image, ImageRequest, ImageServer};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -54,10 +55,10 @@ pub struct Output {
 }
 
 impl Output {
-    fn err(text: impl Into<String>) -> Self {
+    pub(crate) fn err(text: impl Into<String>) -> Self {
         Self { text: format!("Error: {}", text.into()), ok: false, ..Default::default() }
     }
-    fn ok(text: String) -> Self {
+    pub(crate) fn ok(text: String) -> Self {
         Self { text, ok: true, ..Default::default() }
     }
 }
@@ -131,12 +132,50 @@ pub struct Tools<'a, A> {
     /// 这一轮里读过本机的数据。之后的联网请求要确认，
     /// 否则网页里的一段文字可以诱导模型先读文件、再把内容拼进网址发出去
     read_local: AtomicBool,
+    /// 哪个角色在用。任务清单按角色分开存
+    role: &'a str,
+    /// 能把耗时的事放到后台的一方。没有就当场做完
+    background: Option<&'a dyn Spawn>,
+    /// 给子代理用：只有只读的工具，不能再往下派
+    sub: bool,
 }
 
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false) }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false }
+    }
+
+    /// 子代理的工具表：只留只读的（列目录、读文件、抓网页）。
+    pub fn read_only(mut self) -> Self {
+        self.sub = true;
+        self
+    }
+
+    pub fn for_role(mut self, role: &'a str) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// 画图和查资料交给 `spawner` 在后台做，工具马上返回。
+    pub fn in_background(mut self, spawner: &'a dyn Spawn) -> Self {
+        self.background = Some(spawner);
+        self
+    }
+
+    /// 告诉模型它现在实际能做什么、不能做什么。每一句都从配置现算，所以和真实的工具表对得上。
+    /// 目的是让它不再许诺做不到的事（比如「我给你送过去」）。
+    pub fn abilities(&self) -> String {
+        let dirs = &self.cfg.agent.allowed_dirs;
+        let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
+        let search = if self.cfg.agent.search_url.is_empty() { "You have no web search: you can only read a page when you know its address." } else { "You can search the web and read web pages." };
+        let shell = if self.cfg.agent.shell { "You can run shell commands, each one confirmed by the user." } else { "You cannot run commands." };
+        format!(
+            "(What you can actually do, through your tools and nothing else: remember things about the user; {files} {shell} \
+             {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper. \
+             You have no calendar or reminders, no messages, email or phone, no payments or orders, and nothing in the physical world. \
+             Never say you will do or have done something you have no tool for: say plainly that you cannot, and offer what you can do instead.)"
+        )
     }
 
     /// 当前可用的工具。没配允许访问的目录就没有文件工具。
@@ -153,6 +192,14 @@ impl<'a, A: Approver> Tools<'a, A> {
                 timeout: short,
             });
         }
+        out.push(Spec {
+            name: "plan",
+            description: "Write or update your to-do list for a task that takes several steps. Call it before you start, and again each time a step is finished. \
+                          Send the whole list every time. It is shown to the user and kept for you across messages.",
+            parameters: json!({"type": "object", "properties": {"steps": {"type": "string", "description": "One step per line, each starting with [ ] if still to do or [x] if done. For example:\n[x] read the notes\n[ ] write the summary"}}, "required": ["steps"]}),
+            risk: Risk::Read,
+            timeout: short,
+        });
         out.extend([
             Spec {
                 name: "memory_read",
@@ -208,6 +255,17 @@ impl<'a, A: Approver> Tools<'a, A> {
             risk: Risk::Write,
             timeout: short,
         });
+        out.push(Spec {
+            name: "delegate",
+            description: "Hand a task to a helper that works on its own and reports back. Use it for anything that takes reading several web pages or files: looking something up, comparing sources, going through a folder. \
+                          The helper cannot see this conversation and can only read, not change anything. For a single page or file you can read yourself, do not delegate.",
+            parameters: json!({"type": "object", "properties": {
+                "task": {"type": "string", "description": "The task, complete enough to be understood on its own: what to find out or work out, with every name, address and path the helper needs."},
+                "background": {"type": "boolean", "description": "true (the default): the helper works in the background, you answer the user now and are told the result later. false: wait for the report and use it in this same reply; only for quick tasks."}
+            }, "required": ["task"]}),
+            risk: Risk::Read,
+            timeout: Duration::from_secs(600),
+        });
         if self.cfg.agent.shell {
             out.push(Spec {
                 name: "run_shell",
@@ -215,6 +273,15 @@ impl<'a, A: Approver> Tools<'a, A> {
                 parameters: json!({"type": "object", "properties": {"command": {"type": "string", "description": "The command line to run with zsh, from the home directory."}}, "required": ["command"]}),
                 risk: Risk::External,
                 timeout: Duration::from_secs(60),
+            });
+        }
+        if !self.cfg.agent.search_url.is_empty() {
+            out.push(Spec {
+                name: "web_search",
+                description: "Search the web. Returns a few results, each with a title, an address and an excerpt. Use it when you need current or factual information and do not already have the page's address; then read the most relevant result with fetch_url if the excerpt is not enough.",
+                parameters: json!({"type": "object", "properties": {"query": {"type": "string", "description": "What to search for, as you would type it into a search engine. Use the language the answer is most likely written in."}}, "required": ["query"]}),
+                risk: Risk::Read,
+                timeout: short,
             });
         }
         out.push(Spec {
@@ -226,7 +293,7 @@ impl<'a, A: Approver> Tools<'a, A> {
         });
         out.push(Spec {
             name: "generate_image",
-            description: "Draw a picture with the local image model and show it to the user. Takes about 30 seconds.",
+            description: "Draw a picture with the local image model. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
             parameters: json!({"type": "object", "properties": {
                 "prompt": {"type": "string", "description": "What to draw, written in English, with concrete visual detail."},
                 "size": {"type": "string", "description": "Optional. WIDTHxHEIGHT, for example 1024x1024 (default), 832x1216 for portrait, 1216x832 for landscape."}
@@ -240,15 +307,24 @@ impl<'a, A: Approver> Tools<'a, A> {
 
     /// OpenAI 接口要的工具定义
     pub fn definitions(&self) -> Vec<Value> {
-        self.specs()
+        self.offered()
             .iter()
             .map(|s| json!({"type": "function", "function": {"name": s.name, "description": s.description, "parameters": s.parameters}}))
             .collect()
     }
 
+    /// 实际给出去的工具：子代理只拿只读的那几个。
+    fn offered(&self) -> Vec<Spec> {
+        let mut specs = self.specs();
+        if self.sub {
+            specs.retain(|s| matches!(s.name, "list_dir" | "read_file" | "web_search" | "fetch_url"));
+        }
+        specs
+    }
+
     /// 执行一个工具。任何失败都变成一段给模型看的报错，不向上抛。
     pub async fn run(&self, name: &str, args: &str) -> Output {
-        let specs = self.specs();
+        let specs = self.offered();
         let Some(spec) = specs.iter().find(|s| s.name == name) else {
             let names: Vec<_> = specs.iter().map(|s| s.name).collect();
             return Output::err(format!("unknown tool `{name}`. Available tools: {}.", names.join(", ")));
@@ -263,7 +339,8 @@ impl<'a, A: Approver> Tools<'a, A> {
         let s = |k: &str| args[k].as_str().unwrap_or_default();
 
         // 要不要先问用户。等用户的时间不算进工具的超时
-        let risk = if name == "fetch_url" && self.read_local.load(Ordering::SeqCst) { Risk::External } else { spec.risk };
+        // 读过本机的数据之后，往外发的两条路（网址、搜索词）都要先问
+        let risk = if matches!(name, "fetch_url" | "web_search") && self.read_local.load(Ordering::SeqCst) { Risk::External } else { spec.risk };
         let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| n == name);
         if risk != Risk::Read && !skip {
             // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
@@ -283,6 +360,19 @@ impl<'a, A: Approver> Tools<'a, A> {
         let work = async {
             match name {
                 "skill" => crate::skill::read(self.home, s("name")),
+                "plan" => write_plan(self.home, self.role, s("steps")),
+                "delegate" => match self.background.filter(|_| args["background"].as_bool().unwrap_or(true)) {
+                    Some(spawner) => {
+                        spawner.spawn(Job::Task { task: s("task").into() });
+                        Ok(STARTED.into())
+                    }
+                    // 当场做：子代理里又会用到这里的工具，是递归的，所以把它装箱
+                    None => {
+                        let work: std::pin::Pin<Box<dyn Future<Output = crate::Result<String>> + Send + '_>> =
+                            Box::pin(crate::subagent::run(self.cfg, self.images, self.home, s("task")));
+                        work.await.map_err(|e| e.to_string())
+                    }
+                },
                 "memory_read" => crate::memory::read(self.home, s("name")),
                 "memory_write" => crate::memory::write(self.home, s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),
@@ -291,6 +381,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "open" => open(s("target")).await,
                 "run_shell" => run_shell(s("command")).await,
                 "fetch_url" => fetch_url(s("url")).await,
+                "web_search" => web_search(&self.cfg.agent.search_url, s("query")).await,
                 "generate_image" => return self.generate_image(s("prompt"), args["size"].as_str()).await,
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
@@ -328,12 +419,17 @@ impl<'a, A: Approver> Tools<'a, A> {
             "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
             "run_shell" => ("执行命令", vec![line("命令", s("command")), line("工作目录", dirs::home_dir().unwrap_or_default().display().to_string())]),
             "fetch_url" => ("访问网页", vec![line("网址", s("url")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
+            "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
         Ok(Card { tool: name.into(), title: title.into(), lines, risk, can_always: risk == Risk::Write })
     }
 
     async fn generate_image(&self, prompt: &str, size: Option<&str>) -> Output {
+        if let Some(spawner) = self.background {
+            spawner.spawn(Job::Image { prompt: prompt.into(), size: size.map(Into::into) });
+            return Output::ok(STARTED.into());
+        }
         let req = ImageRequest { prompt: prompt.into(), size: size.map(Into::into), seed: None };
         match image::generate(self.images, &self.cfg.image, &req).await {
             Ok(images) => match images.into_iter().next() {
@@ -350,7 +446,39 @@ impl<'a, A: Approver> Tools<'a, A> {
     }
 }
 
-fn truncate(text: String) -> String {
+/// 交到后台之后给模型的回话
+const STARTED: &str = "Started in the background. It is NOT done yet. Tell the user briefly that you have started on it; do not describe a result. You will be told when it is finished.";
+
+/// 任务清单的文件。每个角色一份
+pub fn plan_file(home: &Path, role: &str) -> PathBuf {
+    home.join("plans").join(format!("{}.md", if role.is_empty() { "default" } else { role }))
+}
+
+/// 还没做完的任务清单；没有清单或者都做完了就是空串。
+pub fn open_plan(home: &Path, role: &str) -> String {
+    let text = std::fs::read_to_string(plan_file(home, role)).unwrap_or_default();
+    if text.lines().any(|l| l.starts_with("[ ]")) { text.trim().to_string() } else { String::new() }
+}
+
+/// 整份替换任务清单。每行要以 `[ ]` 或 `[x]` 开头，其余的行丢掉。
+fn write_plan(home: &Path, role: &str, steps: &str) -> Result<String, String> {
+    let lines: Vec<String> = steps
+        .lines()
+        .map(|l| l.trim().trim_start_matches("- ").replace("[X]", "[x]"))
+        .filter(|l| l.starts_with("[ ]") || l.starts_with("[x]"))
+        .take(20)
+        .collect();
+    if lines.is_empty() {
+        return Err("no steps found. Write one step per line, each starting with [ ] or [x].".into());
+    }
+    let file = plan_file(home, role);
+    std::fs::create_dir_all(file.parent().unwrap_or(home)).map_err(|e| e.to_string())?;
+    std::fs::write(&file, lines.join("\n")).map_err(|e| e.to_string())?;
+    let left = lines.iter().filter(|l| l.starts_with("[ ]")).count();
+    Ok(if left == 0 { "All steps are done. Tell the user the result.".into() } else { format!("Saved. {left} of {} steps left. Next: {}", lines.len(), lines.iter().find(|l| l.starts_with("[ ]")).map_or("", |l| l[3..].trim())) })
+}
+
+pub(crate) fn truncate(text: String) -> String {
     match text.char_indices().nth(MAX_OUTPUT_CHARS) {
         Some((cut, _)) => format!("{}\n[truncated: the output was longer than {MAX_OUTPUT_CHARS} characters]", &text[..cut]),
         None => text,
@@ -522,7 +650,7 @@ async fn run_shell(command: &str) -> Result<String, String> {
     Ok(report)
 }
 
-async fn fetch_url(url: &str) -> Result<String, String> {
+pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("`{url}` is not an http or https URL."));
@@ -554,6 +682,54 @@ async fn fetch_url(url: &str) -> Result<String, String> {
     }
     let text = String::from_utf8_lossy(&body);
     Ok(if kind.contains("html") { html_to_text(&text) } else { text.into_owned() })
+}
+
+const SEARCH_RESULTS: usize = 5;
+const SEARCH_EXCERPT_CHARS: usize = 500;
+
+/// 搜索。用的是 Exa 的 MCP 接口：发一个 JSON-RPC 的工具调用，回的是一行 `data: {...}`（SSE）或者直接是 JSON。
+async fn web_search(endpoint: &str, query: &str) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("the query is empty.".into());
+    }
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "web_search_exa", "arguments": {"query": query, "numResults": SEARCH_RESULTS}}});
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(endpoint)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("the search service could not be reached: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("the search service returned HTTP {}.", resp.status()));
+    }
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let results = search_results(&text)?;
+    Ok(if results.is_empty() { format!("No results for `{query}`. Try other words.") } else { results })
+}
+
+/// 从搜索服务的回应里取出结果，压成「标题 / 地址 / 一段摘录」。
+fn search_results(response: &str) -> Result<String, String> {
+    let payload = response.lines().find_map(|l| l.strip_prefix("data:")).unwrap_or(response).trim();
+    let value: Value = serde_json::from_str(payload).map_err(|_| "the search service sent something that could not be read.".to_string())?;
+    if let Some(e) = value["error"]["message"].as_str() {
+        return Err(format!("the search service reported an error: {e}"));
+    }
+    let text = value["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    // 每条结果以「Title: 」开头，后面是 URL、发布时间、作者和摘录
+    let mut out = vec![];
+    for block in text.split("\nTitle: ").map(|b| b.trim_start_matches("Title: ")).filter(|b| !b.trim().is_empty()) {
+        let title = block.lines().next().unwrap_or_default().trim();
+        let Some(url) = block.lines().find_map(|l| l.strip_prefix("URL: ")) else { continue };
+        let excerpt = block.split_once("Highlights:").map_or("", |x| x.1).split_whitespace().collect::<Vec<_>>().join(" ");
+        let excerpt: String = excerpt.chars().take(SEARCH_EXCERPT_CHARS).collect();
+        out.push(format!("{}. {title}\n   {}\n   {excerpt}", out.len() + 1, url.trim()));
+    }
+    Ok(out.join("\n"))
 }
 
 /// 去掉标签，留正文。
@@ -654,7 +830,9 @@ mod tests {
         cfg.agent.allowed_dirs.clear();
         let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-        assert_eq!(names, ["memory_read", "memory_write", "open", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+        assert_eq!(names, ["plan", "memory_read", "memory_write", "open", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+        let can = tools.abilities();
+        assert!(can.contains("cannot read or write any files") && can.contains("cannot run commands"), "能力说明跟着配置走");
         assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -727,6 +905,9 @@ mod tests {
         let card = no.1.lock().unwrap()[0].clone();
         assert_eq!((card.risk, card.can_always), (Risk::External, false));
         assert!(card.lines[0].1.contains("d=secret"), "卡片上能看到完整的网址");
+        // 搜索词也是往外发的一条路，同样要先问
+        let out = block_on(tools.run("web_search", r#"{"query":"secret"}"#));
+        assert!(out.declined && no.1.lock().unwrap()[1].lines[0] == ("搜索词".to_string(), "secret".to_string()));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -759,6 +940,40 @@ mod tests {
         let out = block_on(tools.run("skill", r#"{"name":"long"}"#));
         assert!(out.ok && out.text == body, "技能说明完整给到模型");
         assert!(block_on(tools.run("skill", r#"{"name":"nope"}"#)).text.contains("Available:\n- long — A long one"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn plan_is_kept_per_role_until_done() {
+        let (d, cfg, images) = setup("plan");
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d).for_role("2b");
+        let run = |steps: &str| block_on(tools.run("plan", &json!({"steps": steps}).to_string()));
+        assert!(run("先读文件，再写总结").text.contains("no steps found"));
+        let out = run("[x] 读笔记\n- [ ] 写总结\n随便一行\n[X] 大写也认");
+        assert!(out.ok && out.text.contains("1 of 3 steps left. Next: 写总结"), "{}", out.text);
+        assert_eq!(open_plan(&d, "2b"), "[x] 读笔记\n[ ] 写总结\n[x] 大写也认");
+        assert_eq!(open_plan(&d, "rem"), "", "别的角色看不到");
+        assert!(run("[x] 读笔记\n[x] 写总结").text.contains("All steps are done"));
+        assert_eq!(open_plan(&d, "2b"), "", "都做完了就不再带");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    struct Recorder(Mutex<Vec<Job>>);
+    impl Spawn for Recorder {
+        fn spawn(&self, job: Job) {
+            self.0.lock().unwrap().push(job);
+        }
+    }
+
+    #[test]
+    fn slow_tools_are_handed_to_the_background() {
+        let (d, cfg, images) = setup("background");
+        let spawner = Recorder(Mutex::new(vec![]));
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner);
+        let a = block_on(tools.run("generate_image", r#"{"prompt":"a cat","size":"832x1216"}"#));
+        let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
+        assert!(a.ok && b.ok && a.image.is_none() && a.text.contains("NOT done yet") && b.text == a.text, "马上返回，不说结果");
+        assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: "a cat".into(), size: Some("832x1216".into()) }, Job::Task { task: "年糕的做法".into() }]);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -798,6 +1013,25 @@ mod tests {
         pending.resolve(99, Decision::Approve); // 没有这个编号，忽略
         assert_eq!(block_on(rx_a).unwrap(), Decision::Deny);
         assert_eq!(block_on(rx_b).unwrap(), Decision::Always);
+    }
+
+    #[test]
+    fn search_results_are_condensed_and_can_be_turned_off() {
+        let text = "Title: Window State | Tauri\nURL: https://v2.tauri.app/plugin/window-state/\nPublished: N/A\nAuthor: N/A\nHighlights:\n## Usage\n\nAll windows will   remember their state.\n\nTitle: 第二条\nURL: https://example.com/b\nHighlights:\n".to_string() + &"长".repeat(900);
+        let sse = format!("event: message\ndata: {}\n", json!({"result": {"content": [{"type": "text", "text": text}]}}));
+        let got = search_results(&sse).unwrap();
+        assert!(got.starts_with("1. Window State | Tauri\n   https://v2.tauri.app/plugin/window-state/\n   ## Usage All windows will remember their state.\n2. 第二条\n   https://example.com/b\n   长长"));
+        assert!(got.chars().count() < 700, "摘录有上限");
+        assert_eq!(search_results(&json!({"result": {"content": [{"type": "text", "text": ""}]}}).to_string()).unwrap(), "");
+        assert!(search_results(r#"{"error":{"message":"rate limited"}}"#).unwrap_err().contains("rate limited"));
+        assert!(search_results("<html>").is_err());
+
+        // 搜索地址设成空串：没有这个工具，能力说明也跟着变
+        let (d, mut cfg, images) = setup("search");
+        cfg.agent.search_url = String::new();
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
+        assert!(tools.specs().iter().all(|s| s.name != "web_search") && tools.abilities().contains("You have no web search"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

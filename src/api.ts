@@ -104,6 +104,15 @@ export interface ConfigPatch {
 /** [相对路径, 内容] */
 export type RoleFile = [string, string];
 
+/** 后台任务的状态 */
+export interface BackgroundJob {
+  id: number;
+  role: string;
+  kind: "image" | "task";
+  title: string;
+  state: "running" | "done" | "failed";
+}
+
 /** 下一次发给模型的上下文由哪几部分组成 */
 export interface ContextUsage {
   /** [名字, 大小]，大小是估算的 token 数 */
@@ -145,7 +154,7 @@ export interface LibraryItem {
 export type StreamEvent =
   | { type: "delta"; text: string }
   /** 工具调用的进度 */
-  | { type: "tool"; name: string; status: "start" | "ok" | "error" | "cancelled" }
+  | { type: "tool"; name: string; status: "start" | "ok" | "error" | "cancelled"; args: string | null }
   /** 工具刚产出的图片，PNG 的 base64 */
   | { type: "image"; b64: string }
   /** 有后果的操作在等用户确认，用 resolveConfirm 回应 */
@@ -210,6 +219,12 @@ export const api = {
   setInContext: (id: number, on: boolean) => invoke<void>("set_in_context", { id, on }),
   /** 手动压缩：把较早的对话并进摘要。返回压了多少条 */
   compact: (role: string) => invoke<number>("compact", { role }),
+  /** 还没做完的任务清单，一行一步，以 [ ] 或 [x] 开头 */
+  plan: (role: string) => invoke<string[]>("plan", { role }),
+  /** 后台任务开始和结束 */
+  onBackground: (fn: (job: BackgroundJob) => void) => listen<BackgroundJob>("background", (e) => fn(e.payload)),
+  /** 后台任务做完后她主动说的话 */
+  onSpoke: (fn: (role: string, message: Message) => void) => listen<{ role: string; message: Message }>("spoke", (e) => fn(e.payload.role, e.payload.message)),
   contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),
   history: (role: string) => invoke<Message[]>("history", { role }),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */

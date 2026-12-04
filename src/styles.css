@@ -506,3 +506,12 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .ctx li span:nth-of-type(2) { color: var(--mute); }
 .ctx li b { font-weight: 500; text-align: right; }
 .ctx p { margin: 8px 0 0; font: 11px/1.5 "IBM Plex Sans", "Noto Sans SC", sans-serif; color: var(--mute); }
+
+/* ---- 任务清单：她自己列的步骤，做完一步勾一步 */
+.plan { align-self: flex-start; flex: none; max-width: 80%; margin: 0; padding: 10px 16px; list-style: none; border-radius: 16px; background: rgba(13,13,13,.05); font-size: 13px; }
+.plan li { display: flex; align-items: baseline; gap: 9px; }
+.plan li + li { margin-top: 3px; }
+.plan li i { flex: none; width: 10px; height: 10px; border-radius: 3px; box-shadow: inset 0 0 0 1.5px var(--mute); transform: translateY(1px); }
+.plan li.done { color: var(--mute); text-decoration: line-through; }
+.plan li.done i { background: var(--ink); box-shadow: none; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

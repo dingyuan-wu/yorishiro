@@ -1,5 +1,5 @@
 import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useRef, useState } from "react";
-import { api, Card, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
+import { api, BackgroundJob, Card, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 import Rich from "./Rich";
 import Library, { useImage } from "./Library";
@@ -10,7 +10,7 @@ const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "
 const POKES = ["……", "嗯？", "在。", "？"];
 
 const TOOL_NAMES: Record<string, string> = {
-  skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
+  plan: "列计划", delegate: "派给帮手", skill: "看技能", memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", web_search: "搜索", fetch_url: "抓网页", generate_image: "画图",
 };
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 /** 一句话最多带几张图，和后端的上限一致 */
@@ -61,6 +61,11 @@ export default function App() {
   /** 下一次发给模型的上下文的组成 */
   const [usage, setUsage] = useState<ContextUsage>();
   const [compacting, setCompacting] = useState(false);
+  /** 还没做完的任务清单，和正在后台做的事 */
+  const [plan, setPlan] = useState<string[]>([]);
+  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const slugRef = useRef<string>();
+  slugRef.current = slug;
   /** 可用的模型名，和这次运行里选的主模型（不存盘，重开应用回到默认的） */
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState<string>();
@@ -158,7 +163,25 @@ export default function App() {
   }, [settings]);
   useEffect(() => {
     log.current?.scrollTo(0, log.current.scrollHeight);
-  }, [messages, streaming, error, activity, liveImages, confirms]);
+  }, [messages, streaming, error, activity, liveImages, confirms, plan, jobs]);
+
+  // 后台任务：开始时挂一条进度，结束时去掉；做完后她主动说的话接到对话后面
+  useEffect(() => {
+    const offJob = api.onBackground((job) => setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(job.state === "running" ? [job] : [])]));
+    const offSpoke = api.onSpoke((role, message) => {
+      if (role !== slugRef.current) return;
+      setMessages((m) => [...m, message]);
+      if (!busyRef.current) setMood("pleased", 1800);
+    });
+    return () => {
+      void offJob.then((f) => f());
+      void offSpoke.then((f) => f());
+    };
+  }, []);
+  // 任务清单：换角色、每一轮结束后重新读（做完了的清单后端不再给）
+  useEffect(() => {
+    if (slug && streaming === null) api.plan(slug).then(setPlan).catch(() => {});
+  }, [slug, streaming === null]);
 
   // 回复之后的检查：越线的那条变灰并注明原因；情绪反映到立绘上
   useEffect(() => {
@@ -267,6 +290,14 @@ export default function App() {
         } else if (ev.type === "tool") {
           // 办事的时候她在想，不在说
           setActivity(ev.status === "start" ? ev.name : undefined);
+          // 任务清单更新了，直接显示新的
+          if (ev.args) {
+            try {
+              setPlan(String(JSON.parse(ev.args).steps ?? "").split("\n").map((l) => l.trim().replace(/^- /, "")).filter((l) => /^\[[ xX]\]/.test(l)));
+            } catch {
+              // 参数不是合法的 JSON 时后端已经报错给模型了，这里不用管
+            }
+          }
           if (ev.status === "start") setMood("think");
         } else if (ev.type === "image") setLiveImages((l) => [...l, ev.b64]);
         else if (ev.type === "confirm") setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
@@ -453,7 +484,18 @@ export default function App() {
                 </div>
               </section>
             ))}
+            {plan.length > 0 && (
+              <ol className="plan" aria-label="任务清单">
+                {plan.map((line, i) => {
+                  const done = /^\[[xX]\]/.test(line);
+                  return <li key={i} className={done ? "done" : ""}><i aria-hidden="true" />{line.slice(3).trim()}<span className="sr">{done ? "（已完成）" : "（未完成）"}</span></li>;
+                })}
+              </ol>
+            )}
             {activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
+            {jobs.filter((j) => j.role === slug).map((j) => (
+              <div className="tool-live" key={j.id}><i />后台{j.kind === "image" ? "画图" : "帮手在办"}：{j.title}</div>
+            ))}
             {error && <div className="err-line">{error}</div>}
           </div>
 

@@ -103,7 +103,7 @@ pub fn write(home: &Path, name: &str, description: &str, content: &str) -> std::
     let description: String = description.chars().take(MAX_DESCRIPTION_CHARS).collect();
     std::fs::create_dir_all(dir(home)).map_err(|e| e.to_string())?;
     std::fs::write(&path, format!("---\nname: {name}\ndescription: {description}\n---\n\n{}\n", content.trim())).map_err(|e| e.to_string())?;
-    Ok(format!("Saved to memory as `{name}`."))
+    Ok(format!("Saved to memory as `{name}`. It is stored; there is no need to read it back."))
 }
 
 /// 这次该概括哪些消息：已经挤出窗口（`start` 之前）、还没概括进摘要（id 大于 `upto`）的那些。

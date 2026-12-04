@@ -2,17 +2,19 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use yorishiro_core::agent::{self, Cancel};
+use yorishiro_core::background::{Job, Spawn};
+use yorishiro_core::context::ChatMessage;
 use yorishiro_core::db::{Db, Message};
 use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, library, llm, memory, role, skill};
+use yorishiro_core::{config, context, judge, library, llm, memory, role, skill, subagent};
 
 struct App {
     dir: PathBuf,
@@ -24,6 +26,8 @@ struct App {
     pending: Pending,
     /// 正在概括旧对话。同一时间只跑一次，免得两轮对话概括同一批消息
     consolidating: AtomicBool,
+    /// 后台任务的编号
+    jobs: AtomicU64,
 }
 
 #[derive(Clone, Serialize)]
@@ -31,7 +35,7 @@ struct App {
 enum StreamEvent {
     Delta { text: String },
     /// 工具调用的进度。status：start / ok / error / cancelled
-    Tool { name: String, status: String },
+    Tool { name: String, status: String, args: Option<String> },
     /// 工具产出的图片（PNG 的 base64），生成完立刻显示
     Image { b64: String },
     /// 有后果的操作，等用户确认。用 resolve_confirm 带着 id 回应
@@ -335,6 +339,119 @@ fn history(app: State<App>, role: String) -> Result<Vec<Message>, String> {
     db.history(thread).map_err(err)
 }
 
+/// 拼出这一轮发给模型的消息，和这一轮历史实际能用的预算。send 和后台任务做完后的通知共用。
+fn prepare(app: &App, db: &Db, cfg: &Config, persona: &role::Persona, thread: i64, history: &[Message]) -> Result<(Vec<ChatMessage>, usize), String> {
+    let role = &persona.role;
+    // 第几轮：决定这次带哪几句台词做风格锚点
+    let turn = history.iter().filter(|m| m.sender == "user").count();
+    let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
+    // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
+    let live = context::live(history, upto);
+    let extras = context::Extras {
+        now: &context::now_local(),
+        voice: &context::anchors(&persona.voice, turn),
+        // 长期记忆只带索引，内容由她需要时自己用工具打开
+        memory: Some(&memory::index(&app.dir)),
+        summary: &summary,
+        skills: &skill::index(&app.dir),
+        // 用户用 /名字 指定的技能，整份放进上下文
+        active_skills: &skill::active(&app.dir, live, cfg.history_budget),
+        abilities: &Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).abilities(),
+        plan: &yorishiro_core::tool::open_plan(&app.dir, &role.slug),
+    };
+    // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
+    let fixed: usize = context::assemble(&role.prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
+        + definitions_size(cfg, app);
+    let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, fixed);
+    Ok((context::assemble(&role.prompt, live, budget, &extras), budget))
+}
+
+/// 后台任务的状态，作为全局事件 `background` 发给界面
+#[derive(Clone, Serialize)]
+struct Background {
+    id: u64,
+    role: String,
+    /// image / task
+    kind: &'static str,
+    title: String,
+    /// running / done / failed
+    state: &'static str,
+}
+
+/// 她在后台任务做完后主动说的话，作为全局事件 `spoke` 发给界面
+#[derive(Clone, Serialize)]
+struct Spoke {
+    role: String,
+    message: Message,
+}
+
+/// 把画图、查资料放到后台去做的一方。工具那边调一下就返回。
+struct Spawner {
+    handle: AppHandle,
+    role: String,
+    model: Option<String>,
+}
+
+impl Spawn for Spawner {
+    fn spawn(&self, job: Job) {
+        let (handle, role, model) = (self.handle.clone(), self.role.clone(), self.model.clone());
+        tauri::async_runtime::spawn(async move {
+            let id = handle.state::<App>().jobs.fetch_add(1, Ordering::SeqCst) + 1;
+            let event = |state| Background { id, role: role.clone(), kind: job.kind(), title: job.title(), state };
+            let _ = handle.emit("background", event("running"));
+            let ok = run_job(&handle, &role, model.as_deref(), &job).await.is_ok();
+            let _ = handle.emit("background", event(if ok { "done" } else { "failed" }));
+        });
+    }
+}
+
+/// 在后台做一件事，做完让她用自己的口吻告诉用户。
+async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job) -> Result<(), String> {
+    let app = handle.state::<App>();
+    let cfg = config::load(&app.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+    let (result, image) = match job {
+        Job::Image { prompt, size } => {
+            let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None };
+            match image::generate(&app.images, &cfg.image, &req).await.map(|v| v.into_iter().next()) {
+                Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
+                Ok(None) => (Err("the image service returned no image.".to_string()), None),
+                Err(e) => (Err(e.to_string()), None),
+            }
+        }
+        Job::Task { task } => (subagent::run(&cfg, &app.images, &app.dir, task).await.map_err(err), None),
+    };
+
+    let persona = role::persona(&app.dir, slug).map_err(err)?;
+    let (thread, mut messages) = {
+        let db = app.db.lock().map_err(err)?;
+        let thread = db.main_thread(slug).map_err(err)?;
+        let history = db.history(thread).map_err(err)?;
+        (thread, prepare(&app, &db, &cfg, &persona, thread, &history)?.0)
+    };
+    messages.push(ChatMessage::new("user", job.notice(&result)));
+    // 这一句只是转述，不给工具
+    let tools = Tools::new(&cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir);
+    let said = agent::respond(&cfg, messages, &[], &Cancel::default(), tools, |_| {}).await.map_err(err)?.text;
+    // 模型没说出话来也要把结果交出去，不然画好的图就没人知道了
+    let text = if said.trim().is_empty() { if result.is_ok() { "好了。".to_string() } else { "没做成。".to_string() } } else { said };
+    let records = vec![job.record(&result, image)];
+    let message = {
+        let db = app.db.lock().map_err(err)?;
+        let mut message = db.append(thread, "assistant", &text).map_err(err)?;
+        db.add_tool_calls(message.id, &records).map_err(err)?;
+        message.tools = records;
+        message
+    };
+    handle.emit("spoke", Spoke { role: slug.to_string(), message }).map_err(err)?;
+    result.map(drop)
+}
+
+/// 还没做完的任务清单，一行一步
+#[tauri::command]
+fn plan(app: State<App>, role: String) -> Vec<String> {
+    yorishiro_core::tool::open_plan(&app.dir, &role).lines().map(Into::into).collect()
+}
+
 #[tauri::command]
 async fn send(
     handle: AppHandle,
@@ -364,33 +481,16 @@ async fn send(
             db.set_images(sent.id, &paths).map_err(err)?;
         }
         let history = db.history(thread).map_err(err)?;
-        // 第几轮：决定这次带哪几句台词做风格锚点
-        let turn = history.iter().filter(|m| m.sender == "user").count();
-        let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
-        // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
-        let live = context::live(&history, upto);
-        let extras = context::Extras {
-            now: &context::now_local(),
-            voice: &context::anchors(&persona.voice, turn),
-            // 长期记忆只带索引，内容由她需要时自己用工具打开
-            memory: Some(&memory::index(&app.dir)),
-            summary: &summary,
-            skills: &skill::index(&app.dir),
-            // 用户用 /名字 指定的技能，整份放进上下文
-            active_skills: &skill::active(&app.dir, live, cfg.history_budget),
-        };
-        // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
-        let fixed: usize = context::assemble(&role.prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
-            + definitions_size(&cfg, &app);
-        let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, fixed);
-        let messages = context::assemble(&role.prompt, live, budget, &extras);
+        let (messages, budget) = prepare(&app, &db, &cfg, &persona, thread, &history)?;
+        let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
         // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
-        (thread, messages, memory::job(&db, thread, live, budget).map_err(err)?)
+        (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?)
     };
 
     app.cancel.reset();
     let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
-    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir);
+    let spawner = Spawner { handle: handle.clone(), role: role.slug.clone(), model: model.clone() };
+    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -401,12 +501,14 @@ async fn send(
         |event| {
             let _ = match event {
                 agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
-                agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into() }),
+                agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into(), args: None }),
                 agent::Event::ToolEnd { record, image } => {
                     if let Some(image) = image {
                         let _ = on_event.send(StreamEvent::Image { b64: image.b64.clone() });
                     }
-                    on_event.send(StreamEvent::Tool { name: record.name.clone(), status: record.status.clone() })
+                    // 任务清单更新了：把参数也带上，界面直接显示
+                    let args = (record.name == "plan" && record.status == "ok").then(|| record.args.clone());
+                    on_event.send(StreamEvent::Tool { name: record.name.clone(), status: record.status.clone(), args })
                 }
             };
         },
@@ -498,6 +600,7 @@ pub fn run() {
             cancel: Cancel::default(),
             pending: Pending::default(),
             consolidating: AtomicBool::new(false),
+            jobs: AtomicU64::new(0),
         })
         .invoke_handler(tauri::generate_handler![
             list_roles,
@@ -512,6 +615,7 @@ pub fn run() {
             test_connection,
             history,
             context_usage,
+            plan,
             compact,
             send,
             cancel,

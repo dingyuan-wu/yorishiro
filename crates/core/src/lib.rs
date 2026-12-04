@@ -1,6 +1,7 @@
 //! Yorishiro 内核。界面层（src-tauri）只做转发，逻辑都在这里，方便脱离界面测试。
 
 pub mod agent;
+pub mod background;
 pub mod config;
 pub mod context;
 pub mod db;
@@ -11,6 +12,7 @@ pub mod llm;
 pub mod memory;
 pub mod role;
 pub mod skill;
+pub mod subagent;
 pub mod tool;
 
 #[derive(thiserror::Error, Debug)]
