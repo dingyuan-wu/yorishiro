@@ -176,7 +176,7 @@ impl<'a, A: Approver> Tools<'a, A> {
     pub fn abilities(&self) -> String {
         let dirs = &self.cfg.agent.allowed_dirs;
         let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
-        let mut extra = String::from(" You can save documents you write into the user's library with write_document; the library (资料库) is a panel in the app that lists your pictures, saved documents and the pages you read. You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
+        let mut extra = String::from(" You can save documents you write into the user's library with write_document; the library (资料库) is a panel in the app that lists your pictures, saved documents and the pages you read. write_document is the only way to put a document there: a file written anywhere else, by any other means, does not show up in it. You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
         if self.cfg.agent.calendar {
             extra.push_str(" You can read and add to the user's calendar and their Reminders app.");
         }

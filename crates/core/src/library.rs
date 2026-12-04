@@ -113,7 +113,17 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
             out.push(Item { kind, title, target, created_at: *created_at, message_id: *message_id });
         }
     }
-    // 两种来源合在一起按时间倒序；同一时刻的保持原来的先后
+    // files/ 目录里有、但上面没出现的文件也列出来：你自己放进去的，或者她用别的办法（比如执行命令）写进去的。
+    // 这些不知道出自哪条回复（message_id 为 0），而且所有角色都看得到
+    for entry in std::fs::read_dir(files_dir(home)).into_iter().flatten().filter_map(|e| e.ok()) {
+        let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_string());
+        let target = path.display().to_string();
+        if path.is_file() && !name.starts_with('.') && out.iter().all(|i| i.target != target) {
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            out.push(Item { kind: "file", title: name, target, created_at: modified.map_or(0, |d| d.as_secs() as i64), message_id: 0 });
+        }
+    }
+    // 几种来源合在一起按时间倒序；同一时刻的保持原来的先后
     out[..uploads].reverse();
     out.sort_by_key(|i| std::cmp::Reverse(i.created_at));
     out
@@ -164,8 +174,15 @@ mod tests {
         assert!(save_document(&home, "  ", "x").is_err() && save_document(&home, "a.md", " ").is_err() && save_document(&home, "..", "x").is_err());
         let saved = [(5, 50, call("write_document", r#"{"name":"黎曼 猜想.html","content":"<h1>x</h1>"}"#, "ok", None))];
         let got = items(&saved, &[], &home);
-        assert_eq!((got[0].kind, got[0].title.as_str()), ("file", "黎曼 猜想.html"));
-        assert!(got[0].target.ends_with("/files/黎曼 猜想.html") && std::path::Path::new(&got[0].target).exists());
+        let doc = got.iter().find(|i| i.title == "黎曼 猜想.html").unwrap();
+        assert_eq!((doc.kind, doc.message_id), ("file", 5));
+        assert!(doc.target.ends_with("/files/黎曼 猜想.html") && std::path::Path::new(&doc.target).exists());
+        // 目录里别的文件（没有对应的工具记录）也列出来，不重复，隐藏文件不算
+        std::fs::write(home.join("files/.DS_Store"), "x").unwrap();
+        let all = items(&saved, &[], &home);
+        let mut names: Vec<_> = all.iter().map(|i| (i.title.as_str(), i.message_id)).collect();
+        names.sort();
+        assert_eq!(names, [("笔记.md", 0), ("黎曼 猜想.html", 5)]);
         std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -93,9 +93,10 @@ export default function Library({ role, open, version, onZoom, onJump, toast }: 
                     <span className="lib-thumb">{i.kind === "media" ? <MediaThumb path={i.target} /> : <Thumb kind={i.kind} />}</span>
                     <span>{i.title || i.target}</span>
                   </button>
-                  <button className="lib-jump" title="回到对话里的位置" aria-label="回到对话里的位置" onClick={() => onJump(i.message_id)}>
+                  {/* 不知道出自哪条回复的（直接放进文件夹的）没有这个按钮 */}
+                  {i.message_id > 0 && <button className="lib-jump" title="回到对话里的位置" aria-label="回到对话里的位置" onClick={() => onJump(i.message_id)}>
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2.5-3A8 8 0 1 1 21 12z" /></svg>
-                  </button>
+                  </button>}
                 </li>
               ))}
             </ul>
