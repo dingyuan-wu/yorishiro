@@ -79,9 +79,16 @@ pub fn now_local() -> String {
 
 /// 每一轮带几句台词做风格锚点
 const ANCHORS: usize = 4;
+/// 聊到第几轮才开始带。实测对话刚开始时带上，模型会把台词照搬进不相干的回复里
+/// （问「早」答「早。到了再说。」）；而开头几轮有提示词里的示例对话管着，本来也不需要
+const ANCHORS_FROM_TURN: usize = 8;
 
 /// 从台词里挑几句。每一轮往后挪一格，这样长聊下来每句都会轮到，而同一轮重试时挑到的又是同一批。
+/// `turn` 是这是第几轮（从 1 起）。前几轮不带。
 pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
+    if turn < ANCHORS_FROM_TURN {
+        return vec![];
+    }
     (0..ANCHORS.min(voice.len())).map(|i| voice[(turn * ANCHORS + i) % voice.len()].as_str()).collect()
 }
 
@@ -114,7 +121,8 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str, vo
     if !voice.is_empty() {
         let lines: Vec<_> = voice.iter().map(|l| format!("「{l}」")).collect();
         note.push(format!(
-            "(A reminder of how you sound. Lines in your voice: {}. Do not repeat them word for word; match their length and tone.)",
+            "(A reminder of how you sound, in case the conversation has pulled you away from it. Samples of your tone: {}. \
+             They have nothing to do with the current topic: never reuse their words or content. Only match their length and tone.)",
             lines.join(" ")
         ));
     }
@@ -142,16 +150,18 @@ mod tests {
     #[test]
     fn voice_anchors_rotate_and_go_last() {
         let voice: Vec<String> = (0..6).map(|i| format!("句{i}")).collect();
-        assert_eq!(anchors(&voice, 0), ["句0", "句1", "句2", "句3"]);
-        assert_eq!(anchors(&voice, 1), ["句4", "句5", "句0", "句1"], "下一轮往后挪，到头了绕回来");
-        assert_eq!(anchors(&voice[..2], 5), ["句0", "句1"], "不够四句就全用");
-        assert!(anchors(&[], 3).is_empty());
+        assert!(anchors(&voice, 1).is_empty() && anchors(&voice, 7).is_empty(), "前几轮不带");
+        assert_eq!(anchors(&voice, 9), ["句0", "句1", "句2", "句3"]);
+        assert_eq!(anchors(&voice, 10), ["句4", "句5", "句0", "句1"], "下一轮往后挪，到头了绕回来");
+        assert_eq!(anchors(&voice[..2], 9), ["句0", "句1"], "不够四句就全用");
+        assert!(anchors(&[], 9).is_empty());
 
         let h = vec![msg(1, "user", "在吗", true)];
-        let out = assemble("p", &h, 100, "T", &anchors(&voice, 0));
+        let out = assemble("p", &h, 100, "T", &anchors(&voice, 9));
         assert_eq!(out.len(), 3, "时间和锚点合成一条");
         let last = &out[2].content;
         assert!(last.starts_with("(Current local time: T)\n(A reminder") && last.contains("「句0」 「句1」"));
+        assert!(last.contains("never reuse their words"));
         assert_eq!(assemble("p", &h, 100, "", &[]).len(), 2, "都没有就不加");
     }
 

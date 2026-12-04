@@ -346,7 +346,7 @@ mod tests {
         );
         let (persona_url, persona_rx) = fake_server(vec![vec![text("里面只有一句：你好。")]], false);
         let mut config = cfg(&persona_url);
-        config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), api_key: String::new() });
+        config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), ..Default::default() });
         config.agent.model = "worker".into();
         let mut said = String::new();
         let out = block_on(respond(&config, persona(), &tools(), &Cancel::default(), fake(|_, _| ok("你好")), |e| {
@@ -376,7 +376,7 @@ mod tests {
         let (worker_url, _w) = fake_server(vec![vec![text("NO_TOOL")]], false);
         let (persona_url, persona_rx) = fake_server(vec![vec![text("在。")]], false);
         let mut config = cfg(&persona_url);
-        config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), api_key: String::new() });
+        config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), ..Default::default() });
         config.agent.model = "worker".into();
         let out = block_on(respond(&config, persona(), &tools(), &Cancel::default(), fake(|_, _| unreachable!()), |_| {})).unwrap();
         assert_eq!(out.text, "在。");

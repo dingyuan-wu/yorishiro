@@ -48,6 +48,12 @@ model        = "deepseek"    # 可选：办事（调用工具）单独用哪个�
 allowed_dirs = ["~/Documents/notes"]   # 角色能读的目录，不写就不能读文件
 ```
 
+模型还可以带一项 `extra`，里面的参数会原样并进请求。各家服务不一样的开关放这里，比如本地的思考型模型默认会先推理再回复，很慢，可以关掉：
+
+```toml
+extra = { chat_template_kwargs = { enable_thinking = false } }
+```
+
 旧版把唯一的模型直接写在顶层（`base_url` / `model` / `api_key`），仍然能读，在设置里保存一次后会转成上面的格式。
 
 配置每次发消息时重新读取，改完不用重启。数据目录可用环境变量 `YORISHIRO_HOME` 覆盖。

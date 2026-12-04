@@ -38,6 +38,10 @@ pub struct Model {
     pub model: String,
     // ponytail: 明文存在 config.toml，只适合本机自用；要分享配置时改存钥匙串
     pub api_key: String,
+    /// 原样并进请求体的额外参数，各家服务不一样的开关放这里。
+    /// 比如关掉思考：`extra = { chat_template_kwargs = { enable_thinking = false } }`
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    pub extra: toml::Table,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +54,9 @@ pub struct Config {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
+    /// 当前模型的额外请求参数，随 `select` 一起换
+    #[serde(default, skip_serializing)]
+    pub extra: toml::Table,
     #[serde(default)]
     pub models: Vec<Model>,
     /// 默认的主模型，`models` 里的一个名字
@@ -94,7 +101,7 @@ impl Config {
     fn normalize(mut self) -> Self {
         if self.models.is_empty() && (!self.model.is_empty() || !self.base_url.is_empty()) {
             let name = if self.model.is_empty() { "default".into() } else { self.model.clone() };
-            self.models.push(Model { name, base_url: self.base_url.clone(), model: self.model.clone(), api_key: self.api_key.clone() });
+            self.models.push(Model { name, base_url: self.base_url.clone(), model: self.model.clone(), api_key: self.api_key.clone(), extra: Default::default() });
         }
         if !self.models.iter().any(|m| m.name == self.default_model) {
             self.default_model = self.models.first().map(|m| m.name.clone()).unwrap_or_default();
@@ -106,7 +113,7 @@ impl Config {
 
     fn select(&mut self, name: &str) -> bool {
         let Some(m) = self.models.iter().find(|m| m.name == name).cloned() else { return false };
-        (self.base_url, self.model, self.api_key) = (m.base_url, m.model, m.api_key);
+        (self.base_url, self.model, self.api_key, self.extra) = (m.base_url, m.model, m.api_key, m.extra);
         true
     }
 
@@ -185,7 +192,7 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     // 文件统一写成新格式：模型都在 models 里，顶层不再留旧版的三项
     let models = patch.models.clone().unwrap_or(current.models);
     check_models(&models)?;
-    for old in ["base_url", "model", "api_key"] {
+    for old in ["base_url", "model", "api_key", "extra"] {
         t.remove(old);
     }
     t.insert("models".into(), toml::Value::try_from(&models).map_err(|e| Error::Msg(e.to_string()))?);
@@ -231,7 +238,7 @@ mod tests {
         d
     }
     fn model(name: &str, url: &str) -> Model {
-        Model { name: name.into(), base_url: url.into(), model: format!("{name}-id"), api_key: String::new() }
+        Model { name: name.into(), base_url: url.into(), model: format!("{name}-id"), ..Default::default() }
     }
 
     #[test]
@@ -260,7 +267,7 @@ mod tests {
     fn legacy_single_model_is_migrated() {
         let d = dir("legacy", "base_url = \"http://a/v1\"\nmodel = \"qwen\"\napi_key = \"k\"\n[image]\nurl = \"http://127.0.0.1:9000\"\n");
         let c = load(&d).unwrap();
-        assert_eq!(c.models, [Model { name: "qwen".into(), base_url: "http://a/v1".into(), model: "qwen".into(), api_key: "k".into() }]);
+        assert_eq!(c.models, [Model { name: "qwen".into(), base_url: "http://a/v1".into(), model: "qwen".into(), api_key: "k".into(), ..Default::default() }]);
         assert_eq!((c.default_model.as_str(), c.model.as_str()), ("qwen", "qwen"));
 
         assert!(c.judge, "没写就是开");
@@ -294,6 +301,15 @@ mod tests {
         assert!(c.worker().is_none(), "主模型就是它，不必两次调用");
         assert_eq!(c.with_model(Some("local")).unwrap().worker().unwrap().model, "deepseek-id");
         assert_eq!(c.agent.allowed_dirs, ["~/Documents"]);
+
+        // 额外请求参数跟着模型走，保存后还在
+        let mut with_extra = models.clone();
+        with_extra[0].extra = toml::from_str("chat_template_kwargs = { enable_thinking = false }").unwrap();
+        let c = save(&d, &Patch { models: Some(with_extra), ..Default::default() }).unwrap();
+        assert!(c.extra.is_empty(), "当前是 deepseek，它没有额外参数");
+        let local = c.with_model(Some("local")).unwrap();
+        assert_eq!(local.extra["chat_template_kwargs"]["enable_thinking"].as_bool(), Some(false));
+        assert_eq!(load(&d).unwrap().models[0].extra, local.extra);
 
         // 默认模型被删掉后，退回到列表里的第一个
         let c = save(&d, &Patch { models: Some(models[..1].to_vec()), ..Default::default() }).unwrap();

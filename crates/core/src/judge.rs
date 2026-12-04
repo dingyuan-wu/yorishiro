@@ -60,7 +60,12 @@ pub async fn judge(cfg: &Config, limits: &[String], user: &str, reply: &str) -> 
         ChatMessage::new("system", "You review a character's reply in a role-play chat. You answer with JSON only."),
         ChatMessage::new("user", prompt(limits, user, reply)),
     ];
-    let answer = llm::stream(cfg, &messages, &[], std::future::pending(), |_| {}).await?;
+    // 实测本地模型偶尔会什么都不回（几十次里一两次），重试一次就好
+    let ask = || llm::stream(cfg, &messages, &[], std::future::pending(), |_| {});
+    let answer = match ask().await {
+        Ok(answer) => answer,
+        Err(_) => ask().await?,
+    };
     Ok(parse(&answer.text, limits))
 }
 

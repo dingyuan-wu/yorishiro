@@ -58,6 +58,8 @@ export interface Model {
   /** 服务端的模型名 */
   model: string;
   api_key: string;
+  /** 原样并进请求体的额外参数，只能在 config.toml 里改；界面上保存时原样带回去 */
+  extra?: Record<string, unknown>;
 }
 
 export interface Config {

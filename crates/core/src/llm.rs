@@ -76,9 +76,13 @@ fn merge(calls: &mut Vec<ToolCall>, index: usize, id: String, name: String, args
     call.arguments.push_str(&args);
 }
 
-fn request(cfg: &Config, body: Value) -> Result<reqwest::RequestBuilder> {
+fn request(cfg: &Config, mut body: Value) -> Result<reqwest::RequestBuilder> {
     if cfg.model.is_empty() {
         return Err(Error::Msg("还没配置模型：请在设置里填模型名".into()));
+    }
+    // 这个模型配的额外参数原样并进请求体（比如关掉思考的开关）
+    if let (Some(body), Ok(Value::Object(extra))) = (body.as_object_mut(), serde_json::to_value(&cfg.extra)) {
+        body.extend(extra);
     }
     Ok(reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -128,18 +132,33 @@ pub async fn stream(
     };
 
     let mut buf = vec![];
+    // 响应的开头留一份，模型什么都没说时放进报错里，方便看服务端到底回了什么
+    let mut head = vec![];
     let mut bytes = resp.bytes_stream();
+    let mut ended = false;
     'read: loop {
         let chunk = match select(bytes.next(), cancel.as_mut()).await {
-            Either::Left((Some(chunk), _)) => chunk?,
+            Either::Left((Some(chunk), _)) => chunk?.to_vec(),
+            // 流结束了：最后一行可能没有换行符，补一个让它也被处理
+            Either::Left((None, _)) if !ended => {
+                ended = true;
+                b"\n".to_vec()
+            }
             Either::Left((None, _)) => break,
             Either::Right(_) => return Ok(Reply { cancelled: true, tool_calls: vec![], ..reply }),
         };
+        if head.len() < 600 {
+            head.extend_from_slice(&chunk[..chunk.len().min(600 - head.len())]);
+        }
         for event in drain_lines(&mut buf, &chunk).iter().flat_map(|l| parse_line(l)) {
             match event {
                 Event::Text(t) => {
-                    on_delta(&t);
-                    reply.text.push_str(&t);
+                    // 会思考的模型常在正文前留几个空行，开头的空白一律不要
+                    let t = if reply.text.is_empty() { t.trim_start() } else { t.as_str() };
+                    if !t.is_empty() {
+                        on_delta(t);
+                        reply.text.push_str(t);
+                    }
                 }
                 Event::Tool { index, id, name, args } => merge(&mut reply.tool_calls, index, id, name, args),
                 Event::Done => break 'read,
@@ -149,7 +168,7 @@ pub async fn stream(
     // 没名字的调用没法执行，丢掉
     reply.tool_calls.retain(|c| !c.name.is_empty());
     if reply.text.is_empty() && reply.tool_calls.is_empty() {
-        return Err(Error::Msg("模型没有返回内容".into()));
+        return Err(Error::Msg(format!("模型没有返回内容。服务端回的是：{}", String::from_utf8_lossy(&head).trim())));
     }
     Ok(reply)
 }
@@ -266,12 +285,46 @@ pub(crate) mod tests {
         assert_eq!(sent["messages"][0], json!({"role": "user", "content": "hi"}));
     }
 
+    /// 最后一行后面没有换行符就断开了，这一行也要算数。
+    #[test]
+    fn last_line_without_newline_still_counts() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.read(&mut [0u8; 8192]);
+            write!(sock, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"在。\"}}}}]}}").unwrap();
+        });
+        let reply = block_on(stream(&cfg(&url), &[], &[], std::future::pending(), |_| {})).unwrap();
+        assert_eq!(reply.text, "在。");
+    }
+
     #[test]
     fn plain_reply_sends_no_tools_field() {
         let (url, rx) = fake_server(vec![vec![json!({"content": "在。"})]], false);
         let reply = block_on(stream(&cfg(&url), &[], &[], std::future::pending(), |_| {})).unwrap();
         assert_eq!(reply, Reply { text: "在。".into(), ..Default::default() });
         assert!(rx.recv().unwrap().get("tools").is_none());
+    }
+
+    /// 思考型模型：思考的内容不算回复，正文前的空行去掉，正文中间的换行保留。
+    #[test]
+    fn drops_reasoning_and_leading_blank_lines() {
+        let (url, rx) = fake_server(
+            vec![vec![json!({"reasoning_content": "用户在问我在不在"}), json!({"content": "\n"}), json!({"content": "\n在。"}), json!({"content": "\n\n说。"})]],
+            false,
+        );
+        let mut config = cfg(&url);
+        config.extra = toml::from_str("chat_template_kwargs = { enable_thinking = false }\ntemperature = 0.7").unwrap();
+        let mut seen = vec![];
+        let reply = block_on(stream(&config, &[], &[], std::future::pending(), |t| seen.push(t.to_string()))).unwrap();
+        assert_eq!(reply.text, "在。\n\n说。");
+        assert_eq!(seen, ["在。", "\n\n说。"]);
+        // 额外参数并进了请求体
+        let sent = rx.recv().unwrap();
+        assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}));
+        assert_eq!((sent["temperature"].as_f64(), sent["stream"].as_bool()), (Some(0.7), Some(true)));
     }
 
     /// 假服务端先吐一段就卡住：取消后应立刻返回已收到的部分，而不是等到超时。
