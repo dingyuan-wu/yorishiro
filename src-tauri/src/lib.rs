@@ -187,7 +187,7 @@ fn tool_image(app: State<App>, path: String) -> Result<Response, String> {
 fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
     let db = app.db.lock().map_err(err)?;
     let thread = db.main_thread(role).map_err(err)?;
-    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?))
+    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?, &app.dir))
 }
 
 /// 这个角色的对话里产出和用到的东西：画的图、写的文件、看过的网页

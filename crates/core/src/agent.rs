@@ -158,6 +158,20 @@ const REPEATED: &str = "You just made this exact call; its result is right above
 const OUT_OF_STEPS: &str = "(You have used all the steps allowed for one message, and no more tools are available now. \
     Tell the user briefly what is done and what is still left. They can say 继续 to let you go on.)";
 
+/// 回复里有没有「已经做了某件要靠工具才做得成的事」的说法。
+/// 只在这一轮一个工具都没调的时候才看，所以宁可多抓：抓错了也只是多问她一句。
+fn claims_action(text: &str) -> bool {
+    const DONE: [&str; 24] = [
+        "存好了", "保存好了", "已保存", "已经保存", "存到", "存进", "放到资料库", "放进资料库", "存在资料库", "画好了", "出图了", "画面出来了", "图好了", "生成好了",
+        "发出去了", "已发送", "发好了", "定好了", "设好了", "加到日历", "加进日历", "记下了", "记住了", "写好了",
+    ];
+    DONE.iter().any(|w| text.contains(w))
+}
+
+const UNBACKED: &str = "[Notice from the app, not written by the user]\nCheck before the user reads on: your reply says something was done — saved, drawn, sent, scheduled, remembered or written to a file or the library — but you called no tool in this reply, so nothing actually happened. \
+    If the user wanted it done, do it now with the right tool, then tell them. If you have no tool for it, say plainly that it was not done and that you cannot do it. \
+    If the sentence was only about something done in an earlier message, or was a figure of speech, reply with exactly: OK";
+
 /// 循环本体。`speak` 为假时模型的文字不往外发（办事模型的报告不是说给用户听的）。
 pub(crate) async fn run(
     cfg: &Config,
@@ -169,7 +183,10 @@ pub(crate) async fn run(
     speak: bool,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
+    // 核对只做一次；核对那一步的文字先不往外发，等看清她是纠正还是只回了 OK
+    let (mut checked, mut checking) = (false, false);
     for step in 0..MAX_STEPS {
+        let hold = std::mem::take(&mut checking);
         let last = step + 1 == MAX_STEPS;
         if last {
             // 步数用完了不硬停：让它交代做到哪、还差什么
@@ -184,6 +201,7 @@ pub(crate) async fn run(
             let result = llm::stream_pieces(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |piece| {
                 said = true;
                 match piece {
+                    llm::Piece::Text(_) if hold => {}
                     llm::Piece::Text(t) if speak => {
                         if gap && std::mem::take(&mut first) {
                             on_event(Event::Delta("\n\n"));
@@ -202,8 +220,22 @@ pub(crate) async fn run(
                 other => break other?,
             }
         };
-        if gap && !reply.text.is_empty() {
-            out.text.push_str("\n\n");
+        let text = reply.text.trim_end();
+        if hold {
+            // 核对那一步：只回了 OK 就当没事；说了别的（纠正，或者去调工具前的半句）才补给用户
+            let said = text.trim();
+            if !said.is_empty() && !said.eq_ignore_ascii_case("ok") && !said.eq_ignore_ascii_case("ok.") {
+                on_event(Event::Delta("\n\n"));
+                on_event(Event::Delta(said));
+                out.text.push_str("\n\n");
+                out.text.push_str(said);
+            }
+        } else {
+            if gap && !text.is_empty() {
+                out.text.push_str("\n\n");
+            }
+            // 调工具前的半句话后面常拖着几个换行，存下来就成了一大片空白
+            out.text.push_str(text);
         }
         if speak && !reply.thinking.is_empty() {
             if !out.thinking.is_empty() {
@@ -211,13 +243,18 @@ pub(crate) async fn run(
             }
             out.thinking.push_str(reply.thinking.trim());
         }
-        // 调工具前的半句话后面常拖着几个换行，存下来就成了一大片空白
-        out.text.push_str(reply.text.trim_end());
         if reply.cancelled {
             out.cancelled = true;
             return Ok(out);
         }
         if reply.tool_calls.is_empty() {
+            // 这一轮一个工具都没调，回复里却说做了什么：问她一次。真要做就让她现在做，做不了就让她说实话
+            if speak && !checked && !last && !tools.is_empty() && out.calls.is_empty() && claims_action(&out.text) {
+                (checked, checking) = (true, true);
+                messages.push(ChatMessage::new("assistant", reply.text));
+                messages.push(ChatMessage::new("user", UNBACKED));
+                continue;
+            }
             return Ok(out);
         }
 
@@ -393,6 +430,39 @@ mod tests {
         assert_eq!((runs, out.calls.len(), out.text.as_str()), (1, 1, "里面是 x。"));
         let third = rx.iter().nth(2).unwrap();
         assert!(third["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("was not run again"));
+    }
+
+    #[test]
+    fn a_claim_without_a_tool_call_is_checked_once() {
+        // 嘴上说存好了、其实没调工具：被问一次之后去调了，再告诉用户
+        let script = vec![vec![text("存好了。你打开看看。")], vec![text("刚才没存上，现在存。"), call("c1", "write_document", json!({"name": "a.md", "content": "x"}))], vec![text("这次真的存好了。")]];
+        let (url, rx) = fake_server(script, false);
+        let mut log = vec![];
+        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("Saved")), |e| {
+            if let Event::Delta(t) = e {
+                log.push(t.to_string())
+            }
+        }))
+        .unwrap();
+        assert_eq!(out.text, "存好了。你打开看看。\n\n刚才没存上，现在存。\n\n这次真的存好了。");
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(log, ["存好了。你打开看看。", "\n\n", "刚才没存上，现在存。", "\n\n", "这次真的存好了。"], "核对那一步的话等看清了才发出去");
+        let second = rx.iter().nth(1).unwrap();
+        let asked = second["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(asked["role"] == "user" && asked["content"].as_str().unwrap().contains("you called no tool in this reply"));
+
+        // 只是一句说法：她回 OK，用户什么都看不到，也不会问第二次
+        let (url, rx) = fake_server(vec![vec![text("嗯，记住了。")], vec![text("OK")]], false);
+        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        assert_eq!((out.text.as_str(), rx.iter().take(2).count()), ("嗯，记住了。", 2));
+        // 没有这类说法的不问；调过工具的也不问
+        let (url, rx) = fake_server(vec![vec![text("早。")]], false);
+        block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
+        let (url, rx) = fake_server(vec![vec![call("c1", "write_document", json!({"name": "a.md", "content": "x"}))], vec![text("存好了。")]], false);
+        block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("Saved")), |_| {})).unwrap();
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(claims_action("（把文件放到资料库了）") && claims_action("出图了。") && !claims_action("我去存一下") && !claims_action("好。"));
     }
 
     #[test]

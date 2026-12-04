@@ -176,7 +176,7 @@ impl<'a, A: Approver> Tools<'a, A> {
     pub fn abilities(&self) -> String {
         let dirs = &self.cfg.agent.allowed_dirs;
         let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
-        let mut extra = String::from(" You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
+        let mut extra = String::from(" You can save documents you write into the user's library with write_document; the library (资料库) is a panel in the app that lists your pictures, saved documents and the pages you read. You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
         if self.cfg.agent.calendar {
             extra.push_str(" You can read and add to the user's calendar and their Reminders app.");
         }
@@ -219,6 +219,18 @@ impl<'a, A: Approver> Tools<'a, A> {
             description: "Write or update your to-do list for a task that takes several steps. Call it before you start, and again each time a step is finished. \
                           Send the whole list every time. It is shown to the user and kept for you across messages.",
             parameters: json!({"type": "object", "properties": {"steps": {"type": "string", "description": "One step per line, each starting with [ ] if still to do or [x] if done. For example:\n[x] read the notes\n[ ] write the summary"}}, "required": ["steps"]}),
+            risk: Risk::Read,
+            timeout: short,
+        });
+        out.push(Spec {
+            name: "write_document",
+            description: "Save a document you have written into the user's library (资料库) in the app: a note, a report, a web page, a script, any text file. \
+                          Use it whenever the user asks you to write something they will want to keep or open, or asks you to save or put something in the library. \
+                          The document exists only if you call this: saying it is saved without calling it saves nothing.",
+            parameters: json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "File name with extension, for example riemann.html or 周报.md."},
+                "content": {"type": "string", "description": "The whole document."}
+            }, "required": ["name", "content"]}),
             risk: Risk::Read,
             timeout: short,
         });
@@ -531,6 +543,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                         work.await.map_err(|e| e.to_string())
                     }
                 },
+                "write_document" => crate::library::save_document(self.home, s("name"), s("content")),
                 "memory_read" => crate::memory::read(self.home, s("name")),
                 "memory_write" => crate::memory::write(self.home, s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),
@@ -1079,7 +1092,7 @@ mod tests {
         cfg.agent.allowed_dirs.clear();
         let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-        assert_eq!(names, ["plan", "memory_read", "memory_write", "open", "schedule_add", "schedule_list", "schedule_cancel", "calendar_events", "calendar_add", "todo_list", "todo_add", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+        assert_eq!(names, ["plan", "write_document", "memory_read", "memory_write", "open", "schedule_add", "schedule_list", "schedule_cancel", "calendar_events", "calendar_add", "todo_list", "todo_add", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
         let can = tools.abilities();
         assert!(can.contains("cannot read or write any files") && can.contains("cannot run commands"), "能力说明跟着配置走");
         assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
