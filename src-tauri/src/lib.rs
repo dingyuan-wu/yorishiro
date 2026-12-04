@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -11,7 +12,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, llm, role};
+use yorishiro_core::{config, context, judge, llm, memory, role};
 
 struct App {
     dir: PathBuf,
@@ -21,6 +22,8 @@ struct App {
     cancel: Cancel,
     /// 等用户在确认卡片上回应的工具调用
     pending: Pending,
+    /// 正在概括旧对话。同一时间只跑一次，免得两轮对话概括同一批消息
+    consolidating: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -189,20 +192,28 @@ async fn send(
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
 
     // 锁只在同步段内持有，不跨 await
-    let (thread, messages) = {
+    let (thread, messages, job) = {
         let db = app.db.lock().map_err(err)?;
         let thread = db.main_thread(&role.slug).map_err(err)?;
         db.append(thread, "user", &text).map_err(err)?;
         let history = db.history(thread).map_err(err)?;
         // 第几轮：决定这次带哪几句台词做风格锚点
         let turn = history.iter().filter(|m| m.sender == "user").count();
-        let voice = context::anchors(&persona.voice, turn);
-        (thread, context::assemble(&role.prompt, &history, cfg.history_budget, &context::now_local(), &voice))
+        let extras = context::Extras {
+            now: &context::now_local(),
+            voice: &context::anchors(&persona.voice, turn),
+            // 长期记忆只带索引，内容由她需要时自己用工具打开
+            memory: Some(&memory::index(&app.dir)),
+            summary: &db.summary(thread).map_err(err)?.map(|s| s.1).unwrap_or_default(),
+        };
+        let messages = context::assemble(&role.prompt, &history, cfg.history_budget, &extras);
+        // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
+        (thread, messages, memory::job(&db, thread, &history, cfg.history_budget).map_err(err)?)
     };
 
     app.cancel.reset();
     let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
-    let tools = Tools::new(&cfg, &app.images, &ask);
+    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -240,9 +251,22 @@ async fn send(
     let (id, reply) = (message.id, message.content.clone());
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
 
-    // 回复已经交出去了，检查放到后台，不让用户等。有办事模型就用它判，通常比本地小模型判得准
+    // 回复已经交出去了，下面两件事放到后台，不让用户等。有办事模型就用它，通常比本地小模型稳
+    let helper = cfg.worker().unwrap_or_else(|| cfg.clone());
+    if let Some(job) = job.filter(|_| !app.consolidating.swap(true, Ordering::SeqCst)) {
+        let (handle, helper, name) = (handle.clone(), helper.clone(), role.name.clone());
+        tauri::async_runtime::spawn(async move {
+            // 概括失败就算了，这批消息下一轮还会再试
+            let summary = memory::summarize(&helper, &name, &job).await;
+            let app = handle.state::<App>();
+            if let (Ok(summary), Ok(db)) = (summary, app.db.lock()) {
+                let _ = memory::apply(&db, &job, &summary);
+            }
+            app.consolidating.store(false, Ordering::SeqCst);
+        });
+    }
     if cfg.judge {
-        let judge_cfg = cfg.worker().unwrap_or_else(|| cfg.clone());
+        let judge_cfg = helper;
         let limits = persona.limits;
         tauri::async_runtime::spawn(async move {
             // 判定失败（模型不通等）就当没发生，不打扰对话
@@ -295,6 +319,7 @@ pub fn run() {
             images,
             cancel: Cancel::default(),
             pending: Pending::default(),
+            consolidating: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             list_roles,

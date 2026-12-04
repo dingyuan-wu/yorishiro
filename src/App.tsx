@@ -8,7 +8,7 @@ const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "
 const POKES = ["……", "嗯？", "在。", "？"];
 
 const TOOL_NAMES: Record<string, string> = {
-  list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
+  memory_read: "翻记忆", memory_write: "记下来", list_dir: "列目录", read_file: "读文件", write_file: "写文件", open: "打开", run_shell: "执行命令", fetch_url: "抓网页", generate_image: "画图",
 };
 const toolName = (name: string) => TOOL_NAMES[name] ?? name;
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };

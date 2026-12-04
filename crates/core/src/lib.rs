@@ -7,6 +7,7 @@ pub mod db;
 pub mod image;
 pub mod judge;
 pub mod llm;
+pub mod memory;
 pub mod role;
 pub mod tool;
 

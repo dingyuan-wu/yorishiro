@@ -40,6 +40,14 @@ CREATE TABLE tool_call(
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX tool_call_message ON tool_call(message_id, id);
+", "
+-- 每条对话线一份滚动摘要：upto 及之前的消息已经概括进 content
+CREATE TABLE summary(
+  thread_id  INTEGER PRIMARY KEY REFERENCES thread(id),
+  upto       INTEGER NOT NULL,
+  content    TEXT    NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
 "];
 
 /// 一次工具调用的记录
@@ -135,6 +143,22 @@ impl Db {
         Ok(messages)
     }
 
+    /// 这条对话线的摘要：（概括到哪条消息为止，内容）。
+    pub fn summary(&self, thread: i64) -> Result<Option<(i64, String)>> {
+        let mut stmt = self.0.prepare("SELECT upto, content FROM summary WHERE thread_id = ?1")?;
+        let mut rows = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn set_summary(&self, thread: i64, upto: i64, content: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO summary(thread_id, upto, content) VALUES (?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET upto = ?2, content = ?3, updated_at = unixepoch()",
+            params![thread, upto, content],
+        )?;
+        Ok(())
+    }
+
     /// 把一轮里的工具调用挂到刚保存的那条回复上。
     pub fn add_tool_calls(&self, message: i64, calls: &[ToolRecord]) -> Result<()> {
         for c in calls {
@@ -161,6 +185,17 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_is_replaced() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        assert_eq!(db.summary(t).unwrap(), None);
+        db.set_summary(t, 4, "第一版").unwrap();
+        db.set_summary(t, 9, "第二版").unwrap();
+        assert_eq!(db.summary(t).unwrap(), Some((9, "第二版".into())));
+
+    }
 
     #[test]
     fn upgrades_existing_database() {

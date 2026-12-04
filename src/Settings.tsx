@@ -143,13 +143,17 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, ...rol
 
           {pane === "data" && (
             <section className="pane">
-              <header><h2 className="h">DATA</h2><p>对话、角色和配置都在本机，不上传。</p></header>
+              <header><h2 className="h">DATA</h2><p>对话、角色和配置都在本机。模型配在别处时，发给它的内容除外。</p></header>
               <Row
                 title="数据目录"
-                note={<span style={{ fontFamily: "var(--mono)" }}>config.toml · roles/ · yorishiro.db</span>}
+                note={<span style={{ fontFamily: "var(--mono)" }}>config.toml · roles/ · memory/ · yorishiro.db</span>}
               >
                 <button className="btn" onClick={() => api.openDataDir().catch(fail)}>在访达中显示</button>
               </Row>
+              <Row
+                title="长期记忆"
+                note={<>她记得的关于你的事，是数据目录下 <span style={{ fontFamily: "var(--mono)" }}>memory/</span> 里的 md 文件，所有角色共用。由她自己读写，你也可以直接打开改或者删</>}
+              />
             </section>
           )}
         </div>

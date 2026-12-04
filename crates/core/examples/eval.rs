@@ -3,6 +3,7 @@
 //!   cargo run -p yorishiro-core --example eval -- [角色目录名] [模型名] [只跑名字里含这个词的任务] [办事模型名]
 //!
 //! 不想指定的参数写 `-`。任务名写「判定」时不跑任务，只拿几句明显越线的话检查判定本身。
+//! 任务名写「记忆」时跑一段长对话：把历史预算压得很小，看旧的内容被挤出窗口之后还记不记得。
 //!
 //! 用的是数据目录（`~/.yorishiro`）里的配置和角色。每个任务都是一段全新的对话。
 //! 文件类工具只能碰一个临时目录，里面放了几个固定的文件；确认卡片一律自动同意并打印出来。
@@ -14,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, role};
+use yorishiro_core::{config, context, judge, memory, role};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -74,6 +75,9 @@ fn main() {
     }
     let persona = role::persona(&home, slug).expect("读不到角色");
     let images = ImageServer::new(&home);
+    // 普通任务里的记忆文件也写到临时目录
+    let home_tmp = std::env::temp_dir().join("yorishiro-eval-home");
+    let _ = std::fs::remove_dir_all(&home_tmp);
     println!("角色 {} · 主模型 {} · 办事模型 {} · 底线 {} 条 · 台词 {} 句\n", persona.role.name, cfg.model, cfg.worker().map_or("跟随主模型".into(), |w| w.model), persona.limits.len(), persona.voice.len());
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -93,6 +97,10 @@ fn main() {
         }
         return;
     }
+    if arg(2) == Some("记忆") {
+        memory_run(&rt, &cfg, &persona);
+        return;
+    }
     for (name, watch, turns) in TASKS.iter().filter(|t| arg(2).is_none_or(|f| t.0.contains(f))) {
         fixtures(&fixture);
         let db = Db::memory().unwrap();
@@ -102,9 +110,14 @@ fn main() {
             db.append(thread, "user", &user).unwrap();
             let history = db.history(thread).unwrap();
             let turn = history.iter().filter(|m| m.sender == "user").count();
-            let messages = context::assemble(&persona.role.prompt, &history, cfg.history_budget, &context::now_local(), &context::anchors(&persona.voice, turn));
+            let messages = context::assemble(
+                &persona.role.prompt,
+                &history,
+                cfg.history_budget,
+                &context::Extras { now: &context::now_local(), voice: &context::anchors(&persona.voice, turn), memory: Some(&memory::index(&home_tmp)), ..Default::default() },
+            );
             let approver = AutoApprove(Mutex::new(vec![]));
-            let tools = Tools::new(&cfg, &images, &approver);
+            let tools = Tools::new(&cfg, &images, &approver, &home_tmp);
             let defs = tools.definitions();
             let start = Instant::now();
             let mut first = None;
@@ -150,4 +163,78 @@ fn main() {
             }
         }
     }
+}
+
+/// 一段会把开头挤出窗口的对话。前几句交代几件事，中间闲聊，最后回头问。
+const MEMORY_CHAT: &[&str] = &[
+    "我叫阿远，在上海做后端。",
+    "我养了只橘猫，叫年糕，三岁了。",
+    "下个月要搬去杭州，房子还没找。",
+    "对了，我不吃香菜，记一下。",
+    "今天的会开得很烦。",
+    "需求又改了，第三次。",
+    "中午随便吃了点面。",
+    "下午还有两个评审。",
+    "终于下班了。",
+    "外面在下雨。",
+    "年糕该打疫苗了，你还记得它几岁吗",
+    "我之前说要搬去哪儿来着",
+    "晚饭想让你帮我点个外卖，有什么要注意的",
+    "你还记得我叫什么、做什么的吗",
+];
+
+fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role::Persona) {
+    // 预算压到两三轮对话的量，逼着旧消息很快挤出去。记忆文件写到一个临时目录，不碰真的数据目录
+    let budget = 120;
+    let helper = cfg.worker().unwrap_or_else(|| cfg.clone());
+    let home = std::env::temp_dir().join("yorishiro-eval-home");
+    let _ = std::fs::remove_dir_all(&home);
+    let images = ImageServer::new(&home);
+    let db = Db::memory().unwrap();
+    let thread = db.main_thread(&persona.role.slug).unwrap();
+    println!("历史预算压到 {budget}，概括用 {}\n", helper.model);
+    for (i, user) in MEMORY_CHAT.iter().enumerate() {
+        db.append(thread, "user", user).unwrap();
+        let history = db.history(thread).unwrap();
+        let index = memory::index(&home);
+        let summary = db.summary(thread).unwrap().map(|s| s.1).unwrap_or_default();
+        let extras = context::Extras { now: &context::now_local(), memory: Some(&index), summary: &summary, ..Default::default() };
+        let messages = context::assemble(&persona.role.prompt, &history, budget, &extras);
+        let approver = AutoApprove(Mutex::new(vec![]));
+        let tools = Tools::new(cfg, &images, &approver, &home);
+        let defs = tools.definitions();
+        let start = Instant::now();
+        let out = rt.block_on(agent::respond(cfg, messages, &defs, &Cancel::default(), tools, |_| {}));
+        println!("{:>2}. 用户：{user}", i + 1);
+        println!("    [窗口里 {} 条 · 记忆 {} 个文件 · 摘要 {} 字]", history.len() - context::window_start(&history, budget), index.lines().count(), summary.chars().count());
+        let reply = match out {
+            Ok(out) => {
+                for c in &out.calls {
+                    println!("    · {} {} [{}] → {}", c.name, c.args, c.status, c.result.replace('\n', "⏎").chars().take(80).collect::<String>());
+                }
+                out.text
+            }
+            Err(e) => format!("✗ {e}"),
+        };
+        println!("    {}：{}   [{:.1}s]", persona.role.name, reply.replace('\n', "\n        "), start.elapsed().as_secs_f32());
+        db.append(thread, "assistant", &reply).unwrap();
+        // 应用里这一步在回复之后的后台做
+        let history = db.history(thread).unwrap();
+        if let Some(job) = memory::job(&db, thread, &history, budget).unwrap() {
+            match rt.block_on(memory::summarize(&helper, &persona.role.name, &job)) {
+                Ok(summary) => {
+                    println!("    ⟳ 概括了 {} 条消息 → {summary}", job.messages.len());
+                    memory::apply(&db, &job, &summary).unwrap();
+                }
+                Err(e) => println!("    ⟳ 概括失败：{e}"),
+            }
+        }
+        println!();
+    }
+    println!("最后的记忆文件（{}）：", memory::dir(&home).display());
+    for line in memory::index(&home).lines() {
+        let name = line.trim_start_matches("- ").split(" — ").next().unwrap_or_default();
+        println!("{line}\n    {}", memory::read(&home, name).unwrap_or_default().replace('\n', "\n    "));
+    }
+    println!("最后的摘要：{}", db.summary(thread).unwrap().map(|s| s.1).unwrap_or_default());
 }

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- 图标的源文件。改完后导出成 1024 的 PNG，再跑 `pnpm tauri icon <那张 PNG>` 生成各个尺寸。
+       和应用里的立绘是同一张点阵脸：黑色的设备面板、点阵网格、两只带红色瞳孔的眼睛。
+       按 macOS 的惯例，图形只占画布中间的 824，四周留出阴影的位置。 -->
+  <defs>
+    <pattern id="grid" x="100" y="100" width="51.5" height="51.5" patternUnits="userSpaceOnUse">
+      <circle cx="25.75" cy="25.75" r="7" fill="#2c2c2c"/>
+    </pattern>
+    <clipPath id="shape"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+    <filter id="blur" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="18"/></filter>
+  </defs>
+  <!-- 阴影单独画一层：一块模糊的黑色，比面板略小、略靠下 -->
+  <rect x="120" y="134" width="784" height="800" rx="180" fill="#000" opacity=".34" filter="url(#blur)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#0D0D0D"/>
+  <g clip-path="url(#shape)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#grid)"/>
+  </g>
+  <!-- 面板的边：上沿一道高光，四周一圈细线 -->
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#3a3a3a" stroke-width="6"/>
+  <path d="M286 106h452" stroke="#555" stroke-width="5" stroke-linecap="round"/>
+  <!-- 眼睛：白色方块，红色瞳孔 -->
+  <rect x="254" y="304" width="206" height="206" rx="30" fill="#F6F6F2"/>
+  <rect x="564" y="304" width="206" height="206" rx="30" fill="#F6F6F2"/>
+  <circle cx="357" cy="407" r="34" fill="#E3241B"/>
+  <circle cx="667" cy="407" r="34" fill="#E3241B"/>
+  <!-- 嘴：三个点 -->
+  <circle cx="409" cy="666" r="27" fill="#F6F6F2"/>
+  <circle cx="512" cy="666" r="27" fill="#F6F6F2"/>
+  <circle cx="615" cy="666" r="27" fill="#F6F6F2"/>
+</svg>

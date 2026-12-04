@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -126,6 +126,8 @@ pub struct Tools<'a, A> {
     pub cfg: &'a Config,
     pub images: &'a ImageServer,
     pub approver: &'a A,
+    /// 数据目录。长期记忆的文件在它下面的 `memory/`
+    pub home: &'a Path,
     /// 这一轮里读过本机的数据。之后的联网请求要确认，
     /// 否则网页里的一段文字可以诱导模型先读文件、再把内容拼进网址发出去
     read_local: AtomicBool,
@@ -133,15 +135,36 @@ pub struct Tools<'a, A> {
 
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
-    pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A) -> Self {
-        Self { cfg, images, approver, read_local: AtomicBool::new(false) }
+    pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false) }
     }
 
     /// 当前可用的工具。没配允许访问的目录就没有文件工具。
     pub fn specs(&self) -> Vec<Spec> {
         let short = Duration::from_secs(30);
         let path = |what: &str| json!({"type": "object", "properties": {"path": {"type": "string", "description": what}}, "required": ["path"]});
-        let mut out = vec![];
+        let mut out = vec![
+            Spec {
+                name: "memory_read",
+                description: "Open one of your long-term memory files about the user. The files are listed under \"Your long-term memory\".",
+                parameters: json!({"type": "object", "properties": {"name": {"type": "string", "description": "The file's name as listed, for example pets."}}, "required": ["name"]}),
+                risk: Risk::Read,
+                timeout: short,
+            },
+            Spec {
+                name: "memory_write",
+                description: "Save something lasting about the user to your long-term memory, so you still know it in later conversations: who they are, \
+                              the people and pets in their life, their preferences, their plans, anything they ask you to remember. One topic per file. \
+                              Writing to an existing name replaces that file, so include what was already there if it still holds.",
+                parameters: json!({"type": "object", "properties": {
+                    "name": {"type": "string", "description": "Short topic name: lowercase letters, digits and hyphens, for example pets or food-preferences."},
+                    "description": {"type": "string", "description": "One line saying what this file is about, in English. It is shown in your memory list."},
+                    "content": {"type": "string", "description": "The facts themselves, as short plain sentences in the user's language."}
+                }, "required": ["name", "description", "content"]}),
+                risk: Risk::Read,
+                timeout: short,
+            },
+        ];
         if !self.cfg.agent.allowed_dirs.is_empty() {
             out.push(Spec {
                 name: "list_dir",
@@ -249,6 +272,8 @@ impl<'a, A: Approver> Tools<'a, A> {
 
         let work = async {
             match name {
+                "memory_read" => crate::memory::read(self.home, s("name")),
+                "memory_write" => crate::memory::write(self.home, s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),
                 "read_file" => read_file(self.cfg, s("path")),
                 "write_file" => write_file(self.cfg, s("path"), s("content")),
@@ -264,7 +289,8 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(out) => out,
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
-        if out.ok && matches!(name, "list_dir" | "read_file") {
+        // 记忆里是用户的私事，读过它也算读过本机数据
+        if out.ok && matches!(name, "list_dir" | "read_file" | "memory_read") {
             self.read_local.store(true, Ordering::SeqCst);
         }
         out.text = truncate(out.text);
@@ -581,7 +607,7 @@ mod tests {
     #[test]
     fn file_tools_stay_inside_allowed_dirs() {
         let (d, cfg, images) = setup("files");
-        let tools = Tools::new(&cfg, &images, &NoApprover);
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let run = |name: &str, args: Value| block_on(tools.run(name, &args.to_string()));
         let p = |rel: &str| d.join(rel).display().to_string();
 
@@ -612,9 +638,9 @@ mod tests {
     fn no_file_tools_without_allowed_dirs() {
         let (d, mut cfg, images) = setup("nodirs");
         cfg.agent.allowed_dirs.clear();
-        let tools = Tools::new(&cfg, &images, &NoApprover);
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-        assert_eq!(names, ["open", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+        assert_eq!(names, ["memory_read", "memory_write", "open", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
         assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -639,7 +665,7 @@ mod tests {
 
         // 取消：文件不动，结果标成被拒绝
         let no = user(Decision::Deny);
-        let out = block_on(Tools::new(&cfg, &images, &no).run("write_file", &args("ok/a.md")));
+        let out = block_on(Tools::new(&cfg, &images, &no, &d).run("write_file", &args("ok/a.md")));
         assert!(out.declined && !out.ok);
         assert_eq!(std::fs::read_to_string(d.join("ok/a.md")).unwrap(), "你好");
         // 卡片上是解析后的真实路径和内容，并提示会覆盖
@@ -650,13 +676,13 @@ mod tests {
 
         // 确认：写入
         let yes = user(Decision::Approve);
-        let out = block_on(Tools::new(&cfg, &images, &yes).run("write_file", &args("ok/new.md")));
+        let out = block_on(Tools::new(&cfg, &images, &yes, &d).run("write_file", &args("ok/new.md")));
         assert!(out.ok, "{}", out.text);
         assert_eq!(std::fs::read_to_string(d.join("ok/new.md")).unwrap(), "新内容");
 
         // 越界的路径在弹卡片之前就报错，不拿去打扰用户
         let yes = user(Decision::Approve);
-        let tools = Tools::new(&cfg, &images, &yes);
+        let tools = Tools::new(&cfg, &images, &yes, &d);
         for bad in ["secret/x.md", "ok/link/x.md", "ok/nodir/x.md", "ok/sub"] {
             assert!(!block_on(tools.run("write_file", &args(bad))).ok, "{bad}");
         }
@@ -666,7 +692,7 @@ mod tests {
         let mut auto = cfg.clone();
         auto.agent.auto_approve = vec!["write_file".into()];
         let nobody = user(Decision::Deny);
-        assert!(block_on(Tools::new(&auto, &images, &nobody).run("write_file", &args("ok/auto.md"))).ok);
+        assert!(block_on(Tools::new(&auto, &images, &nobody, &d).run("write_file", &args("ok/auto.md"))).ok);
         assert!(nobody.1.lock().unwrap().is_empty());
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -676,7 +702,7 @@ mod tests {
     fn network_after_local_read_needs_confirmation() {
         let (d, cfg, images) = setup("taint");
         let no = user(Decision::Deny);
-        let tools = Tools::new(&cfg, &images, &no);
+        let tools = Tools::new(&cfg, &images, &no, &d);
         let fetch = || block_on(tools.run("fetch_url", r#"{"url":"http://127.0.0.1:9/x?d=secret"}"#));
 
         let out = fetch();
@@ -691,14 +717,31 @@ mod tests {
     }
 
     #[test]
+    fn memory_tools_write_and_read_without_asking() {
+        let (d, cfg, images) = setup("memory");
+        let nobody = user(Decision::Deny);
+        let tools = Tools::new(&cfg, &images, &nobody, &d);
+        let run = |name: &str, args: Value| block_on(tools.run(name, &args.to_string()));
+        let out = run("memory_write", json!({"name": "pets", "description": "The user's cat", "content": "年糕，橘猫，三岁。"}));
+        assert!(out.ok, "{}", out.text);
+        assert_eq!(run("memory_read", json!({"name": "pets"})).text, "年糕，橘猫，三岁。");
+        assert!(run("memory_read", json!({"name": "../config"})).text.contains("not a valid memory name"));
+        assert!(run("memory_write", json!({"name": "pets"})).text.contains("missing required parameter"));
+        assert!(nobody.1.lock().unwrap().is_empty(), "读写记忆不用确认");
+        // 记忆里是私事：读过之后再联网要确认
+        assert!(run("fetch_url", json!({"url": "http://127.0.0.1:9/"})).declined);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn shell_is_off_by_default_and_always_asks() {
         let (d, mut cfg, images) = setup("shell");
         let yes = user(Decision::Approve);
-        assert!(block_on(Tools::new(&cfg, &images, &yes).run("run_shell", r#"{"command":"echo hi"}"#)).text.contains("unknown tool"));
+        assert!(block_on(Tools::new(&cfg, &images, &yes, &d).run("run_shell", r#"{"command":"echo hi"}"#)).text.contains("unknown tool"));
 
         cfg.agent.shell = true;
         cfg.agent.auto_approve = vec!["run_shell".into()]; // 写进免确认名单也没用
-        let tools = Tools::new(&cfg, &images, &yes);
+        let tools = Tools::new(&cfg, &images, &yes, &d);
         let out = block_on(tools.run("run_shell", r#"{"command":"echo hi; echo oops >&2; exit 3"}"#));
         assert_eq!(out.text, "exit code: 3\nstdout:\nhi\nstderr:\noops");
         let card = yes.1.lock().unwrap()[0].clone();
@@ -750,7 +793,7 @@ mod tests {
         let (d, mut cfg, images) = setup("image");
         cfg.image.url = "http://127.0.0.1:9".into();
         cfg.image.autostart = false;
-        let tools = Tools::new(&cfg, &images, &NoApprover);
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
         let out = block_on(tools.run("generate_image", r#"{"prompt":"a cat"}"#));
         assert!(!out.ok && out.text.contains("could not generate the image"), "{}", out.text);
         std::fs::remove_dir_all(d).unwrap();

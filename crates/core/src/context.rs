@@ -92,34 +92,80 @@ pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
     (0..ANCHORS.min(voice.len())).map(|i| voice[(turn * ANCHORS + i) % voice.len()].as_str()).collect()
 }
 
-/// `budget` 只约束历史原文；从最新往回取，取到超预算为止。最新一条总是保留。
-/// `now`（当前时间）和 `voice`（风格锚点）合成最后一条 system 消息：
-/// 放在末尾离模型下一句最近，也不破坏前面内容的前缀缓存。两者都空就不加。
-// ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
-pub fn assemble(persona: &str, history: &[Message], budget: usize, now: &str, voice: &[&str]) -> Vec<ChatMessage> {
-    let mut used = 0;
-    let mut recent: Vec<ChatMessage> = history
-        .iter()
-        .rev()
-        .filter(|m| m.in_context)
-        .take_while(|m| {
-            let fits = used == 0 || used + estimate_tokens(&m.content) <= budget;
-            used += estimate_tokens(&m.content);
-            fits
-        })
-        // 只带角色说的话：之前轮次的工具调用和结果不再发给模型
-        .map(|m| ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone()))
-        .collect();
-    recent.reverse();
+/// 人设和历史之外，拼进上下文的其余内容。都可以为空。
+#[derive(Default)]
+pub struct Extras<'a> {
+    /// 当前时间
+    pub now: &'a str,
+    /// 风格锚点
+    pub voice: &'a [&'a str],
+    /// 长期记忆的索引：每个记忆文件一行。`None` 表示这一轮没有记忆功能（不提它）
+    pub memory: Option<&'a str>,
+    /// 已经挤出窗口的那部分对话的摘要
+    pub summary: &'a str,
+}
 
-    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
-    out.extend(recent);
-    let mut note = vec![];
-    if !now.is_empty() {
-        note.push(format!("(Current local time: {now})"));
+/// 历史窗口从第几条开始。`budget` 只约束历史原文：从最新往回取，取到超预算为止，最新一条总是保留。
+/// 窗口之前的消息不再原样发给模型，由摘要和检索来补。
+pub fn window_start(history: &[Message], budget: usize) -> usize {
+    let (mut used, mut start) = (0, history.len());
+    for (i, m) in history.iter().enumerate().rev().filter(|(_, m)| m.in_context) {
+        let cost = estimate_tokens(&m.content);
+        if used > 0 && used + cost > budget {
+            break;
+        }
+        used += cost;
+        start = i;
     }
-    if !voice.is_empty() {
-        let lines: Vec<_> = voice.iter().map(|l| format!("「{l}」")).collect();
+    start
+}
+
+/// 拼出发给模型的消息。顺序是有意的：
+///
+/// 1. 人设 + 平台规则：固定不变，放最前，服务端的前缀缓存能一直命中
+/// 2. 长期记忆的索引 + 对话摘要：很少变，紧跟其后
+/// 3. 窗口内的历史原文
+/// 4. 末尾的附注：当前时间、风格锚点。每轮都变，放最后才不会让前面的缓存失效，
+///    离模型要说的下一句也最近
+// ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
+pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -> Vec<ChatMessage> {
+    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
+
+    let mut memory = vec![];
+    match x.memory {
+        Some("") => memory.push(
+            "(Your long-term memory about the user is empty. When the user tells you something lasting about themselves, \
+             or asks you to remember something, save it with memory_write.)"
+                .to_string(),
+        ),
+        Some(index) => memory.push(format!(
+            "(Your long-term memory about the user. Each line is a file you can open with memory_read. \
+             Open the ones whose description fits what the user is talking about, before you answer:\n{index}\n\
+             When the user tells you something lasting about themselves, or asks you to remember something, save it with memory_write.)"
+        )),
+        None => {}
+    }
+    if !x.summary.trim().is_empty() {
+        memory.push(format!("(Earlier in this conversation, summarised:\n{})", x.summary.trim()));
+    }
+    if !memory.is_empty() {
+        out.push(ChatMessage::new("system", memory.join("\n\n")));
+    }
+
+    // 只带角色说的话：之前轮次的工具调用和结果不再发给模型
+    out.extend(
+        history[window_start(history, budget)..]
+            .iter()
+            .filter(|m| m.in_context)
+            .map(|m| ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone())),
+    );
+
+    let mut note = vec![];
+    if !x.now.is_empty() {
+        note.push(format!("(Current local time: {})", x.now));
+    }
+    if !x.voice.is_empty() {
+        let lines: Vec<_> = x.voice.iter().map(|l| format!("「{l}」")).collect();
         note.push(format!(
             "(A reminder of how you sound, in case the conversation has pulled you away from it. Samples of your tone: {}. \
              They have nothing to do with the current topic: never reuse their words or content. Only match their length and tone.)",
@@ -157,12 +203,32 @@ mod tests {
         assert!(anchors(&[], 9).is_empty());
 
         let h = vec![msg(1, "user", "在吗", true)];
-        let out = assemble("p", &h, 100, "T", &anchors(&voice, 9));
+        let out = assemble("p", &h, 100, &Extras { now: "T", voice: &anchors(&voice, 9), ..Default::default() });
         assert_eq!(out.len(), 3, "时间和锚点合成一条");
         let last = &out[2].content;
         assert!(last.starts_with("(Current local time: T)\n(A reminder") && last.contains("「句0」 「句1」"));
         assert!(last.contains("never reuse their words"));
-        assert_eq!(assemble("p", &h, 100, "", &[]).len(), 2, "都没有就不加");
+        assert_eq!(assemble("p", &h, 100, &Extras::default()).len(), 2, "都没有就不加");
+    }
+
+    #[test]
+    fn memory_index_and_summary_go_right_after_persona() {
+        let h = vec![msg(1, "user", "很久以前说的话很长很长", true), msg(2, "assistant", "旧回复", false), msg(3, "user", "新的", true)];
+        assert_eq!(window_start(&h, 2), 2, "预算只够最新一条");
+        assert_eq!(window_start(&h, 100), 0);
+        assert_eq!(window_start(&[], 100), 0);
+
+        let x = Extras { now: "T", memory: Some("- pets — the user's cat"), summary: "聊过搬家的事。\n", ..Default::default() };
+        let out = assemble("p", &h, 2, &x);
+        let roles: Vec<_> = out.iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["system", "system", "user", "system"]);
+        assert!(out[1].content.contains("- pets — the user's cat") && out[1].content.contains("memory_read"));
+        assert!(out[1].content.contains("聊过搬家的事。"));
+        assert_eq!(out[2].content, "新的");
+        // 记忆是空的：也要告诉模型可以记；没有记忆功能：一个字不提
+        let empty = assemble("p", &h, 2, &Extras { memory: Some(""), ..Default::default() });
+        assert!(empty[1].content.contains("is empty") && empty[1].content.contains("memory_write"));
+        assert_eq!(assemble("p", &h, 2, &Extras::default()).len(), 2);
     }
 
     #[test]
@@ -191,7 +257,7 @@ mod tests {
             msg(3, "user", "六七八", true),
             msg(4, "assistant", "九十", true),
         ];
-        let out = assemble("你是测试角色\n", &h, 5, "", &[]);
+        let out = assemble("你是测试角色\n", &h, 5, &Extras::default());
         assert_eq!(out[0].role, "system");
         assert!(out[0].content.starts_with("你是测试角色\n\n## Platform rules"));
         let texts: Vec<_> = out[1..].iter().map(|m| m.content.as_str()).collect();
@@ -203,13 +269,13 @@ mod tests {
     #[test]
     fn latest_message_survives_even_over_budget() {
         let h = vec![msg(1, "user", "很长很长的一条消息", true)];
-        assert_eq!(assemble("p", &h, 1, "", &[]).len(), 2);
+        assert_eq!(assemble("p", &h, 1, &Extras::default()).len(), 2);
     }
 
     #[test]
     fn time_goes_last() {
         let h = vec![msg(1, "user", "几点了", true)];
-        let out = assemble("p", &h, 100, "2026-12-03 21:30 Thu", &[]);
+        let out = assemble("p", &h, 100, &Extras { now: "2026-12-03 21:30 Thu", ..Default::default() });
         assert_eq!(out.len(), 3);
         assert_eq!(out[2].role, "system");
         assert!(out[2].content.contains("21:30"));
