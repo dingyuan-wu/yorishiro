@@ -121,6 +121,28 @@ export default function App() {
   const canThink = models.some((m) => m.name === model && m.thinking);
   busyRef.current = busy;
   const current = roles.find((r) => r.slug === slug);
+  // 这个角色选的皮肤，记在本地；换角色时读它自己的那一份
+  const [skin, setSkinState] = useState("");
+  useEffect(() => setSkinState((slug && localStorage.getItem(`yori.skin.${slug}`)) || ""), [slug]);
+  const setSkin = (id: string) => {
+    if (slug) localStorage.setItem(`yori.skin.${slug}`, id);
+    setSkinState(id);
+  };
+  // 关掉设置时重新读一遍：可能刚在角色编辑器里换过图
+  const { sprites, skins, background } = useSprites(slug, skin, settings);
+  // 会话列表折叠成只剩头像的一窄条，记在本地
+  const [rail, setRailState] = useState(() => localStorage.getItem("yori.roster") === "rail");
+  const setRail = (on: boolean) => {
+    localStorage.setItem("yori.roster", on ? "rail" : "full");
+    setRailState(on);
+  };
+  // 会话列表：每个角色的头像和最后一条消息。发完一轮、关掉设置后各刷新一次
+  const avatars = useAvatars(roles, settings);
+  const [previews, setPreviews] = useState<Record<string, Preview>>({});
+  useEffect(() => {
+    if (busy) return;
+    api.previews().then((list) => setPreviews(Object.fromEntries(list.map((p) => [p.role, p])))).catch(() => {});
+  }, [roles, busy, settings]);
 
   /** 同名的定时器只留最后一个 */
   const later = (name: string, ms: number, fn: () => void) => {
@@ -445,7 +467,43 @@ export default function App() {
 
   return (
     <>
-      <div id="stage" ref={stage} data-portrait={prefs.portrait ? "on" : "off"} data-mood={mood}>
+      <div id="stage" ref={stage} data-portrait={prefs.portrait ? "on" : "off"} data-roster={rail ? "rail" : "full"} data-mood={mood}>
+        <nav className="roster" aria-label="对话">
+          <header>
+            <b>对话</b>
+            <button className="gear still" aria-expanded={!rail} aria-label={rail ? "展开对话列表" : "折叠对话列表"} title={rail ? "展开对话列表" : "折叠对话列表"} onClick={() => setRail(!rail)}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" />
+              </svg>
+            </button>
+            <button className="gear still" aria-label="新开一个对话窗口" title="新开一个对话窗口（⌘N）" onClick={newWindow}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+          </header>
+          <ul>
+            {roles.map((r) => {
+              const on = r.slug === slug;
+              // 当前角色用界面上的消息，比后端的预览新
+              const last = on && messages.length ? messages[messages.length - 1] : previews[r.slug];
+              const text = on && busy ? "正在输入…" : last ? (last.content.replace(/\s+/g, " ").trim() || "[图片]") : r.description;
+              return (
+                <li key={r.slug}>
+                  <button aria-current={on ? "true" : undefined} title={rail ? r.name : undefined} onClick={() => setSlug(r.slug)}>
+                    <span className="av">{avatars[r.slug] ? <img src={avatars[r.slug]} alt="" /> : r.name.slice(0, 1)}</span>
+                    <span className="who">
+                      <b>{r.name}</b>
+                      {last && <time>{stamp(last.created_at)}</time>}
+                      <small>{text}</small>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </nav>
+
         <aside className="device" aria-label="角色">
           <div className="device-in">
             <div className="tag">
@@ -471,12 +529,19 @@ export default function App() {
               toast={flash}
             />
             <div className="persona" hidden={library}>
-            <div className="slab">
+            <div className={sprites.idle ? "slab art" : "slab"} style={background ? ({ "--art-bg": background } as CSSProperties) : undefined}>
               <button id="portrait" ref={portrait} aria-label={`戳一下${current?.name ?? ""}`} onClick={poke}>
-                <Face />
+                {sprites.idle ? <Sprite sprites={sprites} mood={mood} /> : <Face />}
               </button>
               <div id="bubble" role="status" className={bubble.on ? "on" : ""}>{bubble.text}</div>
             </div>
+            {skins.length > 1 && (
+              <div className="skins" role="radiogroup" aria-label="皮肤">
+                {skins.map((s) => (
+                  <button key={s.id} role="radio" aria-checked={s.id === skin} onClick={() => setSkin(s.id)}>{s.name}</button>
+                ))}
+              </div>
+            )}
 
             {/* 点阵字体只有拉丁字母，大字用目录名；名字太长就缩小 */}
             <h2 className="name" style={{ fontSize: Math.min(92, 560 / Math.max(1, title.length)) }}>
@@ -552,7 +617,7 @@ export default function App() {
               </svg>
               <span>{prefs.portrait ? "收起侧栏" : "展开侧栏"}</span>
             </button>
-            <button className="gear" aria-label="新开一个对话窗口" title="新开一个对话窗口（⌘N）" onClick={newWindow}>
+            <button className="gear still new" aria-label="新开一个对话窗口" title="新开一个对话窗口（⌘N）" onClick={newWindow}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
                 <path d="M12 5v14M5 12h14" />
               </svg>
@@ -857,6 +922,131 @@ function ToolImage({ path, onZoom }: { path: string; onZoom: (path: string) => v
 function Zoom({ path, onClose }: { path: string; onClose: () => void }) {
   const url = useImage(path);
   return <div className="zoom" role="dialog" aria-label="图片" onClick={onClose}>{url && <img src={url} alt="生成的图片" />}</div>;
+}
+
+const SPRITES = ["idle", "blink", "think", "poke", "pleased", "listen", "talk"] as const;
+type Sprites = Partial<Record<(typeof SPRITES)[number], string>>;
+
+interface Skin {
+  /** 默认皮肤是空串，其余是 `skins/` 下的目录名 */
+  id: string;
+  name: string;
+}
+
+/**
+ * 角色的立绘。`sprites/` 是默认皮肤，`skins/<目录名>/` 是其余的皮肤，里面的文件名相同：
+ * 按状态命名的图，外加可选的 `skin.json`（`{ "name": 显示的名字, "background": 面板背景的 CSS }`）。
+ * 选中的皮肤没有 `idle.png` 时用默认皮肤；默认皮肤也没有就拿 `avatar.png` 当平静那张；都没有时界面显示点阵脸。
+ */
+function useSprites(slug: string | undefined, skin: string, refresh: unknown): { sprites: Sprites; skins: Skin[]; background?: string } {
+  const empty = { sprites: {}, skins: [] };
+  const [state, setState] = useState<{ sprites: Sprites; skins: Skin[]; background?: string }>(empty);
+  useEffect(() => {
+    if (!slug) return setState(empty);
+    let live = true;
+    const urls: string[] = [];
+    (async () => {
+      const files = await api.roleFiles(slug);
+      const dirOf = (id: string) => (id ? `skins/${id}/` : "sprites/");
+      const ids = ["", ...new Set(files.map((f) => /^skins\/([^/]+)\/idle\.png$/.exec(f)?.[1]).filter((id): id is string => !!id))].filter((id) => files.includes(`${dirOf(id)}idle.png`));
+      const meta = async (id: string): Promise<{ name?: string; background?: string }> => {
+        if (!files.includes(`${dirOf(id)}skin.json`)) return {};
+        try {
+          return JSON.parse(new TextDecoder().decode(await api.readRoleFile(slug, `${dirOf(id)}skin.json`)));
+        } catch {
+          return {};
+        }
+      };
+      const metas = await Promise.all(ids.map(meta));
+      const skins = ids.map((id, i) => ({ id, name: metas[i].name || id || "默认" }));
+      const at = Math.max(0, ids.indexOf(skin));
+      const dir = dirOf(ids[at] ?? "");
+      const named = SPRITES.filter((n) => files.includes(`${dir}${n}.png`)).map((n) => [n, `${dir}${n}.png`] as const);
+      const list = ids.length ? named : files.includes("avatar.png") ? [["idle", "avatar.png"] as const] : [];
+      const sprites: Sprites = {};
+      for (const [name, path] of list) {
+        const url = URL.createObjectURL(new Blob([await api.readRoleFile(slug, path)], { type: "image/png" }));
+        urls.push(url);
+        sprites[name] = url;
+      }
+      if (live) setState({ sprites, skins, background: metas[at]?.background });
+      else urls.forEach((u) => URL.revokeObjectURL(u));
+    })().catch(() => live && setState(empty));
+    return () => {
+      live = false;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [slug, skin, refresh]);
+  return state;
+}
+
+type Preview = Awaited<ReturnType<typeof api.previews>>[number];
+
+/** 会话列表里的时间：今天的显示几点几分，更早的显示几月几日 */
+const stamp = (unix: number) => {
+  const d = new Date(unix * 1000);
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) : `${d.getMonth() + 1}月${d.getDate()}日`;
+};
+
+/** 每个角色的头像：有 `avatar.png` 的才有，其余的在列表里显示名字的第一个字 */
+function useAvatars(roles: Role[], refresh: unknown): Record<string, string> {
+  const [avatars, setAvatars] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let live = true;
+    const urls: string[] = [];
+    (async () => {
+      const out: Record<string, string> = {};
+      for (const r of roles) {
+        if (!(await api.roleFiles(r.slug)).includes("avatar.png")) continue;
+        const url = URL.createObjectURL(new Blob([await api.readRoleFile(r.slug, "avatar.png")], { type: "image/png" }));
+        urls.push(url);
+        out[r.slug] = url;
+      }
+      if (live) setAvatars(out);
+      else urls.forEach((u) => URL.revokeObjectURL(u));
+    })().catch(() => {});
+    return () => {
+      live = false;
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [roles, refresh]);
+  return avatars;
+}
+
+/**
+ * 静态图立绘：每个状态一张图叠在一起，只显示当前那张，换状态时淡入淡出。
+ * 整张图的浮动、摇摆由 #stage 上的 data-mood 通过 CSS 决定。这个状态没有图时用平静那张。
+ */
+function Sprite({ sprites, mood }: { sprites: Sprites; mood: Mood }) {
+  const shown = sprites[mood] ? mood : "idle";
+  const [blink, setBlink] = useState(false);
+  // 眨眼：只在显示平静那张时，隔几秒把闭眼图叠上去一下
+  useEffect(() => {
+    if (shown !== "idle" || !sprites.blink) return;
+    let timer = 0;
+    const wait = () => {
+      timer = window.setTimeout(() => {
+        setBlink(true);
+        timer = window.setTimeout(() => {
+          setBlink(false);
+          wait();
+        }, 140);
+      }, 2600 + Math.random() * 3400);
+    };
+    wait();
+    return () => {
+      clearTimeout(timer);
+      setBlink(false);
+    };
+  }, [shown, sprites.blink]);
+  return (
+    <div className="sprite">
+      <div className="sprite-in">
+        {(Object.keys(MOODS) as Mood[]).map((m) => sprites[m] && <img key={m} src={sprites[m]} className={m === shown ? "on" : ""} alt="" draggable={false} />)}
+        {sprites.blink && <img src={sprites.blink} className={blink ? "blink on" : "blink"} alt="" draggable={false} />}
+      </div>
+    </div>
+  );
 }
 
 /** 点阵脸。显示哪组眼睛和嘴由 #stage 上的 data-mood 通过 CSS 决定。 */

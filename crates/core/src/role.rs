@@ -74,15 +74,32 @@ pub fn persona(dir: &Path, slug: &str) -> Result<Persona> {
     Ok(Persona { limits: parse_limits(&read("character_bible.md")), voice: parse_voice(&read("voice_samples.jsonl")), role })
 }
 
-/// 把一张 PNG 存成角色的立绘。
-pub fn set_avatar(dir: &Path, slug: &str, png: &[u8]) -> Result<()> {
+/// 立绘能存成的文件：编辑器缩略图用的 `avatar.png`，和对话界面按状态切换的那几张。
+pub const AVATAR_FILES: [&str; 8] = [
+    "avatar.png",
+    "sprites/idle.png",
+    "sprites/blink.png",
+    "sprites/think.png",
+    "sprites/poke.png",
+    "sprites/pleased.png",
+    "sprites/listen.png",
+    "sprites/talk.png",
+];
+
+/// 把一张 PNG 存成角色的立绘。`file` 只能是 [`AVATAR_FILES`] 里的一个。
+pub fn set_avatar(dir: &Path, slug: &str, file: &str, png: &[u8]) -> Result<()> {
+    if !AVATAR_FILES.contains(&file) {
+        return Err(Error::Msg(format!("不是立绘的文件名：{file}")));
+    }
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(Error::Msg("立绘要用 PNG 图片".into()));
     }
     if png.len() > MAX_AVATAR_BYTES {
         return Err(Error::Msg("图片太大，上限 10 MB".into()));
     }
-    Ok(std::fs::write(resolve(dir, slug, "avatar.png")?, png)?)
+    let target = resolve(dir, slug, file)?;
+    std::fs::create_dir_all(target.parent().unwrap())?;
+    Ok(std::fs::write(target, png)?)
 }
 
 const DEFAULT_SLUG: &str = "yori";
@@ -277,9 +294,13 @@ mod tests {
         let p = persona(&d, "yori").unwrap();
         assert_eq!((p.limits.len(), p.voice.len()), (5, 2));
 
-        assert!(set_avatar(&d, "yori", b"GIF89a").is_err());
-        assert!(set_avatar(&d, "../yori", b"\x89PNG\r\n\x1a\nxx").is_err());
-        set_avatar(&d, "yori", b"\x89PNG\r\n\x1a\nxx").unwrap();
+        let png = b"\x89PNG\r\n\x1a\nxx";
+        assert!(set_avatar(&d, "yori", "avatar.png", b"GIF89a").is_err());
+        assert!(set_avatar(&d, "../yori", "avatar.png", png).is_err());
+        assert!(set_avatar(&d, "yori", "prompt.md", png).is_err(), "只能写立绘的那几个文件名");
+        set_avatar(&d, "yori", "avatar.png", png).unwrap();
+        set_avatar(&d, "yori", "sprites/think.png", png).unwrap();
+        assert!(files(&d, "yori").unwrap().contains(&"sprites/think.png".to_string()));
         assert!(files(&d, "yori").unwrap().contains(&"avatar.png".to_string()));
         std::fs::remove_dir_all(&d).unwrap();
     }

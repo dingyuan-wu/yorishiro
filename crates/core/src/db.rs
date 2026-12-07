@@ -188,6 +188,13 @@ impl Db {
         Ok(())
     }
 
+    /// 一条对话线里最后一条消息：（谁发的，内容，时间）。会话列表的预览用。
+    pub fn last_message(&self, thread: i64) -> Result<Option<(String, String, i64)>> {
+        let mut stmt = self.0.prepare("SELECT sender, content, created_at FROM message WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1")?;
+        let mut rows = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// 一共多少条消息（所有角色）。
     pub fn message_count(&self) -> Result<i64> {
         Ok(self.0.query_row("SELECT count(*) FROM message", [], |r| r.get(0))?)
@@ -234,6 +241,17 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_message_is_the_newest_or_none() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("yori").unwrap();
+        assert!(db.last_message(t).unwrap().is_none());
+        db.append(t, "user", "早").unwrap();
+        db.append(t, "assistant", "早上好").unwrap();
+        let (sender, content, _) = db.last_message(t).unwrap().unwrap();
+        assert_eq!((sender.as_str(), content.as_str()), ("assistant", "早上好"));
+    }
 
     #[test]
     fn summary_is_replaced() {

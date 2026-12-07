@@ -36,6 +36,18 @@ type Row =
   | { kind: "dir"; dir: string; depth: number; label: string; note: string; shut: boolean }
   | { kind: "file"; path: string; depth: number; label: string; note: string; empty: boolean };
 
+/** 立绘能存成的文件，和后端的 AVATAR_FILES 一致 */
+const ART_FILES = [
+  ["avatar.png", "缩略图"],
+  ["sprites/idle.png", "对话 · 平静"],
+  ["sprites/blink.png", "对话 · 闭眼"],
+  ["sprites/think.png", "对话 · 在想"],
+  ["sprites/poke.png", "对话 · 不耐烦"],
+  ["sprites/pleased.png", "对话 · 还行"],
+  ["sprites/listen.png", "对话 · 在听"],
+  ["sprites/talk.png", "对话 · 说话中"],
+] as const;
+
 export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, toast }: Props) {
   const [editing, setEditing] = useState<Editing | null>(null);
   /** 文本文件的当前内容 */
@@ -54,12 +66,14 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   const [artPrompt, setArtPrompt] = useState<string | null>(null);
   const [drawing, setDrawing] = useState(false);
   const upload = useRef<HTMLInputElement>(null);
+  /** 上传或生成的图存成哪一张 */
+  const [artFile, setArtFile] = useState<string>(ART_FILES[0][0]);
 
   async function saveAvatar(slug: string, png: Uint8Array) {
-    await api.setAvatar(slug, png);
-    setAvatar(URL.createObjectURL(new Blob([png.slice()], { type: "image/png" })));
-    setBinaries((b) => (b.includes("avatar.png") ? b : [...b, "avatar.png"]));
-    toast("立绘已保存");
+    await api.setAvatar(slug, artFile, png);
+    if (artFile === "avatar.png") setAvatar(URL.createObjectURL(new Blob([png.slice()], { type: "image/png" })));
+    setBinaries((b) => (b.includes(artFile) ? b : [...b, artFile]));
+    toast(`已保存为 ${artFile}`);
   }
   async function draw(slug: string) {
     if (!artPrompt?.trim() || drawing) return;
@@ -468,6 +482,9 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
           {/* 立绘存在角色目录里，所以要先有目录：新建时创建之后才能设 */}
           {editing.mode === "edit" && (
             <>
+              <select className="re-art-file" aria-label="存成哪一张" value={artFile} onChange={(e) => setArtFile(e.target.value)}>
+                {ART_FILES.map(([file, label]) => <option key={file} value={file}>{label}</option>)}
+              </select>
               <div className="re-art">
                 <button className="btn" onClick={() => upload.current?.click()}>上传</button>
                 <button className="btn ink" disabled={drawing} onClick={() => setArtPrompt(artPrompt === null ? "" : null)}>

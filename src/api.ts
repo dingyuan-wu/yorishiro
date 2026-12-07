@@ -244,7 +244,7 @@ export const api = {
   onSuggested: (fn: (s: { role: string; after: number; text: string }) => void) => listen<{ role: string; after: number; text: string }>("suggested", (e) => fn(e.payload)),
   onJudged: (fn: (j: Judged) => void) => listen<Judged>("judged", (e) => fn(e.payload)),
   /** 把一张 PNG 存成角色的立绘 */
-  setAvatar: (slug: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, png: Array.from(png) }),
+  setAvatar: (slug: string, file: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, file, png: Array.from(png) }),
   resolveConfirm: (id: number, decision: Decision) => invoke<void>("resolve_confirm", { id, decision }),
   library: (role: string) => invoke<LibraryItem[]>("library", { role }),
   /** 用系统默认的方式打开资料库里的文件或网页 */
@@ -270,6 +270,8 @@ export const api = {
   onSpoke: (fn: (role: string, message: Message) => void) => listen<{ role: string; message: Message }>("spoke", (e) => fn(e.payload.role, e.payload.message)),
   contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),
   history: (role: string) => invoke<Message[]>("history", { role }),
+  /** 每个角色的最后一条消息（内容截到 80 个字），会话列表用。没说过话的角色不在里面 */
+  previews: () => invoke<{ role: string; sender: "user" | "assistant"; content: string; created_at: number }[]>("previews"),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
   /** thinking：思考开关的状态。只对标了可以开关思考的模型传，别的模型不传 */
   send(role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {

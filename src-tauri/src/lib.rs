@@ -161,8 +161,8 @@ struct Judged {
 }
 
 #[tauri::command]
-fn set_avatar(app: State<App>, slug: String, png: Vec<u8>) -> Result<(), String> {
-    role::set_avatar(&app.dir, &slug, &png).map_err(err)
+fn set_avatar(app: State<App>, slug: String, file: String, png: Vec<u8>) -> Result<(), String> {
+    role::set_avatar(&app.dir, &slug, &file, &png).map_err(err)
 }
 
 #[tauri::command]
@@ -401,6 +401,30 @@ fn context_usage(app: State<App>, role: String) -> Result<ContextUsage, String> 
         messages: history.iter().filter(|m| m.in_context).count(),
         compactable: live.iter().filter(|m| m.in_context).count().saturating_sub(memory::KEEP),
     })
+}
+
+/// 会话列表里一个角色的预览：最后一条消息
+#[derive(Serialize)]
+struct Preview {
+    role: String,
+    sender: String,
+    /// 截到 80 个字
+    content: String,
+    created_at: i64,
+}
+
+/// 每个角色的最后一条消息。还没说过话的角色不在里面。
+#[tauri::command]
+fn previews(app: State<App>) -> Result<Vec<Preview>, String> {
+    let db = app.db.lock().map_err(err)?;
+    let mut out = vec![];
+    for role in role::list(&app.dir).map_err(err)? {
+        let thread = db.main_thread(&role.slug).map_err(err)?;
+        if let Some((sender, content, created_at)) = db.last_message(thread).map_err(err)? {
+            out.push(Preview { role: role.slug, sender, content: content.chars().take(80).collect(), created_at });
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -788,6 +812,7 @@ pub fn run() {
             save_config,
             test_connection,
             history,
+            previews,
             context_usage,
             plan,
             schedules,
