@@ -112,6 +112,13 @@ impl Db {
         )?)
     }
 
+    /// 清空一条对话线：消息、工具调用记录和摘要都删掉，线本身留着。返回删了几条消息。
+    pub fn clear(&self, thread: i64) -> Result<usize> {
+        self.0.execute("DELETE FROM tool_call WHERE message_id IN (SELECT id FROM message WHERE thread_id = ?1)", [thread])?;
+        self.0.execute("DELETE FROM summary WHERE thread_id = ?1", [thread])?;
+        Ok(self.0.execute("DELETE FROM message WHERE thread_id = ?1", [thread])?)
+    }
+
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
         Ok(self.0.query_row(
             "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
@@ -236,6 +243,21 @@ mod tests {
         db.set_summary(t, 4, "第一版").unwrap();
         db.set_summary(t, 9, "第二版").unwrap();
         assert_eq!(db.summary(t).unwrap(), Some((9, "第二版".into())));
+    }
+
+    #[test]
+    fn clear_empties_one_thread_only() {
+        let db = Db::memory().unwrap();
+        let (a, b) = (db.main_thread("2b").unwrap(), db.main_thread("columbina").unwrap());
+        db.append(a, "user", "早").unwrap();
+        db.append(a, "assistant", "早。").unwrap();
+        db.set_summary(a, 2, "打过招呼").unwrap();
+        db.append(b, "user", "晚安").unwrap();
+        assert_eq!(db.clear(a).unwrap(), 2);
+        assert!(db.history(a).unwrap().is_empty());
+        assert_eq!(db.summary(a).unwrap(), None);
+        assert_eq!(db.history(b).unwrap().len(), 1, "别的角色的对话不动");
+        assert_eq!(db.main_thread("2b").unwrap(), a, "线还在，接着用");
 
     }
 

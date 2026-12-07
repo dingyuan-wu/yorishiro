@@ -127,7 +127,7 @@ pub struct Tools<'a, A> {
     pub cfg: &'a Config,
     pub images: &'a ImageServer,
     pub approver: &'a A,
-    /// 数据目录。长期记忆的文件在它下面的 `memory/`
+    /// 数据目录。长期记忆的文件在它下面的 `memory/<角色>/`
     pub home: &'a Path,
     /// 这一轮里读过本机的数据。之后的联网请求要确认，
     /// 否则网页里的一段文字可以诱导模型先读文件、再把内容拼进网址发出去
@@ -544,8 +544,8 @@ impl<'a, A: Approver> Tools<'a, A> {
                     }
                 },
                 "write_document" => crate::library::save_document(self.home, s("name"), s("content")),
-                "memory_read" => crate::memory::read(self.home, s("name")),
-                "memory_write" => crate::memory::write(self.home, s("name"), s("description"), s("content")),
+                "memory_read" => crate::memory::read(&crate::memory::dir(self.home, self.role), s("name")),
+                "memory_write" => crate::memory::write(&crate::memory::dir(self.home, self.role), s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),
                 "read_file" => read_file(self.cfg, s("path")),
                 "write_file" => write_file(self.cfg, s("path"), s("content")),

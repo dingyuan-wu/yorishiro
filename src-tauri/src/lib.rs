@@ -3,9 +3,10 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, Response};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use yorishiro_core::agent::{self, Cancel};
 use yorishiro_core::background::{Job, Spawn};
 use yorishiro_core::context::ChatMessage;
@@ -20,8 +21,10 @@ struct App {
     dir: PathBuf,
     db: Mutex<Db>,
     images: ImageServer,
-    /// 停止当前这次生成。同一时间只有一次生成，所以一个信号就够
-    cancel: Cancel,
+    /// 正在回复的角色，和停止它那次生成的信号。每个角色同一时间只有一次生成，不同角色可以同时进行
+    running: Mutex<HashMap<String, Arc<Cancel>>>,
+    /// 多开的对话窗口的编号
+    windows: AtomicU64,
     /// 等用户在确认卡片上回应的工具调用
     pending: Pending,
     /// 正在概括旧对话。同一时间只跑一次，免得两轮对话概括同一批消息
@@ -167,10 +170,64 @@ fn resolve_confirm(app: State<App>, id: u64, decision: Decision) {
     app.pending.resolve(id, decision);
 }
 
-/// 没有生成在进行时也无妨：下一轮开始前会清掉
+/// 停止这个角色正在进行的生成。没有在生成就什么都不做
 #[tauri::command]
-fn cancel(app: State<App>) {
-    app.cancel.cancel();
+fn cancel(app: State<App>, role: String) {
+    if let Some(c) = app.running.lock().ok().and_then(|m| m.get(&role).cloned()) {
+        c.cancel();
+    }
+}
+
+/// 重置和一个角色的对话：消息、工具调用记录、摘要和任务清单都清掉；`memory` 为真时连她的长期记忆一起。
+/// 删了就找不回来。她产出的图片和文件留在磁盘上，定时任务也不动。返回删了几条消息
+#[tauri::command]
+fn reset_role(app: State<App>, role: String, memory: bool) -> Result<usize, String> {
+    // 目录名要是真的角色，免得界面传别的东西进来删错地方
+    let slug = role::persona(&app.dir, &role).map_err(err)?.role.slug;
+    if app.running.lock().map_err(err)?.contains_key(&slug) {
+        return Err("她正在回复，等她说完再清".into());
+    }
+    // 后台正在把旧消息概括进摘要：这时清掉，概括完又会把旧内容写回来
+    if app.consolidating.load(Ordering::SeqCst) {
+        return Err("正在整理旧对话，过几秒再试".into());
+    }
+    let db = app.db.lock().map_err(err)?;
+    let n = db.clear(db.main_thread(&slug).map_err(err)?).map_err(err)?;
+    let _ = std::fs::remove_file(yorishiro_core::tool::plan_file(&app.dir, &slug));
+    if memory {
+        let dir = memory::dir(&app.dir, &slug);
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).map_err(err)?;
+        }
+    }
+    Ok(n)
+}
+
+/// 一轮生成进行期间占着这个角色，结束时（包括出错提前返回）放开
+struct Running<'a>(&'a App, String);
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.0.running.lock() {
+            m.remove(&self.1);
+        }
+    }
+}
+
+/// 再开一个对话窗口，打开就是指定的角色。每个窗口各聊各的
+#[tauri::command]
+async fn new_window(handle: AppHandle, role: String) -> Result<(), String> {
+    // 角色名只会是目录名；挡掉能改写地址的字符
+    if !role.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("角色目录名不对".into());
+    }
+    let n = handle.state::<App>().windows.fetch_add(1, Ordering::SeqCst) + 1;
+    WebviewWindowBuilder::new(&handle, format!("chat-{n}"), WebviewUrl::App(format!("index.html?role={role}").into()))
+        .title("Yorishiro")
+        .inner_size(960.0, 680.0)
+        .min_inner_size(640.0, 420.0)
+        .build()
+        .map(drop)
+        .map_err(err)
 }
 
 /// 读工具产出的图片，给历史消息显示用。只能读数据目录下 images/ 里的文件。
@@ -245,7 +302,7 @@ struct Overview {
 }
 
 #[tauri::command]
-fn data_overview(app: State<App>) -> Result<Overview, String> {
+fn data_overview(app: State<App>, role: Option<String>) -> Result<Overview, String> {
     let d = &app.dir;
     let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
     let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&d.join(sub)); (*name, bytes, files) }).collect();
@@ -257,7 +314,8 @@ fn data_overview(app: State<App>) -> Result<Overview, String> {
         parts,
         messages: app.db.lock().map_err(err)?.message_count().map_err(err)?,
         roles: role::list(d).map_err(err)?.len(),
-        memories: memory::list(d),
+        // 记忆每个角色各一份，这里给的是当前角色的
+        memories: role.map(|r| memory::list(&memory::dir(d, &r))).unwrap_or_default(),
         skills: skill::list(d),
     })
 }
@@ -327,7 +385,7 @@ fn context_usage(app: State<App>, role: String) -> Result<ContextUsage, String> 
     let skills = size(&skill::index(&app.dir)) + skill::active(&app.dir, live, cfg.history_budget).iter().map(|s| size(&s.1)).sum::<usize>();
     let mut parts = vec![
         ("人设", size(&persona.role.prompt) + size(context::PLATFORM_RULES)),
-        ("记忆索引", size(&memory::index(&app.dir))),
+        ("记忆索引", size(&memory::index(&memory::dir(&app.dir, &persona.role.slug)))),
         ("对话摘要", size(&summary)),
         ("技能", skills),
         ("工具说明", tools),
@@ -364,7 +422,7 @@ fn prepare(app: &App, db: &Db, cfg: &Config, persona: &role::Persona, thread: i6
         now: &context::now_local(),
         voice: &context::anchors(&persona.voice, turn),
         // 长期记忆只带索引，内容由她需要时自己用工具打开
-        memory: Some(&memory::index(&app.dir)),
+        memory: Some(&memory::index(&memory::dir(&app.dir, &role.slug))),
         summary: &summary,
         skills: &skill::index(&app.dir),
         // 用户用 /名字 指定的技能，整份放进上下文
@@ -547,6 +605,16 @@ async fn send(
 ) -> Result<(), String> {
     let persona = role::persona(&app.dir, &role).map_err(err)?;
     let role = &persona.role;
+    // 同一个角色只有一条主线对话：另一个窗口正在等她回复时，这边先不发，免得两轮交错
+    let cancel = Arc::new(Cancel::default());
+    {
+        let mut running = app.running.lock().map_err(err)?;
+        if running.contains_key(&role.slug) {
+            return Err(format!("{}正在另一个窗口里回复，等她说完", role.name));
+        }
+        running.insert(role.slug.clone(), cancel.clone());
+    }
+    let _running = Running(&app, role.slug.clone());
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
     // 模型没标可以开关思考，就一个字都不多发
     let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
@@ -576,7 +644,6 @@ async fn send(
         (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?)
     };
 
-    app.cancel.reset();
     let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.slug.clone(), model: model.clone() };
     let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools);
@@ -585,7 +652,7 @@ async fn send(
         &cfg,
         messages,
         &definitions,
-        &app.cancel,
+        &cancel,
         tools,
         |event| {
             let _ = match event {
@@ -703,7 +770,8 @@ pub fn run() {
             dir,
             db: Mutex::new(db),
             images,
-            cancel: Cancel::default(),
+            running: Mutex::default(),
+            windows: AtomicU64::new(0),
             pending: Pending::default(),
             consolidating: AtomicBool::new(false),
             jobs: AtomicU64::new(0),
@@ -729,6 +797,8 @@ pub fn run() {
             compact,
             send,
             cancel,
+            new_window,
+            reset_role,
             resolve_confirm,
             set_avatar,
             set_in_context,
@@ -751,6 +821,9 @@ pub fn run() {
             if let (Some((w, h)), Some(window)) = (saved, app.get_webview_window("main")) {
                 let _ = window.set_size(tauri::LogicalSize::new(w.max(640.0), h.max(420.0)));
             }
+            // 记忆原来是所有角色共用的，现在每个角色一份：把旧文件分给现有的角色
+            let home = &app.state::<App>().dir;
+            memory::migrate(home, &role::list(home).unwrap_or_default().into_iter().map(|r| r.slug).collect::<Vec<_>>());
             // 启动时先把外面接进来的工具问一遍，第一句话就不用等
             let dir = app.state::<App>().dir.clone();
             tauri::async_runtime::spawn(async move {
@@ -775,7 +848,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(size) = event {
                 // 最小化时有的系统会报 0×0，不记
-                if size.width > 0 && size.height > 0 {
+                // 只记主窗口的；多开的窗口大小不一，不拿来当下次的默认
+                if size.width > 0 && size.height > 0 && window.label() == "main" {
                     let logical = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
                     let _ = std::fs::write(window.state::<App>().dir.join(WINDOW_FILE), format!("{} {}", logical.width, logical.height));
                 }

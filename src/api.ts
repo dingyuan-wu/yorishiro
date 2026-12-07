@@ -218,7 +218,10 @@ export const api = {
     invoke<void>("test_connection", { baseUrl, model, apiKey }),
   /** 在访达里打开数据目录，或它下面的一个子目录 */
   openDataDir: (sub?: "memory" | "skills" | "images" | "roles") => invoke<void>("open_data_dir", { sub }),
-  dataOverview: () => invoke<DataOverview>("data_overview"),
+  /** role：记忆列的是哪个角色的 */
+  dataOverview: (role?: string) => invoke<DataOverview>("data_overview", { role }),
+  /** 清空和这个角色的对话（消息、摘要、任务清单）；memory 为真时连她的长期记忆一起。返回删了几条消息 */
+  resetRole: (role: string, memory: boolean) => invoke<number>("reset_role", { role, memory }),
 
   listRoles: () => invoke<Role[]>("list_roles"),
   /** 数据目录 skills/ 下的技能；对话里以 /名字 开头就是指定用它 */
@@ -233,7 +236,9 @@ export const api = {
   saveRoleFiles: (slug: string, files: RoleFile[]) => invoke<void>("save_role_files", { slug, files }),
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
-  cancel: () => invoke<void>("cancel"),
+  cancel: (role: string) => invoke<void>("cancel", { role }),
+  /** 再开一个对话窗口，打开就是这个角色 */
+  newWindow: (role: string) => invoke<void>("new_window", { role }),
   /** 订阅回复之后的检查结果；返回取消订阅的函数 */
   /** 猜的用户下一句。after 是它接在哪条回复后面 */
   onSuggested: (fn: (s: { role: string; after: number; text: string }) => void) => listen<{ role: string; after: number; text: string }>("suggested", (e) => fn(e.payload)),

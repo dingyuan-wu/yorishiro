@@ -147,7 +147,7 @@ fn main() {
                 &context::Extras {
                     now: &context::now_local(),
                     voice: &context::anchors(&persona.voice, turn),
-                    memory: Some(&memory::index(&home_tmp)),
+                    memory: Some(&memory::index(&memory::dir(&home_tmp, slug))),
                     skills: &skill::index(&home_tmp),
                     active_skills: &skill::active(&home_tmp, &history, cfg.history_budget),
                     abilities: &tools.abilities(),
@@ -238,11 +238,12 @@ fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role
     let images = ImageServer::new(&home);
     let db = Db::memory().unwrap();
     let thread = db.main_thread(&persona.role.slug).unwrap();
+    let memory_dir = memory::dir(&home, &persona.role.slug);
     println!("历史预算压到 {budget}，概括用 {}\n", helper.model);
     for (i, user) in MEMORY_CHAT.iter().enumerate() {
         db.append(thread, "user", user).unwrap();
         let history = db.history(thread).unwrap();
-        let index = memory::index(&home);
+        let index = memory::index(&memory_dir);
         let summary = db.summary(thread).unwrap().map(|s| s.1).unwrap_or_default();
         let extras = context::Extras { now: &context::now_local(), memory: Some(&index), summary: &summary, ..Default::default() };
         let messages = context::assemble(&persona.role.prompt, &history, budget, &extras);
@@ -277,10 +278,10 @@ fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role
         }
         println!();
     }
-    println!("最后的记忆文件（{}）：", memory::dir(&home).display());
-    for line in memory::index(&home).lines() {
+    println!("最后的记忆文件（{}）：", memory_dir.display());
+    for line in memory::index(&memory_dir).lines() {
         let name = line.trim_start_matches("- ").split(" — ").next().unwrap_or_default();
-        println!("{line}\n    {}", memory::read(&home, name).unwrap_or_default().replace('\n', "\n    "));
+        println!("{line}\n    {}", memory::read(&memory_dir, name).unwrap_or_default().replace('\n', "\n    "));
     }
     println!("最后的摘要：{}", db.summary(thread).unwrap().map(|s| s.1).unwrap_or_default());
 }

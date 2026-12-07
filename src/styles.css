@@ -207,7 +207,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .toggle:focus-visible { outline: 2px solid var(--red); outline-offset: 3px; }
 .toggle[aria-pressed="false"] .slash { display: none; }
 
-#log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 28px; display: flex; flex-direction: column; gap: 14px; scrollbar-width: thin; scrollbar-color: rgba(13,13,13,.25) transparent; }
+#log { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 24px 28px; scrollbar-width: thin; scrollbar-color: rgba(13,13,13,.25) transparent; }
+/* 内容单独包一层：盯着它的高度，变高了就跟到底部 */
+.log-in { display: flex; flex-direction: column; gap: 14px; }
 .day { align-self: center; font: 11px var(--mono); letter-spacing: .3em; color: var(--mute); }
 .msg { max-width: 80%; padding: 10px 16px; border-radius: 22px; animation: rise .45s var(--ease) both; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.97); } }

@@ -1,8 +1,9 @@
-import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useRef, useState } from "react";
+import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, BackgroundJob, Card, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 import Rich from "./Rich";
 import Library, { useImage } from "./Library";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type Mood = "idle" | "listen" | "think" | "talk" | "poke" | "pleased";
 const MOODS: Record<Mood, string> = { idle: "平静", listen: "在听", think: "在想", talk: "说话中", poke: "不耐烦", pleased: "还行" };
@@ -33,7 +34,8 @@ function loadPrefs(): Prefs {
 
 export default function App() {
   const [roles, setRoles] = useState<Role[]>([]);
-  const [slug, setSlug] = useState<string>();
+  // 多开的窗口在地址里带着要聊的角色；主窗口没有，用第一个
+  const [slug, setSlug] = useState(() => new URLSearchParams(location.search).get("role") ?? undefined);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   /** 粘贴进来、等着随下一句发出去的图片（data URL） */
@@ -52,6 +54,9 @@ export default function App() {
   /** 这次运行里判出越线的回复，以及越的是哪几条 */
   const [flags, setFlags] = useState<Record<number, string[]>>({});
   const busyRef = useRef(false);
+  /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
+  const messagesRef = useRef<Message[]>([]);
+  messagesRef.current = messages;
   const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
@@ -103,6 +108,11 @@ export default function App() {
   const portrait = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
+  /** 对话区里包着全部内容的那一层，用来盯高度的变化 */
+  const logIn = useRef<HTMLDivElement>(null);
+  /** 是不是贴着底部。往上翻了就是 false */
+  const stick = useRef(true);
+  const lastTop = useRef(0);
   const moodRef = useRef<Mood>("idle");
   const timers = useRef<Record<string, number>>({});
   const pokes = useRef(0);
@@ -191,9 +201,24 @@ export default function App() {
       })
       .catch(() => {});
   }, [settings]);
+  // 对话区贴住底部：只要没有主动往上翻，内容怎么变高（新消息、流式输出、图片加载完）都跟到最新。
+  // 往上翻去看旧消息时就不再跟，翻回底部又接着跟
+  const toBottom = () => {
+    const el = log.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  };
+  useLayoutEffect(toBottom, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking, waiting]);
+  // 图片是后加载的，加载完才撑开高度，那时没有任何状态变化；所以直接盯着内容的高度
   useEffect(() => {
-    log.current?.scrollTo(0, log.current.scrollHeight);
-  }, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking, waiting]);
+    if (!logIn.current) return;
+    const watch = new ResizeObserver(toBottom);
+    watch.observe(logIn.current);
+    return () => watch.disconnect();
+  }, []);
+  // 换角色、打开应用：从最新的一条看起
+  useEffect(() => {
+    stick.current = true;
+  }, [slug]);
 
   // 后台任务：开始时挂一条进度，结束时去掉；做完后她主动说的话接到对话后面
   useEffect(() => {
@@ -232,7 +257,8 @@ export default function App() {
         setMessages((all) => all.map((m) => (m.id === j.id ? { ...m, in_context: false } : m)));
       }
       // 用户已经在说下一句、她已经在想了，就不打断
-      if (!busyRef.current && j.mood !== "calm") setMood(j.mood === "pleased" ? "pleased" : "poke", 2600);
+      // 判定结果是发给所有窗口的：不是这个窗口里的回复就不动立绘
+      if (!busyRef.current && j.mood !== "calm" && messagesRef.current.some((m) => m.id === j.id)) setMood(j.mood === "pleased" ? "pleased" : "poke", 2600);
     });
     return () => void off.then((f) => f());
   }, []);
@@ -243,6 +269,17 @@ export default function App() {
     const i = roles.findIndex((r) => r.slug === slug);
     setSlug(roles[(i + 1) % roles.length].slug);
   }
+
+  // 再开一个窗口：默认是下一个角色，方便同时和两个人聊；只有一个角色时开的还是她
+  function newWindow() {
+    if (!slug) return;
+    const i = roles.findIndex((r) => r.slug === slug);
+    api.newWindow(roles[(i + 1) % roles.length]?.slug ?? slug).catch((e) => flash(String(e)));
+  }
+  // 窗口标题带上角色名，多开时在系统的窗口列表里分得清
+  useEffect(() => {
+    void getCurrentWindow().setTitle(current ? `${current.name} · Yorishiro` : "Yorishiro").catch(() => {});
+  }, [current?.name]);
 
   // 每次渲染后重新绑定，回调里用到的都是最新的状态
   useEffect(() => {
@@ -258,6 +295,7 @@ export default function App() {
       else if (mod && e.key === ",") setSettings(!settings);
       else if (mod && e.key === "\\") setPrefs({ ...prefs, portrait: !prefs.portrait });
       else if (mod && e.key === "k") nextRole();
+      else if (mod && e.key === "n") newWindow();
       else return;
       e.preventDefault();
     };
@@ -320,6 +358,7 @@ export default function App() {
     const text = draft.trim();
     const images = pasted;
     if ((!text && !images.length) || !slug || busy) return;
+    stick.current = true;
     setDraft("");
     setPasted([]);
     setSuggestion(undefined);
@@ -513,6 +552,11 @@ export default function App() {
               </svg>
               <span>{prefs.portrait ? "收起侧栏" : "展开侧栏"}</span>
             </button>
+            <button className="gear" aria-label="新开一个对话窗口" title="新开一个对话窗口（⌘N）" onClick={newWindow}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
             <button className="gear" aria-label="设置" onClick={() => setSettings(true)}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
                 <path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2.2" /><circle cx="9" cy="17" r="2.2" />
@@ -520,7 +564,20 @@ export default function App() {
             </button>
           </div>
 
-          <div id="log" ref={log} aria-live="polite">
+          <div
+            id="log"
+            ref={log}
+            aria-live="polite"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              // 到了底部附近就贴住；只有位置真的往上走了才算是在翻旧消息。
+              // 内容变高也会触发滚动事件，但那时位置不会往上走，不能因此松开
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 80) stick.current = true;
+              else if (el.scrollTop < lastTop.current - 1) stick.current = false;
+              lastTop.current = el.scrollTop;
+            }}
+          >
+            <div className="log-in" ref={logIn}>
             {messages.map((m, i) => (
               <Fragment key={m.id}>
                 {(i === 0 || day(messages[i - 1].created_at) !== day(m.created_at)) && (
@@ -579,6 +636,7 @@ export default function App() {
             )}
             {activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {error && <div className="err-line">{error}</div>}
+            </div>
           </div>
 
           {skillHints.length > 0 && (
@@ -674,7 +732,7 @@ export default function App() {
               }}
             />
             {busy ? (
-              <button type="button" className="stop" aria-label="停止生成" onClick={() => api.cancel()}>
+              <button type="button" className="stop" aria-label="停止生成" onClick={() => slug && api.cancel(slug)}>
                 <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect width="14" height="14" rx="3" fill="currentColor" /></svg>
               </button>
             ) : (
@@ -696,6 +754,13 @@ export default function App() {
         slug={slug}
         busy={busy}
         onSwitch={setSlug}
+        onReset={() => {
+          setMessages([]);
+          setPlan([]);
+          setSuggestion(undefined);
+          setFlags({});
+          setLibVersion((v) => v + 1);
+        }}
         reloadRoles={reloadRoles}
         toast={flash}
       />

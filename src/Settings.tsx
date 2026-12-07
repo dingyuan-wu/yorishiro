@@ -19,6 +19,8 @@ interface Props {
   slug?: string;
   busy: boolean;
   onSwitch: (slug: string) => void;
+  /** 当前角色的对话被清空了 */
+  onReset: () => void;
   reloadRoles: () => Promise<void>;
   toast: (text: string) => void;
 }
@@ -62,7 +64,7 @@ const Keys = ({ keys }: { keys: string[] }) => (
   <span className="keys">{keys.map((k) => <span className="key" key={k}>{k}</span>)}</span>
 );
 
-export default function Settings({ open, onClose, prefs, setPrefs, toast, ...roleProps }: Props) {
+export default function Settings({ open, onClose, prefs, setPrefs, toast, onReset, ...roleProps }: Props) {
   const [pane, setPane] = useState<Pane>("model");
   const [cfg, setCfg] = useState<Config>();
   const fail = (e: unknown) => toast(String(e));
@@ -152,7 +154,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, ...rol
             </section>
           )}
 
-          {pane === "data" && <DataPane fail={fail} />}
+          {pane === "data" && <DataPane fail={fail} role={roleProps.roles.find((r) => r.slug === roleProps.slug)} busy={roleProps.busy} onReset={onReset} toast={toast} />}
         </div>
       </div>
     </div>
@@ -492,13 +494,26 @@ const REPEATS: Record<string, string> = { hourly: "每小时", daily: "每天", 
 const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94"];
 
 /** 数据页：数据目录里有什么、各占多少，记忆和技能的内容。每次打开重新读。 */
-function DataPane({ fail }: { fail: (e: unknown) => void }) {
+function DataPane({ fail, role, busy, onReset, toast }: { fail: (e: unknown) => void; role?: Role; busy: boolean; onReset: () => void; toast: (text: string) => void }) {
   const [data, setData] = useState<DataOverview>();
   const [jobs, setJobs] = useState<Awaited<ReturnType<typeof api.schedules>>>([]);
   useEffect(() => {
-    api.dataOverview().then(setData).catch(fail);
+    api.dataOverview(role?.slug).then(setData).catch(fail);
     api.schedules().then(setJobs).catch(fail);
-  }, []);
+  }, [role?.slug]);
+  const who = role?.name ?? "她";
+  const [armed, arm] = useArmed();
+  async function reset(memory: boolean) {
+    if (!role) return;
+    try {
+      const n = await api.resetRole(role.slug, memory);
+      onReset();
+      setData(await api.dataOverview(role.slug));
+      toast(memory ? `和${who}的对话和记忆都清空了` : `清空了 ${n} 条消息`);
+    } catch (e) {
+      fail(e);
+    }
+  }
   const total = data?.parts.reduce((n, p) => n + p[1], 0) ?? 0;
   const images = data?.parts.find((p) => p[0] === "图片")?.[2] ?? 0;
   return (
@@ -539,10 +554,17 @@ function DataPane({ fail }: { fail: (e: unknown) => void }) {
             </ul>
           )}
 
-          <Row title="长期记忆" note="她记得的关于你的事，所有角色共用。由她自己读写；这些是普通的 md 文件，你也可以直接改或者删">
+          {role && (
+            <Row title={`和${who}的对话`} note={`清空对话：消息、摘要和任务清单都删掉，${who}还记得写进长期记忆的事。全部重置：连长期记忆一起，像刚认识一样。只影响${who}，删了找不回来`}>
+              <button className="btn" disabled={busy} onClick={() => arm("clear", () => reset(false))}>{armed === "clear" ? "再点一次确认" : "清空对话"}</button>
+              <button className="btn" disabled={busy} onClick={() => arm("reset", () => reset(true))}>{armed === "reset" ? "再点一次确认" : "全部重置"}</button>
+            </Row>
+          )}
+
+          <Row title={`${who}的长期记忆`} note={`${who}记得的关于你的事，每个角色各有各的。由她自己读写；这些是普通的 md 文件，你也可以直接改或者删`}>
             <button className="btn" onClick={() => api.openDataDir("memory").catch(fail)}>打开文件夹</button>
           </Row>
-          {data.memories.length === 0 ? <p className="data-empty">还没有记忆。聊到关于你的事时她会自己记下来</p> : (
+          {data.memories.length === 0 ? <p className="data-empty">{who}还没有记忆。聊到关于你的事时她会自己记下来</p> : (
             <ul className="data-list">
               {data.memories.map((m) => (
                 <li key={m.name}>
