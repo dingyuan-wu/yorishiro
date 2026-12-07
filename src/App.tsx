@@ -834,7 +834,7 @@ export default function App() {
   );
 }
 
-const CONTEXT_COLORS = ["var(--ink)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94", "var(--red)"];
+const CONTEXT_COLORS = ["var(--ink)", "#C7791A", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94", "var(--red)"];
 const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 侧栏里的上下文组成：下一次发给模型的内容由哪几部分构成、各占多少。 */

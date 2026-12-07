@@ -141,7 +141,7 @@ fn main() {
             let approver = AutoApprove(Mutex::new(vec![]));
             let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools);
             let messages = context::assemble(
-                &persona.role.prompt,
+                &context::with_user(&persona.role.prompt, &context::user_profile(&home)),
                 &history,
                 cfg.history_budget,
                 &context::Extras {

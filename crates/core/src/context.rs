@@ -180,6 +180,38 @@ pub fn window_start(history: &[Message], budget: usize) -> usize {
 /// 4. 末尾的附注：当前时间、风格锚点。每轮都变，放最后才不会让前面的缓存失效，
 ///    离模型要说的下一句也最近
 // ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
+/// 用户档案最多多少个字：每轮都整份发给模型，不能太长
+pub const MAX_USER_PROFILE_CHARS: usize = 4000;
+
+fn user_file(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("user.md")
+}
+
+/// 用户档案：数据目录下的 `user.md`，用户自己写的关于自己的事，所有角色共用。没有就是空串。
+pub fn user_profile(home: &std::path::Path) -> String {
+    std::fs::read_to_string(user_file(home)).unwrap_or_default().trim().to_string()
+}
+
+pub fn save_user_profile(home: &std::path::Path, text: &str) -> crate::Result<()> {
+    if text.chars().count() > MAX_USER_PROFILE_CHARS {
+        return Err(crate::Error::Msg(format!("太长了，上限 {MAX_USER_PROFILE_CHARS} 个字")));
+    }
+    Ok(std::fs::write(user_file(home), text.trim())?)
+}
+
+/// 把用户档案接在人设后面，作为每轮都带的固定内容。档案是空的就原样返回人设。
+pub fn with_user(persona: &str, profile: &str) -> String {
+    if profile.trim().is_empty() {
+        return persona.to_string();
+    }
+    format!(
+        "{}\n\n## About the user\nThe user wrote this about themselves. It is true and it is all you know for certain about them: use it naturally, \
+         do not recite it back, and do not add details about them that are not here or in your memory.\n\n{}",
+        persona.trim_end(),
+        profile.trim()
+    )
+}
+
 pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -> Vec<ChatMessage> {
     let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
 
@@ -282,6 +314,20 @@ mod tests {
             images: vec![],
             thinking: String::new(),
         }
+    }
+
+    #[test]
+    fn user_profile_follows_the_persona() {
+        assert_eq!(with_user("p", " \n"), "p", "没有档案就不提");
+        let p = with_user("p\n", "男，工程师");
+        assert!(p.starts_with("p\n\n## About the user\n") && p.ends_with("男，工程师"));
+        let home = std::env::temp_dir().join(format!("yori-user-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(user_profile(&home), "");
+        save_user_profile(&home, "  男  ").unwrap();
+        assert_eq!(user_profile(&home), "男");
+        assert!(save_user_profile(&home, &"字".repeat(MAX_USER_PROFILE_CHARS + 1)).is_err());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

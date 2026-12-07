@@ -244,7 +244,7 @@ fn tool_image(app: State<App>, path: String) -> Result<Response, String> {
 fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
     let db = app.db.lock().map_err(err)?;
     let thread = db.main_thread(role).map_err(err)?;
-    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?, &app.dir))
+    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?, &app.dir, role))
 }
 
 /// 这个角色的对话里产出和用到的东西：画的图、写的文件、看过的网页
@@ -385,6 +385,7 @@ fn context_usage(app: State<App>, role: String) -> Result<ContextUsage, String> 
     let skills = size(&skill::index(&app.dir)) + skill::active(&app.dir, live, cfg.history_budget).iter().map(|s| size(&s.1)).sum::<usize>();
     let mut parts = vec![
         ("人设", size(&persona.role.prompt) + size(context::PLATFORM_RULES)),
+        ("用户档案", size(&context::user_profile(&app.dir))),
         ("记忆索引", size(&memory::index(&memory::dir(&app.dir, &persona.role.slug)))),
         ("对话摘要", size(&summary)),
         ("技能", skills),
@@ -427,6 +428,17 @@ fn previews(app: State<App>) -> Result<Vec<Preview>, String> {
     Ok(out)
 }
 
+/// 用户写的关于自己的档案（数据目录的 user.md），所有角色共用
+#[tauri::command]
+fn user_profile(app: State<App>) -> String {
+    context::user_profile(&app.dir)
+}
+
+#[tauri::command]
+fn save_user_profile(app: State<App>, text: String) -> Result<(), String> {
+    context::save_user_profile(&app.dir, &text).map_err(err)
+}
+
 #[tauri::command]
 fn history(app: State<App>, role: String) -> Result<Vec<Message>, String> {
     let db = app.db.lock().map_err(err)?;
@@ -454,11 +466,13 @@ fn prepare(app: &App, db: &Db, cfg: &Config, persona: &role::Persona, thread: i6
         abilities: &Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).with_mcp(&mcp::cached(&cfg.mcp)).abilities(),
         plan: &yorishiro_core::tool::open_plan(&app.dir, &role.slug),
     };
+    // 用户写的关于自己的档案跟在人设后面，所有角色都带
+    let prompt = context::with_user(&role.prompt, &context::user_profile(&app.dir));
     // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
-    let fixed: usize = context::assemble(&role.prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
+    let fixed: usize = context::assemble(&prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
         + definitions_size(cfg, app);
     let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, fixed);
-    Ok((context::assemble(&role.prompt, live, budget, &extras), budget))
+    Ok((context::assemble(&prompt, live, budget, &extras), budget))
 }
 
 /// 后台任务的状态，作为全局事件 `background` 发给界面
@@ -809,6 +823,8 @@ pub fn run() {
             read_role_file,
             save_role_files,
             get_config,
+            user_profile,
+            save_user_profile,
             save_config,
             test_connection,
             history,
@@ -848,7 +864,13 @@ pub fn run() {
             }
             // 记忆原来是所有角色共用的，现在每个角色一份：把旧文件分给现有的角色
             let home = &app.state::<App>().dir;
-            memory::migrate(home, &role::list(home).unwrap_or_default().into_iter().map(|r| r.slug).collect::<Vec<_>>());
+            let slugs: Vec<String> = role::list(home).unwrap_or_default().into_iter().map(|r| r.slug).collect();
+            memory::migrate(home, &slugs);
+            // 她存的文档原来也是共用的，现在每个角色一个目录：谁存过的归谁
+            if let Ok(db) = app.state::<App>().db.lock() {
+                let saved = |slug: &String| db.main_thread(slug).and_then(|t| db.tool_calls(t)).map(|calls| library::saved_names(&calls)).unwrap_or_default();
+                library::migrate(home, &slugs.iter().map(|s| (s.clone(), saved(s))).collect::<Vec<_>>());
+            }
             // 启动时先把外面接进来的工具问一遍，第一句话就不用等
             let dir = app.state::<App>().dir.clone();
             tauri::async_runtime::spawn(async move {

@@ -543,7 +543,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                         work.await.map_err(|e| e.to_string())
                     }
                 },
-                "write_document" => crate::library::save_document(self.home, s("name"), s("content")),
+                "write_document" => crate::library::save_document(self.home, self.role, s("name"), s("content")),
                 "memory_read" => crate::memory::read(&crate::memory::dir(self.home, self.role), s("name")),
                 "memory_write" => crate::memory::write(&crate::memory::dir(self.home, self.role), s("name"), s("description"), s("content")),
                 "list_dir" => list_dir(self.cfg, s("path")),

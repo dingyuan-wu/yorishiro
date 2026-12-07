@@ -28,6 +28,7 @@ interface Props {
 const PANES = [
   ["model", "模型"],
   ["role", "角色"],
+  ["me", "关于你"],
   ["look", "立绘与外观"],
   ["image", "生图服务"],
   ["mcp", "外部工具"],
@@ -153,6 +154,8 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
               <Row title="保存角色文件" note="在角色编辑器里"><Keys keys={["⌘", "S"]} /></Row>
             </section>
           )}
+
+          {pane === "me" && <MePane fail={fail} toast={toast} />}
 
           {pane === "data" && <DataPane fail={fail} role={roleProps.roles.find((r) => r.slug === roleProps.slug)} busy={roleProps.busy} onReset={onReset} toast={toast} />}
         </div>
@@ -494,6 +497,27 @@ const REPEATS: Record<string, string> = { hourly: "每小时", daily: "每天", 
 const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94"];
 
 /** 数据页：数据目录里有什么、各占多少，记忆和技能的内容。每次打开重新读。 */
+/** 用户档案：一段自己写的话，所有角色每轮都能看到 */
+function MePane({ fail, toast }: { fail: (e: unknown) => void; toast: (text: string) => void }) {
+  const [text, setText] = useState("");
+  const [saved, setSaved] = useState("");
+  useEffect(() => {
+    api.userProfile().then((t) => (setText(t), setSaved(t))).catch(fail);
+  }, []);
+  return (
+    <section className="pane">
+      <header><h2 className="h">YOU</h2><p>写下你是谁：怎么称呼你、长什么样、做什么、喜欢什么。所有角色共用，每一轮都会整份发给模型，所以别太长，也别写不想发出去的东西。</p></header>
+      <div className="field">
+        <textarea className="me-text" rows={16} maxLength={4000} value={text} aria-label="关于你" placeholder={"比如：\n名字，希望被怎么叫\n年龄、身高、发型、平时穿什么\n做什么工作，几点上下班\n喜欢什么，不喜欢什么"} onChange={(e) => setText(e.target.value)} />
+      </div>
+      <div className="me-foot">
+        <small>{text.length} / 4000</small>
+        <button className="btn ink" disabled={text === saved} onClick={() => api.saveUserProfile(text).then(() => (setSaved(text), toast("已保存，下一句话起生效"))).catch(fail)}>保存</button>
+      </div>
+    </section>
+  );
+}
+
 function DataPane({ fail, role, busy, onReset, toast }: { fail: (e: unknown) => void; role?: Role; busy: boolean; onReset: () => void; toast: (text: string) => void }) {
   const [data, setData] = useState<DataOverview>();
   const [jobs, setJobs] = useState<Awaited<ReturnType<typeof api.schedules>>>([]);

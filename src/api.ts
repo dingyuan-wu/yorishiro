@@ -212,6 +212,9 @@ export const api = {
     invoke<GeneratedImage[]>("generate_image", { req: { prompt, size, seed } }),
 
   getConfig: () => invoke<Config>("get_config"),
+  /** 用户写的关于自己的档案，所有角色共用，每轮都发给模型 */
+  userProfile: () => invoke<string>("user_profile"),
+  saveUserProfile: (text: string) => invoke<void>("save_user_profile", { text }),
   saveConfig: (patch: ConfigPatch) => invoke<Config>("save_config", { patch }),
   /** 用还没保存的值测试；失败时 reject */
   testConnection: (baseUrl: string, model: string, apiKey: string) =>
