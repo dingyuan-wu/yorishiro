@@ -509,12 +509,6 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .lib-empty { margin: 24px 12px; font-size: 13px; color: var(--mute); text-align: center; }
 
 /* ---- 粘贴进来等着发的图片，和发出去之后的样子 */
-.pasted { display: flex; gap: 8px; list-style: none; margin: 0 14px 8px; padding: 0 8px; }
-.pasted li { position: relative; }
-.pasted img { display: block; width: 64px; height: 64px; object-fit: cover; border-radius: 12px; box-shadow: 0 0 0 1px var(--line); }
-.pasted button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: var(--ink); color: var(--lit); }
-.pasted button:hover { background: var(--red); }
-.pasted button:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
 .sent-imgs { align-self: flex-end; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: 80%; flex: none; }
 .sent-imgs .msg-img img { max-width: 180px; max-height: 180px; }
 

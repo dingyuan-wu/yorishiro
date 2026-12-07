@@ -17,6 +17,7 @@ const TOOL_NAMES: Record<string, string> = {
 const toolName = (name: string) => TOOL_NAMES[name] ?? name.replace(/^mcp_([^_]+)_(.+)$/, "用 $1 · $2");
 /** 一句话最多带几张图，和后端的上限一致 */
 const MAX_PASTED = 4;
+const imageTag = (n: number) => `[图片 #${n}]`;
 const jobLabel = (j: { kind: string }) => (j.kind === "image" ? "后台画图" : "帮手");
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
 
@@ -35,11 +36,16 @@ function loadPrefs(): Prefs {
 export default function App() {
   const [roles, setRoles] = useState<Role[]>([]);
   // 多开的窗口在地址里带着要聊的角色；主窗口没有，用第一个
-  const [slug, setSlug] = useState(() => new URLSearchParams(location.search).get("role") ?? undefined);
+  // 新开的窗口由地址指定角色；否则回到上次退出前在聊的那个
+  const [slug, setSlug] = useState(() => new URLSearchParams(location.search).get("role") ?? localStorage.getItem("yori.role") ?? undefined);
+  useEffect(() => {
+    if (slug) localStorage.setItem("yori.role", slug);
+  }, [slug]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   /** 粘贴进来、等着随下一句发出去的图片（data URL） */
-  const [pasted, setPasted] = useState<string[]>([]);
+  const [pasted, setPasted] = useState<{ n: number; src: string }[]>([]);
+  const pasteNo = useRef(0);
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
@@ -364,25 +370,31 @@ export default function App() {
     const files = [...e.clipboardData.files].filter((f) => /^image\/(png|jpeg|webp)$/.test(f.type));
     if (!files.length) return;
     e.preventDefault();
+    // 图片在框里只占一个「[图片 #n]」的位置，删掉这几个字就是不发这张
+    let room = MAX_PASTED - pasted.filter((p) => draft.includes(imageTag(p.n))).length;
     for (const file of files) {
+      if (room-- <= 0) {
+        flash(`一次最多发 ${MAX_PASTED} 张图片`);
+        break;
+      }
+      const n = ++pasteNo.current;
+      document.execCommand("insertText", false, imageTag(n));
       const reader = new FileReader();
-      reader.onload = () =>
-        setPasted((l) => {
-          if (l.length >= MAX_PASTED) flash(`一次最多发 ${MAX_PASTED} 张图片`);
-          return l.length >= MAX_PASTED ? l : [...l, String(reader.result)];
-        });
+      reader.onload = () => setPasted((l) => [...l, { n, src: String(reader.result) }]);
       reader.readAsDataURL(file);
     }
   }
 
   async function send(e: FormEvent) {
     e.preventDefault();
-    const text = draft.trim();
-    const images = pasted;
+    const kept = pasted.filter((p) => draft.includes(imageTag(p.n)));
+    const text = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
+    const images = kept.map((p) => p.src);
     if ((!text && !images.length) || !slug || busy) return;
     stick.current = true;
     setDraft("");
     setPasted([]);
+    pasteNo.current = 0;
     setSuggestion(undefined);
     recall.current = undefined;
     setError(undefined);
@@ -729,18 +741,6 @@ export default function App() {
                   </li>
                 );
               })}
-            </ul>
-          )}
-          {pasted.length > 0 && (
-            <ul className="pasted" aria-label="要发的图片">
-              {pasted.map((src, i) => (
-                <li key={i}>
-                  <img src={src} alt={`第 ${i + 1} 张图片`} />
-                  <button type="button" aria-label={`去掉第 ${i + 1} 张图片`} onClick={() => setPasted((l) => l.filter((_, n) => n !== i))}>
-                    <svg width="10" height="10" viewBox="0 0 14 14" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" /></svg>
-                  </button>
-                </li>
-              ))}
             </ul>
           )}
           <form id="composer" onSubmit={send}>
