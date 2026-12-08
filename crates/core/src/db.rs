@@ -54,6 +54,9 @@ ALTER TABLE message ADD COLUMN images TEXT NOT NULL DEFAULT '';
 ", "
 -- 这条回复的思考过程。只给人看，不发给模型
 ALTER TABLE message ADD COLUMN thinking TEXT NOT NULL DEFAULT '';
+", "
+-- 这次调用执行前问过用户、用户点了确认
+ALTER TABLE tool_call ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// 一次工具调用的记录
@@ -65,6 +68,8 @@ pub struct ToolRecord {
     /// ok / error / cancelled
     pub status: String,
     pub image: Option<String>,
+    /// 执行前问过用户，用户点了确认
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,12 +149,12 @@ impl Db {
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
         let mut stmt = self.0.prepare(
-            "SELECT t.message_id, t.name, t.args, t.result, t.status, t.image
+            "SELECT t.message_id, t.name, t.args, t.result, t.status, t.image, t.confirmed
              FROM tool_call t JOIN message m ON m.id = t.message_id
              WHERE m.thread_id = ?1 ORDER BY t.id",
         )?;
         let calls = stmt.query_map([thread], |r| {
-            Ok((r.get::<_, i64>(0)?, ToolRecord { name: r.get(1)?, args: r.get(2)?, result: r.get(3)?, status: r.get(4)?, image: r.get(5)? }))
+            Ok((r.get::<_, i64>(0)?, ToolRecord { name: r.get(1)?, args: r.get(2)?, result: r.get(3)?, status: r.get(4)?, image: r.get(5)?, confirmed: r.get(6)? }))
         })?;
         for call in calls {
             let (id, record) = call?;
@@ -203,22 +208,28 @@ impl Db {
     /// 一条对话线里的全部工具调用：（哪条回复，什么时候，记录），按时间先后。资料库从这里算。
     pub fn tool_calls(&self, thread: i64) -> Result<Vec<(i64, i64, ToolRecord)>> {
         let mut stmt = self.0.prepare(
-            "SELECT t.message_id, t.created_at, t.name, t.args, t.result, t.status, t.image
+            "SELECT t.message_id, t.created_at, t.name, t.args, t.result, t.status, t.image, t.confirmed
              FROM tool_call t JOIN message m ON m.id = t.message_id
              WHERE m.thread_id = ?1 ORDER BY t.id",
         )?;
         let rows = stmt.query_map([thread], |r| {
-            Ok((r.get(0)?, r.get(1)?, ToolRecord { name: r.get(2)?, args: r.get(3)?, result: r.get(4)?, status: r.get(5)?, image: r.get(6)? }))
+            Ok((r.get(0)?, r.get(1)?, ToolRecord { name: r.get(2)?, args: r.get(3)?, result: r.get(4)?, status: r.get(5)?, image: r.get(6)?, confirmed: r.get(7)? }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 用户最近一次说话：（对哪个角色，消息编号，什么时候）。
+    pub fn last_user_message(&self) -> Result<Option<(String, i64, i64)>> {
+        let sql = "SELECT t.role, m.id, m.created_at FROM message m JOIN thread t ON t.id = m.thread_id WHERE m.sender = 'user' ORDER BY m.id DESC LIMIT 1";
+        Ok(rusqlite::OptionalExtension::optional(self.0.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?)
     }
 
     /// 把一轮里的工具调用挂到刚保存的那条回复上。
     pub fn add_tool_calls(&self, message: i64, calls: &[ToolRecord]) -> Result<()> {
         for c in calls {
             self.0.execute(
-                "INSERT INTO tool_call(message_id, name, args, result, status, image) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![message, c.name, c.args, c.result, c.status, c.image],
+                "INSERT INTO tool_call(message_id, name, args, result, status, image, confirmed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![message, c.name, c.args, c.result, c.status, c.image, c.confirmed],
             )?;
         }
         Ok(())
@@ -316,7 +327,7 @@ mod tests {
         assert!(db.set_in_context(9999, false).is_err());
 
         // 调用记录挂在回复上，按顺序取回；status 受约束
-        let rec = |name: &str, status: &str| ToolRecord { name: name.into(), args: "{}".into(), result: "r".into(), status: status.into(), image: None };
+        let rec = |name: &str, status: &str| ToolRecord { name: name.into(), args: "{}".into(), result: "r".into(), status: status.into(), image: None, confirmed: name == "read_file" };
         db.add_tool_calls(h[1].id, &[rec("read_file", "ok"), rec("fetch_url", "error")]).unwrap();
         let h = db.history(a).unwrap();
         assert!(h[0].tools.is_empty());

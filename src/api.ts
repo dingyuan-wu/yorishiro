@@ -16,6 +16,8 @@ export interface ToolRecord {
   status: "ok" | "error" | "cancelled";
   /** 工具产出的图片的路径 */
   image: string | null;
+  /** 执行前问过用户，用户点了确认 */
+  confirmed: boolean;
 }
 
 /** 确认卡片：内容由程序从工具的真实参数生成 */
@@ -27,6 +29,8 @@ export interface Card {
   risk: "write" | "external";
   /** 能不能选「以后不再问」 */
   can_always: boolean;
+  /** 第一行的内容可以改，改完随确认一起送回 */
+  editable: boolean;
 }
 
 export type Decision = "approve" | "always" | "deny";
@@ -97,11 +101,15 @@ export interface Config {
   judge: boolean;
   /** 回复之后猜用户下一句，显示在输入框里 */
   suggest: boolean;
-  image: { url: string; command: string[]; autostart: boolean };
+  /** 隔一阵没说话时角色自己开口 */
+  greet: boolean;
+  image: { url: string; command: string[]; autostart: boolean; model: string };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
     model: string;
     allowed_dirs: string[];
+    /** 完全放手的目录：在里面读写文件、执行命令都不再问 */
+    trusted_dirs: string[];
     /** 选过「以后不再问」的工具 */
     auto_approve: string[];
     /** 是否开放执行命令的工具 */
@@ -118,12 +126,15 @@ export interface ConfigPatch {
   context_limit?: number;
   judge?: boolean;
   suggest?: boolean;
+  greet?: boolean;
   /** 整个外部工具服务的列表，给了就整体替换 */
   mcp?: McpServer[];
   image_url?: string;
   image_autostart?: boolean;
+  image_model?: string;
   agent_model?: string;
   agent_allowed_dirs?: string[];
+  agent_trusted_dirs?: string[];
   agent_auto_approve?: string[];
   agent_shell?: boolean;
 }
@@ -248,7 +259,7 @@ export const api = {
   onJudged: (fn: (j: Judged) => void) => listen<Judged>("judged", (e) => fn(e.payload)),
   /** 把一张 PNG 存成角色的立绘 */
   setAvatar: (slug: string, file: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, file, png: Array.from(png) }),
-  resolveConfirm: (id: number, decision: Decision) => invoke<void>("resolve_confirm", { id, decision }),
+  resolveConfirm: (id: number, decision: Decision, edit?: string) => invoke<void>("resolve_confirm", { id, decision, edit }),
   library: (role: string) => invoke<LibraryItem[]>("library", { role }),
   /** 用系统默认的方式打开资料库里的文件或网页 */
   openLibraryItem: (role: string, target: string) => invoke<void>("open_library_item", { role, target }),

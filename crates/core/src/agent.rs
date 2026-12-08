@@ -287,6 +287,7 @@ pub(crate) async fn run(
                 }
                 .into(),
                 image: result.as_ref().and_then(|r| r.image.as_ref()).map(|i| i.path.clone()),
+                confirmed: result.as_ref().is_some_and(|r| r.confirmed),
             };
             on_event(Event::ToolEnd { record: &record, image: result.as_ref().and_then(|r| r.image.as_ref()) });
             let mut answer = ChatMessage::new("tool", record.result.clone());

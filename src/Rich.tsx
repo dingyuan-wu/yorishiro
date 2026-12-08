@@ -1,7 +1,7 @@
 import { Fragment, ReactNode } from "react";
 
-// ponytail: 只认回复里常见的几样（段落、列表、标题、代码、加粗），不是完整的 Markdown。
-// 出现表格、链接这些认不出的写法时原样显示；要完整支持时换成一个 Markdown 库。
+// ponytail: 只认回复里常见的几样（段落、列表、标题、代码、加粗、表格），不是完整的 Markdown。
+// 出现链接这些认不出的写法时原样显示；要完整支持时换成一个 Markdown 库。
 
 function inline(s: string): ReactNode[] {
   return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((p, i) =>
@@ -12,7 +12,11 @@ function inline(s: string): ReactNode[] {
 }
 
 const kind = (line: string) =>
-  !line.trim() ? "blank" : /^\s*[-*•]\s+/.test(line) ? "ul" : /^\s*\d+[.)、]\s*/.test(line) ? "ol" : /^#{1,6}\s/.test(line) ? "h" : "p";
+  !line.trim() ? "blank" : /^\s*\|/.test(line) ? "table" : /^\s*[-*•]\s+/.test(line) ? "ul" : /^\s*\d+[.)、]\s*/.test(line) ? "ol" : /^#{1,6}\s/.test(line) ? "h" : "p";
+
+/** 表格的一行切成格子。反引号里的 | 是内容，不是分隔 */
+const cells = (line: string) =>
+  (line.trim().replace(/^\||\|$/g, "").match(/(?:`[^`]*`|[^|])+/g) ?? []).map((c) => c.trim());
 
 /** 把连续的同类行并成一块。 */
 function blocks(text: string) {
@@ -41,6 +45,19 @@ export default function Rich({ text }: { text: string }) {
             const key = `${i}.${j}`;
             if (b.kind === "ul") return <ul key={key}>{b.lines.map((l, n) => <li key={n}>{inline(l.replace(/^\s*[-*•]\s+/, ""))}</li>)}</ul>;
             if (b.kind === "ol") return <ol key={key}>{b.lines.map((l, n) => <li key={n}>{inline(l.replace(/^\s*\d+[.)、]\s*/, ""))}</li>)}</ol>;
+            if (b.kind === "table") {
+              // 第二行是 |---|---| 时第一行是表头；还在流式输出、只来了一行时先按普通行显示
+              const head = /^[\s|:-]+$/.test(b.lines[1] ?? "") && b.lines[1].includes("-");
+              const rows = b.lines.filter((_, n) => !(head && n === 1)).map(cells);
+              return (
+                <div key={key} className="table">
+                  <table>
+                    {head && <thead><tr>{rows[0].map((c, n) => <th key={n}>{inline(c)}</th>)}</tr></thead>}
+                    <tbody>{rows.slice(head ? 1 : 0).map((r, n) => <tr key={n}>{r.map((c, m) => <td key={m}>{inline(c)}</td>)}</tr>)}</tbody>
+                  </table>
+                </div>
+              );
+            }
             if (b.kind === "h") return <p key={key} className="h">{inline(b.lines[0].replace(/^#+\s+/, ""))}</p>;
             return <p key={key}>{b.lines.map((l, n) => <Fragment key={n}>{n > 0 && <br />}{inline(l)}</Fragment>)}</p>;
           })

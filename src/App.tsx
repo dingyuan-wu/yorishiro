@@ -53,9 +53,8 @@ export default function App() {
   /** 正在执行的工具；生成中刚画出来的图 */
   const [activity, setActivity] = useState<string>();
   const [liveImages, setLiveImages] = useState<string[]>([]);
-  /** 正在生成的这一轮的思考过程；waiting 表示发出去了、还在等模型给出下一段东西 */
+  /** 正在生成的这一轮的思考过程 */
   const [liveThinking, setLiveThinking] = useState("");
-  const [waiting, setWaiting] = useState(false);
   /** 这一轮里出现过的确认卡片；decision 有值表示已经回应 */
   /** 这次运行里判出越线的回复，以及越的是哪几条 */
   const [flags, setFlags] = useState<Record<number, string[]>>({});
@@ -63,7 +62,7 @@ export default function App() {
   /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision }[]>([]);
+  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision; edit?: string }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
   const [toast, setToast] = useState({ text: "", on: false });
@@ -235,7 +234,7 @@ export default function App() {
     const el = log.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(toBottom, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking, waiting]);
+  useLayoutEffect(toBottom, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking]);
   // 图片是后加载的，加载完才撑开高度，那时没有任何状态变化；所以直接盯着内容的高度
   useEffect(() => {
     if (!logIn.current) return;
@@ -400,7 +399,6 @@ export default function App() {
     setError(undefined);
     setStreaming("");
     setLiveThinking("");
-    setWaiting(true);
     setMood("think");
     setMessages((m) => [
       ...m,
@@ -412,14 +410,10 @@ export default function App() {
         if (ev.type === "delta") {
           if (!talking) setMood("talk");
           talking = true;
-          setWaiting(false);
           setStreaming((s) => (s ?? "") + ev.text);
         } else if (ev.type === "thinking") {
-          setWaiting(false);
           setLiveThinking((t) => t + ev.text);
         } else if (ev.type === "tool") {
-          // 工具开始时有它自己的进度行；结束后又回到等模型
-          setWaiting(ev.status !== "start");
           // 办事的时候她在想，不在说
           setActivity(ev.status === "start" ? ev.name : undefined);
           // 任务清单更新了，直接显示新的
@@ -446,15 +440,16 @@ export default function App() {
       setActivity(undefined);
       setLiveImages([]);
       setLiveThinking("");
-      setWaiting(false);
       setConfirms([]);
       setLibVersion((v) => v + 1);
     }
   }
 
   function decide(id: number, decision: Decision) {
+    // 卡片上改过的内容（画图的提示词）随确认一起送回
+    const edit = decision === "deny" ? undefined : confirms.find((c) => c.id === id)?.edit;
     setConfirms((l) => l.map((c) => (c.id === id ? { ...c, decision } : c)));
-    api.resolveConfirm(id, decision).catch((e) => flash(String(e)));
+    api.resolveConfirm(id, decision, edit).catch((e) => flash(String(e)));
   }
 
   /** 「不像她」：这条回复保留，但不再发给模型；再点一次撤销 */
@@ -685,15 +680,31 @@ export default function App() {
             ))}
             {liveThinking && <Thought text={liveThinking} live />}
             {streaming && <div className="msg her"><Rich text={streaming} /></div>}
-            {waiting && !confirms.some((c) => !c.decision) && (
+            {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行 */}
+            {busy && !activity && !confirms.some((c) => !c.decision) && (
               <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
             )}
             {liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
-            {confirms.map(({ id, card, decision }) => (
+            {/* 答过的卡片收起来，不然连着几条命令会把正在输出的内容顶出屏幕 */}
+            {confirms.filter((c) => !c.decision).map(({ id, card, decision, edit }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
                 <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
                 <strong>{card.title}</strong>
-                {card.lines.map(([label, value]) => <p key={label}><b>{label}</b>{value}</p>)}
+                {card.lines.map(([label, value], n) =>
+                  card.editable && n === 0 ? (
+                    <label key={label} className="card-edit">
+                      <b>{label}</b>
+                      <textarea
+                        rows={5}
+                        spellCheck={false}
+                        value={edit ?? value}
+                        onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: e.target.value } : c)))}
+                      />
+                    </label>
+                  ) : (
+                    <p key={label}><b>{label}</b>{value}</p>
+                  ),
+                )}
                 <div className="acts">
                   <button disabled={!!decision} onClick={() => decide(id, "deny")}>{decision === "deny" ? "已取消" : "取消"}</button>
                   {card.can_always && (
@@ -899,7 +910,7 @@ function Tools({ tools, onZoom }: { tools: ToolRecord[]; onZoom: (path: string) 
         <ul>
           {tools.map((t, i) => (
             <li key={i} className={t.status}>
-              <b>{toolName(t.name)}</b> {STATUS[t.status]}
+              <b>{toolName(t.name)}</b> {STATUS[t.status]}{t.confirmed ? " · 你确认过" : t.name === "run_shell" && t.status !== "cancelled" ? " · 免确认" : ""}
               <code>{t.args}</code>
               {t.status === "error" && <span>{t.result}</span>}
             </li>

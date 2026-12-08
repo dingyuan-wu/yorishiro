@@ -112,6 +112,8 @@ fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
 
 /// 把确认卡片发给界面，等用户点按钮。
 struct Ask<'a> {
+    /// 用户在最近一张卡片上改过的内容
+    edit: Mutex<Option<String>>,
     pending: &'a Pending,
     channel: &'a Channel<StreamEvent>,
     dir: &'a Path,
@@ -126,6 +128,9 @@ impl Approver for Ask<'_> {
         }
         // 这一轮被停止时这里直接被丢弃；发送端没了也按拒绝算
         let decision = answer.await.unwrap_or(Decision::Deny);
+        if let Ok(mut edit) = self.edit.lock() {
+            *edit = self.pending.take_edit(id);
+        }
         if decision == Decision::Always && can_always {
             // 记进配置，下一轮起这个工具不再问。写失败不影响这一次
             if let Ok(cfg) = config::load(self.dir) {
@@ -137,6 +142,10 @@ impl Approver for Ask<'_> {
             }
         }
         decision
+    }
+
+    fn edited(&self) -> Option<String> {
+        self.edit.lock().ok().and_then(|mut e| e.take())
     }
 }
 
@@ -166,8 +175,8 @@ fn set_avatar(app: State<App>, slug: String, file: String, png: Vec<u8>) -> Resu
 }
 
 #[tauri::command]
-fn resolve_confirm(app: State<App>, id: u64, decision: Decision) {
-    app.pending.resolve(id, decision);
+fn resolve_confirm(app: State<App>, id: u64, decision: Decision, edit: Option<String>) {
+    app.pending.resolve_with(id, decision, edit);
 }
 
 /// 停止这个角色正在进行的生成。没有在生成就什么都不做
@@ -519,8 +528,8 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
     let app = handle.state::<App>();
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model)).map_err(err)?;
     let (result, image) = match job {
-        Job::Image { prompt, size } => {
-            let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None };
+        Job::Image { prompt, size, refs } => {
+            let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone() };
             match image::generate(&app.images, &cfg.image, &req).await.map(|v| v.into_iter().next()) {
                 Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
                 Ok(None) => (Err("the image service returned no image.".to_string()), None),
@@ -548,7 +557,10 @@ async fn speak(handle: &AppHandle, slug: &str, cfg: &Config, notice: &str, mut r
         (thread, prepare(&app, &db, cfg, &persona, thread, &history)?.0)
     };
     // 以 user 的身份放在最后：有的模型模板不接受连着两条 assistant。通知的开头写明了它不是用户说的
-    messages.push(ChatMessage::new("user", notice));
+    // 画好的图一起给她看，她才说得出图里有什么，而不是每次都只会说「画好了」
+    let mut notice = ChatMessage::new("user", notice);
+    notice.images = records.iter().filter_map(|r| r.image.clone()).collect();
+    messages.push(notice);
     let mcp_tools = mcp::cached(&cfg.mcp);
     let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).for_role(slug).with_mcp(&mcp_tools);
     let definitions = if with_tools { tools.definitions() } else { vec![] };
@@ -590,6 +602,41 @@ async fn fire(handle: &AppHandle, entry: &schedule::Entry) -> Result<(), String>
     );
     let message = speak(handle, &entry.role, &cfg, &notice, vec![], &entry.text, true).await?;
     let name = role::persona(&app.dir, &entry.role).map(|p| p.role.name).unwrap_or_else(|_| entry.role.clone());
+    notify(&name, &message.content.chars().take(120).collect::<String>());
+    Ok(())
+}
+
+/// 下一次主动问候等多久：四十分钟到两个小时之间，不固定。
+// ponytail: 拿当前时间的纳秒当随机数，够用；要可测就换成传进来的随机源
+fn greet_gap() -> i64 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as i64);
+    (40 + nanos % 80) * 60
+}
+
+/// 隔了一阵没说话，让用户最近在聊的那个角色自己开口说一句。条件不满足就什么都不做。
+/// `last` 记着上次问候时用户最新的那条消息：用户没回之前不再问第二次。
+async fn greet(handle: &AppHandle, now: i64, last: &mut i64) -> Result<(), String> {
+    let app = handle.state::<App>();
+    let cfg = config::load(&app.dir).map_err(err)?;
+    // 只在白天和晚上开口，夜里不打扰
+    let hour: u32 = schedule::format_local(now).get(11..13).and_then(|h| h.parse().ok()).unwrap_or(0);
+    let Some((slug, id, at)) = app.db.lock().map_err(err)?.last_user_message().map_err(err)? else { return Ok(()) };
+    let busy = app.running.lock().map_err(err)?.contains_key(&slug);
+    if !cfg.greet || !(9..23).contains(&hour) || now - at < 1800 || id == *last || busy {
+        return Ok(());
+    }
+    *last = id;
+    let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
+    let cfg = cfg.with_thinking(switchable.then_some(false));
+    let notice = format!(
+        "[Notice from the app, not written by the user]\nIt is now {}. The user last wrote to you about {} hours ago and has not asked you anything since.\n\
+         You feel like saying something to them, unprompted: one or two sentences, in your own voice. It can be something on your mind, something they told you earlier that you are wondering about, or simply that you were thinking of them. \
+         Do not offer help, do not ask whether they need anything, do not claim to have done or seen anything, and do not repeat what you said last time. Do not mention this notice.",
+        context::now_local(),
+        ((now - at) / 3600).max(1)
+    );
+    let message = speak(handle, &slug, &cfg, &notice, vec![], "", false).await?;
+    let name = role::persona(&app.dir, &slug).map(|p| p.role.name).unwrap_or(slug);
     notify(&name, &message.content.chars().take(120).collect::<String>());
     Ok(())
 }
@@ -664,7 +711,7 @@ async fn send(
     let (mcp_tools, _) = mcp::catalog(&cfg.mcp, false).await;
 
     // 锁只在同步段内持有，不跨 await
-    let (thread, messages, job) = {
+    let (thread, messages, job, attached) = {
         let db = app.db.lock().map_err(err)?;
         let thread = db.main_thread(&role.slug).map_err(err)?;
         if images.len() > library::MAX_UPLOADS {
@@ -678,13 +725,15 @@ async fn send(
         let history = db.history(thread).map_err(err)?;
         let (messages, budget) = prepare(&app, &db, &cfg, &persona, thread, &history)?;
         let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
+        // 用户最近发来的图：她画图时可以拿来当参考图。和发给模型看的是同一条（见 context）
+        let attached = history.iter().rev().find(|m| m.in_context && m.sender == "user" && !m.images.is_empty()).map(|m| m.images.clone()).unwrap_or_default();
         // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
-        (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?)
+        (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?, attached)
     };
 
-    let ask = Ask { pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.slug.clone(), model: model.clone() };
-    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools);
+    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools).with_attached(&attached);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -726,7 +775,7 @@ async fn send(
         }
         message
     };
-    let (id, reply) = (message.id, message.content.clone());
+    let (id, reply, used_tools) = (message.id, message.content.clone(), !message.tools.is_empty());
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
 
     // 回复已经交出去了，下面两件事放到后台，不让用户等。有办事模型就用它，通常比本地小模型稳
@@ -757,7 +806,9 @@ async fn send(
     }
     if cfg.judge {
         let judge_cfg = helper;
-        let limits = persona.limits;
+        // 判定模型只看得到这一问一答，看不到工具的结果，办事的回复常被误判成「编造」；
+        // 标错了模型下一轮就不记得刚查过什么。所以调过工具的回复只看情绪，不查底线
+        let limits = if used_tools { vec![] } else { persona.limits };
         tauri::async_runtime::spawn(async move {
             // 判定失败（模型不通等）就当没发生，不打扰对话
             let Ok(verdict) = judge::judge(&judge_cfg, &limits, &text, &reply).await else { return };
@@ -880,8 +931,16 @@ pub fn run() {
             });
             // 定时任务：每二十秒看一次有没有到点的。刚启动时先看一次，把应用关着时错过的补上
             let handle = app.handle().clone();
+            let (mut next_greet, mut greeted) = (0i64, 0i64);
             std::thread::spawn(move || loop {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                // 主动问候：时间不固定，刚启动时不问
+                if next_greet == 0 {
+                    next_greet = now + greet_gap();
+                } else if now >= next_greet {
+                    next_greet = now + greet_gap();
+                    let _ = tauri::async_runtime::block_on(greet(&handle, now, &mut greeted));
+                }
                 for entry in schedule::take_due(&handle.state::<App>().dir, now) {
                     // 一条失败（模型不通等）不影响下一条；失败的那条已经从清单里拿掉了，至少发个通知
                     if tauri::async_runtime::block_on(fire(&handle, &entry)).is_err() {

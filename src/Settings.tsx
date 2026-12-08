@@ -355,6 +355,9 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
       <Row title="猜你下一句" note="每句回复之后猜你接下来想说什么，显示在输入框里，按 Tab 填进去。每轮多一次模型调用">
         <Switch on={cfg.suggest} label="猜你下一句" onChange={(on) => save({ suggest: on })} />
       </Row>
+      <Row title="主动开口" note="你半个多小时没说话时，最近在聊的那个角色会自己找个时间说一句，间隔四十分钟到两个小时不等。夜里十一点到早上九点不开口，你没回之前不说第二次。应用开着才有">
+        <Switch on={cfg.greet} label="主动开口" onChange={(on) => save({ greet: on })} />
+      </Row>
 
       <header style={{ marginTop: 26 }}>
         <h2 className="h">TOOLS</h2>
@@ -368,7 +371,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
           ))}
         </div>
       </Row>
-      <Row title="执行命令" note="默认关闭。打开后角色可以提出要执行的命令，每一条都会先给你看原文，由你确认">
+      <Row title="执行命令" note="默认关闭。打开后角色可以提出要执行的命令，只读的命令（ls、cat、grep 这类）直接执行，但碰到家目录之外、点开头的文件或 Library 时照样问；其他的每一条都会先给你看原文，由你确认">
         <Switch on={cfg.agent.shell} label="允许角色提出要执行的命令" onChange={(on) => save({ agent_shell: on })} />
       </Row>
       <Row
@@ -398,6 +401,20 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             }}
           />
         </div>
+        <div className="field">
+          <label htmlFor="g-trust">完全放手的目录（一行一个）</label>
+          <textarea
+            id="g-trust"
+            rows={3}
+            spellCheck={false}
+            defaultValue={cfg.agent.trusted_dirs.join("\n")}
+            placeholder={"在这些目录里读写文件、执行以 cd 进去开头的命令，都不再问\n~/code/some-project"}
+            onBlur={(e) => {
+              const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
+              if (dirs.join("\n") !== cfg.agent.trusted_dirs.join("\n")) save({ agent_trusted_dirs: dirs });
+            }}
+          />
+        </div>
       </div>
       {remote.length > 0 && (
         <p className="notice">
@@ -407,6 +424,13 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
     </section>
   );
 }
+
+// 和 mflux-server 的 MODELS 对应
+const IMAGE_MODELS = [
+  ["z-image-turbo", "Z-Image Turbo", "最快，不能用参考图"],
+  ["flux3-klein", "FLUX 3 Image Klein", "能照着参考图画"],
+  ["qwen-image-edit", "Qwen-Image 2.1 Turbo Edit", "能照着参考图画，改图更准，慢一些"],
+] as const;
 
 function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boolean }) {
   const [status, setStatus] = useState<ImageStatus>();
@@ -465,6 +489,11 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
         <button className="btn ink" disabled={acting || external || status?.state === "starting"} onClick={toggle}>
           {running ? "停止" : "启动"}
         </button>
+      </Row>
+      <Row title="模型" note={`${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。一次只加载一个，换了之后下一张图会先卸载旧的再加载`}>
+        <select className="model-pick" value={cfg.image.model} aria-label="生图模型" onChange={(e) => save({ image_model: e.target.value })}>
+          {IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
       </Row>
       <Row title="需要时自动启动" note="生图时服务没在跑就先拉起">
         <Switch on={cfg.image.autostart} label="需要时自动启动" onChange={(on) => save({ image_autostart: on })} />

@@ -46,6 +46,10 @@ const ART_FILES = [
   ["sprites/pleased.png", "对话 · 还行"],
   ["sprites/listen.png", "对话 · 在听"],
   ["sprites/talk.png", "对话 · 说话中"],
+  ["refs/1.png", "画她时的参考图 1"],
+  ["refs/2.png", "画她时的参考图 2"],
+  ["refs/3.png", "画她时的参考图 3"],
+  ["refs/4.png", "画她时的参考图 4"],
 ] as const;
 
 export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, toast }: Props) {

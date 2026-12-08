@@ -44,6 +44,8 @@ models:
 #   feishu_cli: /完整路径/lark-cli    # 填了才有飞书的工具（只读：看会话、看消息、搜消息）
 #   allowed_dirs:                   # 角色能读写的目录，不写就不能读写文件
 #     - ~/Documents/notes
+#   trusted_dirs:                   # 完全放手的目录：在里面读写文件、执行命令都不再问
+#     - ~/code/some-project
 
 # 接入外部的工具服务（MCP）。每个服务以「- name:」开头，url 和 command 二选一。也可以在设置的“外部工具”里加。
 # mcp:
@@ -60,6 +62,7 @@ models:
 #   url: http://127.0.0.1:8188
 #   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
 #   autostart: true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
+#   model: z-image-turbo   # z-image-turbo / flux3-klein / qwen-image-edit；后两个能用参考图。服务一次只放一个模型
 "#;
 
 /// 一个可用的模型
@@ -112,6 +115,9 @@ pub struct Config {
     /// 回复之后猜用户下一句想说什么，显示在输入框里。每轮多一次模型调用
     #[serde(default = "yes")]
     pub suggest: bool,
+    /// 隔一阵没说话时，角色自己找个时间开口说一句。时间不固定
+    #[serde(default = "yes")]
+    pub greet: bool,
     #[serde(default)]
     pub image: crate::image::ImageConfig,
     #[serde(default)]
@@ -141,6 +147,8 @@ pub struct AgentConfig {
     pub model: String,
     /// 文件类工具能访问的目录。为空就没有文件工具
     pub allowed_dirs: Vec<String>,
+    /// 完全放手的目录：在里面读写文件、执行命令都不再问。也算在能访问的目录里
+    pub trusted_dirs: Vec<String>,
     /// 用户选过「以后不再问」的工具。只对改本机东西的那一级有效
     pub auto_approve: Vec<String>,
     /// 是否开放执行命令的工具。默认关
@@ -158,7 +166,7 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { model: String::new(), allowed_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), search_key: String::new(), calendar: true, feishu_cli: String::new() }
+        Self { model: String::new(), allowed_dirs: vec![], trusted_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), search_key: String::new(), calendar: true, feishu_cli: String::new() }
     }
 }
 
@@ -295,12 +303,15 @@ pub struct Patch {
     pub context_limit: Option<usize>,
     pub judge: Option<bool>,
     pub suggest: Option<bool>,
+    pub greet: Option<bool>,
     /// 整个 MCP 服务列表，给了就整体替换
     pub mcp: Option<Vec<crate::mcp::Server>>,
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
+    pub image_model: Option<String>,
     pub agent_model: Option<String>,
     pub agent_allowed_dirs: Option<Vec<String>>,
+    pub agent_trusted_dirs: Option<Vec<String>>,
     pub agent_auto_approve: Option<Vec<String>>,
     pub agent_shell: Option<bool>,
 }
@@ -343,6 +354,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if let Some(on) = patch.suggest {
         t.insert("suggest".into(), on.into());
     }
+    if let Some(on) = patch.greet {
+        t.insert("greet".into(), on.into());
+    }
     if let Some(servers) = &patch.mcp {
         for (i, s) in servers.iter().enumerate() {
             s.check().map_err(|e| Error::Msg(format!("{}：{e}", if s.name.is_empty() { "新服务" } else { &s.name })))?;
@@ -359,11 +373,13 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if let Some(on) = patch.judge {
         t.insert("judge".into(), on.into());
     }
-    let nested: [(&str, &str, Option<toml::Value>); 6] = [
+    let nested: [(&str, &str, Option<toml::Value>); 8] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
+        ("image", "model", patch.image_model.clone().map(Into::into)),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),
+        ("agent", "trusted_dirs", patch.agent_trusted_dirs.clone().map(Into::into)),
         ("agent", "auto_approve", patch.agent_auto_approve.clone().map(Into::into)),
         ("agent", "shell", patch.agent_shell.map(Into::into)),
     ];

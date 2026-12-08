@@ -24,6 +24,8 @@ pub struct ImageConfig {
     pub command: Vec<String>,
     /// 生图时服务没在跑，是否自动拉起
     pub autostart: bool,
+    /// 用哪个模型，名字见 mflux-server 的 MODELS。服务一次只放一个，换了它会先卸载再加载
+    pub model: String,
 }
 
 impl Default for ImageConfig {
@@ -42,6 +44,7 @@ impl Default for ImageConfig {
                 "8188".into(),
             ],
             autostart: true,
+            model: "z-image-turbo".into(),
         }
     }
 }
@@ -59,6 +62,11 @@ fn find_uv() -> String {
     .find(|p| p.exists())
     .map(|p| p.display().to_string())
     .unwrap_or_else(|| "uv".into())
+}
+
+/// 这个模型能不能用参考图。和 mflux-server 的 MODELS 对应
+pub fn takes_refs(model: &str) -> bool {
+    model != "z-image-turbo"
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -87,16 +95,23 @@ pub struct ImageRequest {
     /// `WxH`，默认 1024x1024
     pub size: Option<String>,
     pub seed: Option<u64>,
+    /// 参考图的本机路径。服务用的模型不支持参考图时会被忽略
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
-fn request_body(req: &ImageRequest) -> serde_json::Value {
+fn request_body(model: &str, req: &ImageRequest) -> serde_json::Value {
     let mut body = json!({
+        "model": model,
         "prompt": req.prompt,
         "size": req.size.as_deref().unwrap_or("1024x1024"),
         "response_format": "b64_json",
     });
     if let Some(seed) = req.seed {
         body["seed"] = seed.into();
+    }
+    if !req.refs.is_empty() {
+        body["reference_images"] = req.refs.clone().into();
     }
     body
 }
@@ -270,7 +285,7 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/')))
         .timeout(Duration::from_secs(600))
-        .json(&request_body(req))
+        .json(&request_body(&cfg.model, req))
         .send()
         .await?;
     let status = resp.status();
@@ -295,10 +310,10 @@ mod tests {
 
     #[test]
     fn builds_request_body() {
-        let req = |size: Option<&str>, seed| ImageRequest { prompt: "猫".into(), size: size.map(Into::into), seed };
-        let b = request_body(&req(None, None));
-        assert_eq!(b, json!({"prompt": "猫", "size": "1024x1024", "response_format": "b64_json"}));
-        assert_eq!(request_body(&req(Some("832x1216"), Some(7)))["seed"], 7);
+        let req = |size: Option<&str>, seed| ImageRequest { prompt: "猫".into(), size: size.map(Into::into), seed, refs: vec![] };
+        let b = request_body("flux3-klein", &req(None, None));
+        assert_eq!(b, json!({"model": "flux3-klein", "prompt": "猫", "size": "1024x1024", "response_format": "b64_json"}));
+        assert_eq!(request_body("x", &req(Some("832x1216"), Some(7)))["seed"], 7);
     }
 
     #[test]
@@ -314,7 +329,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let server = ImageServer::new(&dir);
         // 端口 9 (discard) 本机不会有服务
-        let cfg = ImageConfig { url: "http://127.0.0.1:9".into(), command: vec![], autostart: false };
+        let cfg = ImageConfig { url: "http://127.0.0.1:9".into(), command: vec![], autostart: false, model: "z-image-turbo".into() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert_eq!(rt.block_on(server.status(&cfg)), Status::Stopped { error: None });
         assert!(rt.block_on(server.start(&cfg)).is_err()); // command 为空不拉起
@@ -334,7 +349,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         let server = ImageServer::new(&dir);
-        let req = ImageRequest { prompt: "a red apple on a table".into(), size: Some("512x512".into()), seed: Some(1) };
+        let req = ImageRequest { prompt: "a red apple on a table".into(), size: Some("512x512".into()), seed: Some(1), refs: vec![] };
         let imgs = rt.block_on(generate(&server, &cfg, &req)).unwrap(); // autostart 拉起
         assert_eq!(imgs.len(), 1);
         assert!(Path::new(&imgs[0].path).exists() && imgs[0].b64.starts_with("iVBOR"));

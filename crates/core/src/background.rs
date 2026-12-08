@@ -10,7 +10,7 @@ use serde_json::json;
 /// 交到后台的一件事
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
-    Image { prompt: String, size: Option<String> },
+    Image { prompt: String, size: Option<String>, refs: Vec<String> },
     /// 交给子代理的一件事
     Task { task: String },
 }
@@ -35,14 +35,14 @@ impl Job {
     /// 做完之后挂到她那条回复上的工具记录：资料库靠它收录图片，调用记录里也看得到。
     pub fn record(&self, result: &Result<String, String>, image: Option<String>) -> ToolRecord {
         let (name, args) = match self {
-            Job::Image { prompt, size } => ("generate_image", json!({"prompt": prompt, "size": size})),
+            Job::Image { prompt, size, .. } => ("generate_image", json!({"prompt": prompt, "size": size})),
             Job::Task { task } => ("delegate", json!({"task": task})),
         };
         let (status, result) = match result {
             Ok(text) => ("ok", text.clone()),
             Err(e) => ("error", e.clone()),
         };
-        ToolRecord { name: name.into(), args: args.to_string(), result, status: status.into(), image }
+        ToolRecord { name: name.into(), args: args.to_string(), result, status: status.into(), image, confirmed: false }
     }
 
     /// 做完之后给主对话的通知。它以 user 的身份放在消息列表最后（有的模型模板不接受连着两条 assistant），
@@ -50,8 +50,9 @@ impl Job {
     pub fn notice(&self, result: &Result<String, String>) -> String {
         let body = match (self, result) {
             (Job::Image { prompt, .. }, Ok(_)) => format!(
-                "The picture you started drawing earlier is finished and is now shown to the user. It was drawn from this description: {prompt}\n\
-                 Say one short line about it in your own voice. Do not mention a file path."
+                "The picture you started drawing earlier is finished and is now shown to the user; it is attached here so you can see it. It was drawn from this description: {prompt}\n\
+                 Look at it and react the way you would when showing someone a picture you just made for them: one or two sentences, in your own voice, about something you actually see in it or how it turned out, \
+                 tied to what the two of you were talking about. Do not just announce that it is done, and do not reuse a sentence you already said earlier in this conversation. Do not mention a file path."
             ),
             (Job::Image { .. }, Err(e)) => format!("The picture you started drawing earlier could not be drawn: {e}\nTell the user briefly that it did not work and why."),
             (Job::Task { task }, Ok(report)) => format!(
@@ -76,7 +77,7 @@ mod tests {
 
     #[test]
     fn records_and_notices() {
-        let job = Job::Image { prompt: "a \"cat\"".into(), size: None };
+        let job = Job::Image { prompt: "a \"cat\"".into(), size: None, refs: vec![] };
         let done = job.record(&Ok("ok".into()), Some("/h/images/1.png".into()));
         assert_eq!((done.name.as_str(), done.status.as_str(), done.image.as_deref()), ("generate_image", "ok", Some("/h/images/1.png")));
         assert_eq!(serde_json::from_str::<Value>(&done.args).unwrap()["prompt"], "a \"cat\"");

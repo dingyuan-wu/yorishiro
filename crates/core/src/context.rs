@@ -84,16 +84,11 @@ pub fn now_local() -> String {
 
 /// 每一轮带几句台词做风格锚点
 const ANCHORS: usize = 4;
-/// 聊到第几轮才开始带。实测对话刚开始时带上，模型会把台词照搬进不相干的回复里
-/// （问「早」答「早。到了再说。」）；而开头几轮有提示词里的示例对话管着，本来也不需要
-const ANCHORS_FROM_TURN: usize = 8;
 
 /// 从台词里挑几句。每一轮往后挪一格，这样长聊下来每句都会轮到，而同一轮重试时挑到的又是同一批。
-/// `turn` 是这是第几轮（从 1 起）。前几轮不带。
+/// `turn` 是这是第几轮（从 1 起）。从第一轮就带：提示词里不再放示例对话，语气全靠这几句轮换的原话。
+/// 以前实测开头几轮带上会被照搬（问「早」答「早。到了再说。」），所以下面的说明写明这是别的场合说的话、不许引用。
 pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
-    if turn < ANCHORS_FROM_TURN {
-        return vec![];
-    }
     (0..ANCHORS.min(voice.len())).map(|i| voice[(turn * ANCHORS + i) % voice.len()].as_str()).collect()
 }
 
@@ -274,8 +269,9 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     if !x.voice.is_empty() {
         let lines: Vec<_> = x.voice.iter().map(|l| format!("「{l}」")).collect();
         note.push(format!(
-            "(A reminder of how you sound, in case the conversation has pulled you away from it. Samples of your tone: {}. \
-             They have nothing to do with the current topic: never reuse their words or content. Only match their length and tone.)",
+            "(Things you have said at other times, to other people, about other matters: {}. \
+             They are here only so you keep the sound of your own voice. Never quote them, never reuse their wording, \
+             and never bring up what they are about unless the user does. Match only their length and tone.)",
             lines.join(" ")
         ));
     }
@@ -333,7 +329,7 @@ mod tests {
     #[test]
     fn voice_anchors_rotate_and_go_last() {
         let voice: Vec<String> = (0..6).map(|i| format!("句{i}")).collect();
-        assert!(anchors(&voice, 1).is_empty() && anchors(&voice, 7).is_empty(), "前几轮不带");
+        assert_eq!(anchors(&voice, 1), ["句4", "句5", "句0", "句1"], "第一轮就带");
         assert_eq!(anchors(&voice, 9), ["句0", "句1", "句2", "句3"]);
         assert_eq!(anchors(&voice, 10), ["句4", "句5", "句0", "句1"], "下一轮往后挪，到头了绕回来");
         assert_eq!(anchors(&voice[..2], 9), ["句0", "句1"], "不够四句就全用");
@@ -343,8 +339,8 @@ mod tests {
         let out = assemble("p", &h, 100, &Extras { now: "T", voice: &anchors(&voice, 9), ..Default::default() });
         assert_eq!(out.len(), 3, "时间和锚点合成一条");
         let last = &out[2].content;
-        assert!(last.starts_with("(Current local time: T)\n(A reminder") && last.contains("「句0」 「句1」"));
-        assert!(last.contains("never reuse their words"));
+        assert!(last.starts_with("(Current local time: T)\n(Things you have said") && last.contains("「句0」 「句1」"));
+        assert!(last.contains("never reuse their wording"));
         assert_eq!(assemble("p", &h, 100, &Extras::default()).len(), 2, "都没有就不加");
     }
 
@@ -397,7 +393,7 @@ mod tests {
     #[test]
     fn abilities_plan_and_recent_work_are_carried() {
         use crate::db::ToolRecord;
-        let call = |name: &str, result: &str| ToolRecord { name: name.into(), args: r#"{"path":"a.md"}"#.into(), result: result.into(), status: "ok".into(), image: None };
+        let call = |name: &str, result: &str| ToolRecord { name: name.into(), args: r#"{"path":"a.md"}"#.into(), result: result.into(), status: "ok".into(), image: None, confirmed: false };
         let mut h = vec![msg(1, "user", "读一下", true), msg(2, "assistant", "读了。", true), msg(3, "user", "继续", true)];
         h[1].tools = vec![call("read_file", &"长".repeat(500)), call("write_file", "Saved.")];
         let x = Extras { abilities: "(You cannot run commands.)", plan: "[x] 读\n[ ] 写", ..Default::default() };

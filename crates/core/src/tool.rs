@@ -52,6 +52,8 @@ pub struct Output {
     pub image: Option<Image>,
     /// 用户在确认卡片上点了取消
     pub declined: bool,
+    /// 执行前问过用户，用户点了确认
+    pub confirmed: bool,
 }
 
 impl Output {
@@ -74,6 +76,8 @@ pub struct Card {
     pub risk: Risk,
     /// 能不能选「以后不再问」
     pub can_always: bool,
+    /// 第一行的内容用户可以改，改完的由 `Approver::edited` 取回
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -88,6 +92,10 @@ pub enum Decision {
 /// 向用户要确认的一方。
 pub trait Approver: Sync {
     fn ask(&self, card: Card) -> impl Future<Output = Decision> + Send;
+    /// 用户在刚才那张卡片上改过的内容；没改或者这个实现不支持就是 None。
+    fn edited(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 没有人可以问的场合：一律拒绝。
@@ -103,6 +111,7 @@ impl Approver for NoApprover {
 pub struct Pending {
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
+    edits: Mutex<HashMap<u64, String>>,
 }
 
 impl Pending {
@@ -116,6 +125,18 @@ impl Pending {
     }
 
     /// 等的那一方已经不在了（比如这一轮被停止）就什么都不做。
+    /// 带着用户在卡片上改过的内容回应。
+    pub fn resolve_with(&self, id: u64, decision: Decision, edit: Option<String>) {
+        if let (Some(edit), Ok(mut edits)) = (edit, self.edits.lock()) {
+            edits.insert(id, edit);
+        }
+        self.resolve(id, decision);
+    }
+
+    pub fn take_edit(&self, id: u64) -> Option<String> {
+        self.edits.lock().ok()?.remove(&id)
+    }
+
     pub fn resolve(&self, id: u64, decision: Decision) {
         if let Some(tx) = self.waiting.lock().ok().and_then(|mut w| w.remove(&id)) {
             let _ = tx.send(decision);
@@ -140,12 +161,14 @@ pub struct Tools<'a, A> {
     sub: bool,
     /// 从 MCP 服务接进来的工具
     mcp: &'a [crate::mcp::Tool],
+    /// 用户在对话里最近发来的图片（本机路径），画图时可以当参考图
+    attached: &'a [String],
 }
 
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[] }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[], attached: &[] }
     }
 
     /// 子代理的工具表：只留只读的（列目录、读文件、抓网页）。
@@ -157,6 +180,12 @@ impl<'a, A: Approver> Tools<'a, A> {
     /// 带上从 MCP 服务接进来的工具（先用 `mcp::catalog` 问到手）。
     pub fn with_mcp(mut self, tools: &'a [crate::mcp::Tool]) -> Self {
         self.mcp = tools;
+        self
+    }
+
+    /// 用户最近发来的图片，画图时 `use_attached` 用的就是这些。
+    pub fn with_attached(mut self, paths: &'a [String]) -> Self {
+        self.attached = paths;
         self
     }
 
@@ -174,7 +203,7 @@ impl<'a, A: Approver> Tools<'a, A> {
     /// 告诉模型它现在实际能做什么、不能做什么。每一句都从配置现算，所以和真实的工具表对得上。
     /// 目的是让它不再许诺做不到的事（比如「我给你送过去」）。
     pub fn abilities(&self) -> String {
-        let dirs = &self.cfg.agent.allowed_dirs;
+        let dirs = file_dirs(self.cfg);
         let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
         let mut extra = String::from(" You can save documents you write into the user's library with write_document; the library (资料库) is a panel in the app that lists your pictures, saved documents and the pages you read. write_document is the only way to put a document there: a file written anywhere else, by any other means, does not show up in it. You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
         if self.cfg.agent.calendar {
@@ -189,7 +218,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             extra.push_str(&format!(" You also have tools from these connected services: {}; their names start with mcp_.", services.join(", ")));
         }
         let search = if self.cfg.agent.search_url.is_empty() { "You have no web search: you can only read a page when you know its address." } else { "You can search the web and read web pages." };
-        let shell = if self.cfg.agent.shell { "You can run shell commands, each one confirmed by the user." } else { "You cannot run commands." };
+        let shell = if self.cfg.agent.shell { "You can run shell commands; ones that change anything are confirmed by the user first." } else { "You cannot run commands." };
         format!(
             "(What you can actually do, through your tools and nothing else: remember things about the user; {files} {shell} \
              {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper.{extra} \
@@ -256,7 +285,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 timeout: short,
             },
         ]);
-        if !self.cfg.agent.allowed_dirs.is_empty() {
+        if !file_dirs(self.cfg).is_empty() {
             out.push(Spec {
                 name: "list_dir",
                 description: "List the files and folders in a directory on the user's computer. Only the allowed directories can be accessed.",
@@ -399,7 +428,7 @@ impl<'a, A: Approver> Tools<'a, A> {
         if self.cfg.agent.shell {
             out.push(Spec {
                 name: "run_shell",
-                description: "Run a shell command on the user's Mac and return its output. The user sees the exact command and must confirm every time.",
+                description: "Run a shell command on the user's Mac and return its output. Commands that only read run directly, as long as every path is inside the home directory (not a dotfile or dot-directory, not ~/Library) or an allowed directory: ls, cat, head, tail, wc, grep, rg, find, stat, du, diff, git status/log/diff/show, chained with `cd <dir> &&`, `&&`, `;` and pipes into sort/uniq/cut/head/tail/wc/grep; quotes, globs and `2>/dev/null` are fine. Avoid `$`, backslashes and other redirection in them. Anything else the user sees and must confirm.",
                 parameters: json!({"type": "object", "properties": {"command": {"type": "string", "description": "The command line to run with zsh, from the home directory."}}, "required": ["command"]}),
                 risk: Risk::External,
                 timeout: Duration::from_secs(60),
@@ -423,12 +452,15 @@ impl<'a, A: Approver> Tools<'a, A> {
         });
         out.push(Spec {
             name: "generate_image",
-            description: "Draw a picture with the local image model. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
+            description: "Draw a picture with the local image model. The user is shown your prompt first and may edit it or cancel. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
             parameters: json!({"type": "object", "properties": {
-                "prompt": {"type": "string", "description": "What to draw, written in English, with concrete visual detail."},
+                "prompt": {"type": "string", "description": "What to draw, written in English, with concrete visual detail. When reference pictures are given, describe what to make of them (pose, angle, scene, changes) and refer to the person or thing as \"the character in the reference image\" instead of describing their looks again from memory."},
+                "use_attached": {"type": "boolean", "description": "true when the user sent a picture in this conversation and wants it used: drawn after it, changed, or the same person or thing shown differently. That picture is then the only reference given to the image model, and it wins over anything you remember about how things look."},
+                "with_me": {"type": "boolean", "description": "true when you yourself appear in the picture. Your own reference pictures are then given to the image model, unless the user's picture is used."},
                 "size": {"type": "string", "description": "Optional. WIDTHxHEIGHT, for example 1024x1024 (default), 832x1216 for portrait, 1216x832 for landscape."}
             }, "required": ["prompt"]}),
-            risk: Risk::Read,
+            // 每次都把提示词给用户看，可以改
+            risk: Risk::External,
             // 首次要加载模型，单独放宽
             timeout: Duration::from_secs(600),
         });
@@ -468,16 +500,18 @@ impl<'a, A: Approver> Tools<'a, A> {
             if risk == Risk::External {
                 lines.push(("为什么问".into(), "这一轮里已经读过本机的数据，往外发之前需要你确认".into()));
             }
-            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write };
+            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write, editable: false };
             if self.approver.ask(card).await == Decision::Deny {
                 return Output { text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(), declined: true, ..Default::default() };
             }
         }
-        match tokio::time::timeout(Duration::from_secs(90), crate::mcp::call(server, &tool.remote, &args)).await {
+        let mut out = match tokio::time::timeout(Duration::from_secs(90), crate::mcp::call(server, &tool.remote, &args)).await {
             Ok(Ok(text)) => Output::ok(truncate(text)),
             Ok(Err(e)) => Output::err(e),
             Err(_) => Output::err(format!("`{}` timed out.", tool.name)),
-        }
+        };
+        out.confirmed = risk != Risk::Read && !skip;
+        out
     }
 
     /// 实际给出去的工具：子代理只拿只读的那几个。
@@ -510,7 +544,15 @@ impl<'a, A: Approver> Tools<'a, A> {
 
         // 要不要先问用户。等用户的时间不算进工具的超时
         // 读过本机的数据之后，往外发的两条路（网址、搜索词）都要先问
-        let risk = if matches!(name, "fetch_url" | "web_search") && self.read_local.load(Ordering::SeqCst) { Risk::External } else { spec.risk };
+        let risk = if matches!(name, "fetch_url" | "web_search") && self.read_local.load(Ordering::SeqCst) {
+            Risk::External
+        } else if name == "run_shell" && (shell_read_only(self.cfg, &s("command")) || shell_in_trusted(self.cfg, &s("command"))) {
+            Risk::Read
+        } else if name == "write_file" && trusted(self.cfg, &s("path")) {
+            Risk::Read
+        } else {
+            spec.risk
+        };
         let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| n == name);
         if risk != Risk::Read && !skip {
             // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
@@ -569,7 +611,14 @@ impl<'a, A: Approver> Tools<'a, A> {
                     feishu(&self.cfg.agent.feishu_cli, &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "20", "--no-reactions"], FEISHU_MESSAGES, "No messages in this chat.").await
                 }
                 "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.").await,
-                "generate_image" => return self.generate_image(s("prompt"), args["size"].as_str()).await,
+                "generate_image" => {
+                    // 用户在卡片上改过提示词就用改过的
+                    let prompt = self.approver.edited().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| s("prompt").to_string());
+                    let refs = self.refs(&args);
+                    let mut out = self.generate_image(&prompt, args["size"].as_str(), refs).await;
+                    out.confirmed = true;
+                    return out;
+                }
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
             .map_or_else(Output::err, Output::ok)
@@ -579,13 +628,14 @@ impl<'a, A: Approver> Tools<'a, A> {
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
         // 记忆里是用户的私事，读过它也算读过本机数据
-        if out.ok && matches!(name, "list_dir" | "read_file" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
+        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
             self.read_local.store(true, Ordering::SeqCst);
         }
         // 技能的说明要完整给到模型，不受输出长度的限制
         if name != "skill" {
             out.text = truncate(out.text);
         }
+        out.confirmed = risk != Risk::Read && !skip;
         out
     }
 
@@ -604,6 +654,25 @@ impl<'a, A: Approver> Tools<'a, A> {
                 ("写入文件", lines)
             }
             "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
+            "generate_image" => {
+                let mut lines = vec![line("提示词", s("prompt")), line("尺寸", if s("size").is_empty() { "1024x1024".into() } else { s("size") })];
+                let (sent, own) = (self.sent_refs(&args).len(), self.own_refs(&args).len());
+                if args["use_attached"].as_bool().unwrap_or(false) || args["with_me"].as_bool().unwrap_or(false) {
+                    let mut said = vec![];
+                    if args["use_attached"].as_bool().unwrap_or(false) {
+                        said.push(if sent == 0 { "对话里没有找到你发的图".into() } else { format!("你发的 {sent} 张") });
+                    }
+                    // 用户给了图就只用用户的，角色自己的不带
+                    if args["with_me"].as_bool().unwrap_or(false) && sent == 0 {
+                        said.push(if own == 0 { "这个角色还没有放参考图".into() } else { format!("她的 {own} 张") });
+                    }
+                    if !image::takes_refs(&self.cfg.image.model) {
+                        said.push(format!("当前模型 {} 用不了参考图，会被忽略", self.cfg.image.model));
+                    }
+                    lines.push(line("参考图", said.join("；")));
+                }
+                ("画图", lines)
+            }
             "run_shell" => ("执行命令", vec![line("命令", s("command")), line("工作目录", dirs::home_dir().unwrap_or_default().display().to_string())]),
             "fetch_url" => ("访问网页", vec![line("网址", s("url")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             "calendar_add" => ("加到日历", vec![line("标题", s("title")), line("开始", s("start")), line("结束", s("end"))]),
@@ -611,15 +680,31 @@ impl<'a, A: Approver> Tools<'a, A> {
             "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
-        Ok(Card { tool: name.into(), title: title.into(), lines, risk, can_always: risk == Risk::Write })
+        Ok(Card { tool: name.into(), title: title.into(), lines, risk, can_always: risk == Risk::Write && name != "generate_image", editable: name == "generate_image" })
     }
 
-    async fn generate_image(&self, prompt: &str, size: Option<&str>) -> Output {
+    /// 画图要带的参考图：用户给了就只用用户的，没给才用角色自己的；模型最多收 4 张。
+    fn refs(&self, args: &Value) -> Vec<String> {
+        let mut refs = self.sent_refs(args);
+        if refs.is_empty() {
+            refs = self.own_refs(args);
+        }
+        refs.truncate(4);
+        refs
+    }
+    fn sent_refs(&self, args: &Value) -> Vec<String> {
+        if args["use_attached"].as_bool().unwrap_or(false) { self.attached.to_vec() } else { vec![] }
+    }
+    fn own_refs(&self, args: &Value) -> Vec<String> {
+        if args["with_me"].as_bool().unwrap_or(false) { crate::role::refs(self.home, self.role) } else { vec![] }
+    }
+
+    async fn generate_image(&self, prompt: &str, size: Option<&str>, refs: Vec<String>) -> Output {
         if let Some(spawner) = self.background {
-            spawner.spawn(Job::Image { prompt: prompt.into(), size: size.map(Into::into) });
+            spawner.spawn(Job::Image { prompt: prompt.into(), size: size.map(Into::into), refs });
             return Output::ok(STARTED.into());
         }
-        let req = ImageRequest { prompt: prompt.into(), size: size.map(Into::into), seed: None };
+        let req = ImageRequest { prompt: prompt.into(), size: size.map(Into::into), seed: None, refs };
         match image::generate(self.images, &self.cfg.image, &req).await {
             Ok(images) => match images.into_iter().next() {
                 Some(img) => Output {
@@ -627,6 +712,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                     ok: true,
                     image: Some(img),
                     declined: false,
+                    confirmed: false,
                 },
                 None => Output::err("the image service returned no image."),
             },
@@ -636,7 +722,9 @@ impl<'a, A: Approver> Tools<'a, A> {
 }
 
 /// 交到后台之后给模型的回话
-const STARTED: &str = "Started in the background. It is NOT done yet. Tell the user briefly that you have started on it; do not describe a result. You will be told when it is finished.";
+const STARTED: &str = "Started in the background. It is NOT done yet and you have not seen it, so do not describe a result; you will be told when it is finished. \
+    Answer the user naturally, in your own voice, as the conversation goes: you can mention in passing that you are on it, but that need not be the whole reply. \
+    Do not reuse a sentence you already said earlier in this conversation.";
 
 /// 任务清单的文件。每个角色一份
 pub fn plan_file(home: &Path, role: &str) -> PathBuf {
@@ -712,16 +800,36 @@ pub(crate) fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// 文件类工具能访问的目录：允许的加上完全放手的。
+fn file_dirs(cfg: &Config) -> Vec<String> {
+    [&cfg.agent.allowed_dirs[..], &cfg.agent.trusted_dirs[..]].concat()
+}
+
+/// 这个路径（可以还不存在，看它所在的目录）是不是在用户完全放手的目录里。
+fn trusted(cfg: &Config, path: &str) -> bool {
+    let p = expand(path.trim());
+    let Some(real) = p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))) else { return false };
+    cfg.agent.trusted_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d))
+}
+
+/// 以 `cd <完全放手的目录> &&` 开头的命令。
+// ponytail: 只看命令从哪个目录起跑，不管它后面碰了哪里（cd 进去再 rm 别处也会放行）。
+// 这是用户对这个目录说了「都不用问」的含义；要收紧就得给命令套沙箱。
+fn shell_in_trusted(cfg: &Config, command: &str) -> bool {
+    let Some((dir, rest)) = command.trim_start().strip_prefix("cd ").and_then(|c| c.trim_start().split_once(char::is_whitespace)) else { return false };
+    rest.trim_start().starts_with("&&") && Path::new(&expand(dir)).is_dir() && trusted(cfg, dir)
+}
+
 /// 把模型给的路径解析成真实路径，并确认它在允许的目录里。
 /// 先解析符号链接再比较，所以放在允许目录里、指向外面的链接进不去。
 fn resolve(cfg: &Config, path: &str) -> Result<PathBuf, String> {
-    let allowed = cfg.agent.allowed_dirs.join(", ");
+    let allowed = file_dirs(cfg).join(", ");
     let p = expand(path.trim());
     if !p.is_absolute() {
         return Err(format!("`{path}` is not an absolute path. Allowed directories: {allowed}."));
     }
     let real = p.canonicalize().map_err(|_| format!("`{path}` does not exist."))?;
-    let inside = cfg.agent.allowed_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d));
+    let inside = file_dirs(cfg).iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d));
     if !inside {
         return Err(format!("`{path}` is outside the directories the user allowed. Allowed directories: {allowed}."));
     }
@@ -837,6 +945,178 @@ async fn run_shell(command: &str) -> Result<String, String> {
         }
     }
     Ok(report)
+}
+
+enum Tok {
+    /// 去掉引号之后的词；`glob` 是说里面有没加引号的通配符
+    Word { text: String, glob: bool },
+    Op(&'static str),
+}
+
+/// 把命令行切成词和连接符。只认引号、通配符、`|`、`&&`、`||`、`;`，
+/// 遇到变量、命令替换、反斜杠、重定向这些说不准的写法就返回 None。
+fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
+    // 丢掉报错信息不改变命令做什么
+    let src = command.replace("2>/dev/null", "").replace("2>&1", "");
+    let mut out = vec![];
+    let mut cur: Option<(String, bool)> = None;
+    let mut chars = src.chars().peekable();
+    fn flush(cur: &mut Option<(String, bool)>, out: &mut Vec<Tok>) {
+        if let Some((text, glob)) = cur.take() {
+            out.push(Tok::Word { text, glob });
+        }
+    }
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => flush(&mut cur, &mut out),
+            '\'' => {
+                let word = cur.get_or_insert_with(Default::default);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.0.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let word = cur.get_or_insert_with(Default::default);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' => return None,
+                        '\\' => match chars.next()? {
+                            c @ ('$' | '`' | '"' | '\\') => word.0.push(c),
+                            c => word.0.extend(['\\', c]),
+                        },
+                        c => word.0.push(c),
+                    }
+                }
+            }
+            '|' | '&' | ';' => {
+                flush(&mut cur, &mut out);
+                let double = chars.next_if_eq(&c).is_some();
+                out.push(Tok::Op(match (c, double) {
+                    ('|', false) => "|",
+                    ('|', true) => "||",
+                    ('&', true) => "&&",
+                    (';', false) => ";",
+                    _ => return None,
+                }));
+            }
+            '*' | '?' | '[' | ']' => {
+                let word = cur.get_or_insert_with(Default::default);
+                word.0.push(c);
+                word.1 = true;
+            }
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '>' | '!' | '#' | '\n' => return None,
+            // 词首的 = 和 ~用户名 会被 zsh 展开成别的路径
+            '=' if cur.is_none() => return None,
+            '~' if cur.is_none() && !chars.peek().is_none_or(|n| "/ \t|&;".contains(*n)) => return None,
+            c => cur.get_or_insert_with(Default::default).0.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    Some(out)
+}
+
+/// 这条命令是不是只读、而且只碰可以直接读的地方。是的话不用问用户。拿不准的一律去问。
+// ponytail: 只看命令里写出来的路径。递归的命令（grep -r、find）会读到目录里的 .env 这类文件，
+// 加上 -L 还会跟着符号链接出去。要堵就得按命令解析每个参数的含义。
+fn shell_read_only(cfg: &Config, command: &str) -> bool {
+    const INFO: &[&str] = &["pwd", "date", "whoami", "uname", "which", "echo"];
+    const READ: &[&str] = &["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "stat", "du", "diff", "git", "sort", "uniq", "cut", "basename", "dirname"];
+    const GIT: &[&str] = &["status", "log", "diff", "show", "blame", "ls-files", "rev-parse"];
+    // 会写文件或者执行别的程序的参数
+    const WRITES: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls"];
+    const WRITE_PREFIXES: &[&str] = &["--output", "--pre", "-fprint", "--hostname-bin"];
+    let Some(tokens) = shell_tokens(command) else { return false };
+    let mut cwd = dirs::home_dir().unwrap_or_default();
+    // 能直接读的地方：允许的目录，加上家目录里不带点开头、也不在 Library 底下的部分。
+    // 点开头的多半是配置和密钥（.ssh、.aws、.env），Library 里是别的应用的数据
+    let home = cwd.canonicalize().unwrap_or_default();
+    let inside = |p: &Path| -> Result<PathBuf, String> {
+        resolve(cfg, &p.display().to_string()).or_else(|e| {
+            let real = p.canonicalize().map_err(|_| e.clone())?;
+            let mut rest = real.strip_prefix(&home).map_err(|_| e.clone())?.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let plain = rest.clone().all(|c| !c.starts_with('.')) && rest.next().as_deref() != Some("Library");
+            if plain { Ok(real) } else { Err(e) }
+        })
+    };
+    let segments: Vec<&[Tok]> = tokens.split(|t| matches!(t, Tok::Op(_))).collect();
+    let ops: Vec<&str> = tokens.iter().filter_map(|t| if let Tok::Op(op) = t { Some(*op) } else { None }).collect();
+    for (i, segment) in segments.iter().enumerate() {
+        let words: Vec<(&str, bool)> = segment.iter().filter_map(|t| if let Tok::Word { text, glob } = t { Some((text.as_str(), *glob)) } else { None }).collect();
+        let Some((&(cmd, false), args)) = words.split_first() else { return false };
+        let piped_in = i > 0 && ops[i - 1] == "|";
+        let next = ops.get(i).copied();
+        let at = |cwd: &Path, v: &str| if v.starts_with(['/', '~']) { expand(v) } else { cwd.join(v) };
+        if cmd == "cd" {
+            // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑
+            let [(dir, false)] = args else { return false };
+            match inside(&at(&cwd, dir)) {
+                Ok(dir) if dir.is_dir() && !piped_in && next == Some("&&") => cwd = dir,
+                _ => return false,
+            }
+            continue;
+        }
+        if INFO.contains(&cmd) {
+            if args.iter().any(|a| a.1) {
+                return false;
+            }
+            continue;
+        }
+        let texts: Vec<&str> = args.iter().map(|a| a.0).collect();
+        if !READ.contains(&cmd)
+            || texts.iter().any(|a| WRITES.contains(a) || WRITE_PREFIXES.iter().any(|p| a.starts_with(p)))
+            || (cmd == "sort" && texts.contains(&"-o"))
+            // uniq 的第二个参数是输出文件
+            || (cmd == "uniq" && texts.iter().any(|a| !a.starts_with('-')))
+        {
+            return false;
+        }
+        if cmd == "git" {
+            let sub = if let ["-C", _, sub, ..] = texts[..] { Some(sub) } else { texts.first().copied() };
+            if !sub.is_some_and(|s| GIT.contains(&s)) {
+                return false;
+            }
+        }
+        // 每个指到真实文件的参数都得在允许的目录里
+        let mut paths = 0;
+        for &(arg, glob) in args {
+            let (flag, value) = match arg.split_once('=') {
+                Some((_, v)) => (false, v),
+                None => (arg.starts_with('-'), arg),
+            };
+            if flag {
+                // -f/etc/passwd 这种贴在一起的写法分不清，去问
+                if value.contains('/') {
+                    return false;
+                }
+                continue;
+            }
+            let wild = if glob { value.find(['*', '?', '[']) } else { None };
+            let target = match wild {
+                // 通配符展开出来的东西都在它前面那一层目录底下，只要中间没有 ..
+                Some(_) if value.contains("..") => return false,
+                Some(n) => match value[..n].rfind('/') {
+                    Some(slash) => at(&cwd, &value[..=slash]),
+                    None => cwd.clone(),
+                },
+                None => at(&cwd, value),
+            };
+            if wild.is_some() || target.symlink_metadata().is_ok() {
+                if inside(&target).is_err() {
+                    return false;
+                }
+                paths += 1;
+            }
+        }
+        // 没给路径、也没有上一段的输出可读，读的就是当前目录（ls、grep -r）
+        if !piped_in && paths == 0 && inside(&cwd).is_err() {
+            return false;
+        }
+    }
+    !segments.is_empty()
 }
 
 pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
@@ -1231,11 +1511,35 @@ mod tests {
     fn slow_tools_are_handed_to_the_background() {
         let (d, cfg, images) = setup("background");
         let spawner = Recorder(Mutex::new(vec![]));
-        let tools = Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner);
+        // 画图前把提示词给用户看：没人可问就不画，用户改过就按改过的画
+        assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat"}"#)).declined);
+        struct Rewrites;
+        impl Approver for Rewrites {
+            async fn ask(&self, card: Card) -> Decision {
+                assert!(card.editable && !card.can_always && card.lines[0] == ("提示词".to_string(), "a cat".to_string()));
+                Decision::Approve
+            }
+            fn edited(&self) -> Option<String> {
+                Some("a dog".into())
+            }
+        }
+        block_on(Tools::new(&cfg, &images, &Rewrites, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat"}"#));
+        assert_eq!(spawner.0.lock().unwrap().drain(..).collect::<Vec<_>>(), [Job::Image { prompt: "a dog".into(), size: None, refs: vec![] }]);
+        let yes = user(Decision::Approve);
+        let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner);
         let a = block_on(tools.run("generate_image", r#"{"prompt":"a cat","size":"832x1216"}"#));
         let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
         assert!(a.ok && b.ok && a.image.is_none() && a.text.contains("NOT done yet") && b.text == a.text, "马上返回，不说结果");
-        assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: "a cat".into(), size: Some("832x1216".into()) }, Job::Task { task: "年糕的做法".into() }]);
+        assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: "a cat".into(), size: Some("832x1216".into()), refs: vec![] }, Job::Task { task: "年糕的做法".into() }]);
+        // 用户发来的图：要了才当参考图带上
+        spawner.0.lock().unwrap().clear();
+        let sent = vec!["/u/paste-0.png".to_string()];
+        let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner).with_attached(&sent);
+        block_on(tools.run("generate_image", r#"{"prompt":"x"}"#));
+        block_on(tools.run("generate_image", r#"{"prompt":"x","use_attached":true}"#));
+        block_on(tools.run("generate_image", r#"{"prompt":"x","use_attached":true,"with_me":true}"#));
+        let refs: Vec<_> = spawner.0.lock().unwrap().iter().map(|j| match j { Job::Image { refs, .. } => refs.clone(), _ => vec![] }).collect();
+        assert_eq!(refs, [vec![], sent.clone(), sent.clone()], "用户给了图就只用用户的");
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -1298,6 +1602,66 @@ mod tests {
     }
 
     #[test]
+    fn read_only_shell_inside_allowed_dirs_skips_confirmation() {
+        let (d, mut cfg, images) = setup("shell-ro");
+        cfg.agent.shell = true;
+        let ok = d.join("ok").canonicalize().unwrap();
+        std::fs::write(ok.join("a.txt"), "x\n").unwrap();
+        std::fs::write(d.join("secret.txt"), "s").unwrap();
+        let (ok, out) = (ok.display().to_string(), d.canonicalize().unwrap().display().to_string());
+        for (cmd, free) in [
+            (format!("cat {ok}/a.txt"), true),
+            (format!("ls -la {ok}"), true),
+            (format!("grep -rn x {ok} | sort | head -3"), true),
+            (format!("git -C {ok} status"), true),
+            ("pwd".into(), true),
+            (format!(r#"cd {ok} && echo "=== a ===" && cat a.txt 2>/dev/null | head -20"#), true),
+            (format!("cd {ok} && ls -la && git log"), true),
+            (format!(r#"cd {ok} && find . -maxdepth 2 -iname "readme*" -o -name "*.md" 2>/dev/null | grep -iE "a|b""#), true),
+            (format!(r#"cd {ok} && grep -rniE "x|y" . --include=*.txt"#), true),
+            (format!(r#"grep -rniE "x|y" {ok} --include=*.txt"#), true),
+            (format!("cat {ok}/*.txt"), true),
+            ("ls".into(), true),                                    // 家目录本身可以看
+            ("ls -la ~/Library".into(), false),                     // 别的应用的数据
+            ("cd ~/Library && ls".into(), false),
+            ("cat /etc/hosts".into(), false),                       // 家目录之外
+            (format!("cat {out}/secret.txt"), false),               // 允许目录之外
+            (format!(r#"cat "{out}/secret.txt""#), false),
+            (format!("cat {ok}/../secret.txt"), false),
+            (format!("cat {ok}/*/../../secret.txt"), false),
+            (format!("cd {out} && cat secret.txt"), false),
+            (format!("cd {ok}; cat a.txt"), false),
+            (format!("cd {ok} && cat ../secret.txt"), false),
+            (format!("cat {ok}/a.txt > {ok}/b.txt"), false),
+            (format!("cat {ok}/a.txt && rm {ok}/a.txt"), false),
+            (format!("cat {ok}/a.txt | sh"), false),
+            (format!("cat $(echo {ok}/a.txt)"), false),
+            (format!(r#"cat "$HOME/x""#), false),
+            (format!("find {ok} -delete"), false),
+            (format!("sort {ok}/a.txt -o {ok}/a.txt"), false),
+            (format!("git -C {ok} push"), false),
+            (format!("rm {ok}/a.txt"), false),
+            (format!("cat {ok}/a.txt &"), false),
+            ("".into(), false),
+        ] {
+            assert_eq!(shell_read_only(&cfg, &cmd), free, "{cmd}");
+        }
+        // 完全放手的目录：从里面起跑的命令、写进去的文件都不问
+        cfg.agent.trusted_dirs = vec![ok.clone()];
+        assert!(shell_in_trusted(&cfg, &format!("cd {ok} && go test ./... > out.log")));
+        assert!(!shell_in_trusted(&cfg, &format!("cd {out} && rm secret.txt")));
+        assert!(!shell_in_trusted(&cfg, &format!("cd {ok}; rm a.txt")));
+        assert!(!shell_in_trusted(&cfg, &format!("rm {ok}/a.txt")));
+        let wrote = block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("write_file", &json!({"path": format!("{ok}/new.md"), "content": "hi"}).to_string()));
+        assert!(wrote.ok && !wrote.confirmed, "{}", wrote.text);
+        assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("write_file", &json!({"path": format!("{out}/new.md"), "content": "hi"}).to_string())).text.contains("outside"));
+        // 免确认的真的不问；没人可问也能跑
+        let out = block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("run_shell", &json!({"command": format!("cat {ok}/a.txt")}).to_string()));
+        assert_eq!((out.text.as_str(), out.confirmed), ("exit code: 0\nstdout:\nx", false));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn shell_is_off_by_default_and_always_asks() {
         let (d, mut cfg, images) = setup("shell");
         let yes = user(Decision::Approve);
@@ -1307,7 +1671,7 @@ mod tests {
         cfg.agent.auto_approve = vec!["run_shell".into()]; // 写进免确认名单也没用
         let tools = Tools::new(&cfg, &images, &yes, &d);
         let out = block_on(tools.run("run_shell", r#"{"command":"echo hi; echo oops >&2; exit 3"}"#));
-        assert_eq!(out.text, "exit code: 3\nstdout:\nhi\nstderr:\noops");
+        assert_eq!((out.text.as_str(), out.confirmed), ("exit code: 3\nstdout:\nhi\nstderr:\noops", true));
         let card = yes.1.lock().unwrap()[0].clone();
         assert_eq!((card.risk, card.can_always, card.lines[0].1.as_str()), (Risk::External, false, "echo hi; echo oops >&2; exit 3"));
         std::fs::remove_dir_all(d).unwrap();
@@ -1376,7 +1740,8 @@ mod tests {
         let (d, mut cfg, images) = setup("image");
         cfg.image.url = "http://127.0.0.1:9".into();
         cfg.image.autostart = false;
-        let tools = Tools::new(&cfg, &images, &NoApprover, &d);
+        let yes = user(Decision::Approve);
+        let tools = Tools::new(&cfg, &images, &yes, &d);
         let out = block_on(tools.run("generate_image", r#"{"prompt":"a cat"}"#));
         assert!(!out.ok && out.text.contains("could not generate the image"), "{}", out.text);
         std::fs::remove_dir_all(d).unwrap();

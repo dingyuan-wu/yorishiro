@@ -1,6 +1,14 @@
 # mflux-server
 
-Yorishiro 的本地图像生成服务：用 [mflux](https://github.com/mflux-community/mflux)（Apple MLX）跑 Z-Image Turbo，模型常驻内存，接口兼容 OpenAI 的 `POST /v1/images/generations`。
+Yorishiro 的本地图像生成服务：用 [mflux](https://github.com/mflux-community/mflux)（Apple MLX）跑本地模型，模型常驻内存，接口兼容 OpenAI 的 `POST /v1/images/generations`。
+
+| `model` | 目录（在 `--models-dir` 下） | 参考图 | 默认步数 |
+|---|---|---|---|
+| `z-image-turbo` | `z-image-turbo-8bit` | 不支持，传了会忽略 | 9 |
+| `flux3-klein` | `flux3-image-klein-8bit` | 支持 | 16 |
+| `qwen-image-edit` | `qwen-image-2.1-turbo-edit-8bit` | 支持 | 8 |
+
+同一时间只加载一个模型：请求里的 `model` 和已加载的不同，就先卸载旧的再加载新的（几秒）。应用在设置页「生图服务」里选模型，每次请求都带上。
 
 - 只监听 `127.0.0.1`，不做鉴权。
 - 第一次请求时加载模型；空闲超过 `--idle-unload` 秒（默认 600）自动卸载，释放约 7.5 GB 内存，下次请求再加载。
@@ -31,10 +39,10 @@ uv run python test_server.py     # 请求解析自检，不需要模型
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--port` | `8188` | 监听端口 |
-| `--model-path` | `~/models/mflux/z-image-turbo-8bit` | mflux 格式模型目录 |
+| `--models-dir` | `~/models/mflux` | 各模型目录所在的地方 |
+| `--model` | `z-image-turbo` | 请求里没写 `model` 时用的模型 |
 | `--output-dir` | `~/.yorishiro/images` | 图片保存目录 |
 | `--idle-unload` | `600` | 空闲多少秒后卸载模型，`0` 表示不卸载 |
-| `--steps` | `9` | 默认推理步数 |
 | `--preload` | 关 | 启动时立即加载模型 |
 
 ## 接口
@@ -42,7 +50,7 @@ uv run python test_server.py     # 请求解析自检，不需要模型
 ### `GET /health`
 
 ```json
-{"status": "ok", "model": "z-image-turbo", "model_loaded": true}
+{"status": "ok", "model": "flux3-klein", "model_loaded": true}
 ```
 
 ### `POST /v1/images/generations`
@@ -52,8 +60,10 @@ uv run python test_server.py     # 请求解析自检，不需要模型
 | `prompt` | string | 必填 | 提示词，中英文都可以 |
 | `size` | string | `"1024x1024"` | `WxH`，宽高 256–2048 且为 16 的倍数 |
 | `n` | int | `1` | 1–4 张，seed 依次加 1 |
+| `model` | string | `--model` | 见上表 |
+| `reference_images` | string[] | 无 | 扩展字段，参考图的本机路径，最多 4 张 |
 | `seed` | int | 随机 | 扩展字段，固定后可复现 |
-| `steps` | int | `--steps` | 扩展字段，1–50 |
+| `steps` | int | 按模型 | 扩展字段，1–50 |
 | `response_format` | string | `"b64_json"` | `b64_json` 额外返回图片的 base64；`path` 只返回本地路径 |
 
 ```bash
@@ -102,4 +112,4 @@ launchctl bootout gui/$(id -u)/com.yorishiro.mflux-server
 ## 注意
 
 - MLX 的 stream 绑定线程：模型在哪个线程加载就只能在哪个线程用。所以加载、生成、卸载都放在同一个工作线程里执行（见 `Engine`），不要在 HTTP 处理线程里直接调用模型。
-- 换别的 mflux 模型（FLUX.2、Qwen Image、Anima 等）：改 `Engine._load` 里的模型类，加上对应的 `--model-path`。
+- 加别的 mflux 模型：在 `MODELS` 里加一行，`load_model` / `run_model` 里写上它的加载和调用方式；Rust 端 `image::takes_refs` 和设置页的 `IMAGE_MODELS` 跟着改。

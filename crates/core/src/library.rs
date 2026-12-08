@@ -72,6 +72,14 @@ fn document_name(name: &str) -> Result<String, String> {
     if clean.is_empty() || clean.chars().count() > 80 {
         return Err("give the document a short file name, for example notes.md or page.html.".into());
     }
+    // 只能存文字：起名 .png 存进去的也只是一行字，资料库里会多出一个打不开的「图片」
+    const BINARY: [&str; 14] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "pdf", "docx", "xlsx", "pptx", "zip", "mp3", "mp4"];
+    if let Some(ext) = clean.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| BINARY.contains(&e.as_str())) {
+        return Err(format!(
+            "write_document saves text only, so it cannot make a .{ext} file. Pictures you draw with generate_image are put in the library by themselves; \
+             there is no tool to copy another image or binary file into it. Tell the user where the file is instead."
+        ));
+    }
     Ok(if clean.contains('.') { clean } else { format!("{clean}.md") })
 }
 
@@ -157,6 +165,8 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
     }
     // 几种来源合在一起按时间倒序；同一时刻的保持原来的先后
     out[..uploads].reverse();
+    // 记录还在、文件已经被删掉的不列：资料库是从记录现算的，文件删了记录不会跟着删
+    out.retain(|i| i.kind == "page" || Path::new(&i.target).exists());
     out.sort_by_key(|i| std::cmp::Reverse(i.created_at));
     out
 }
@@ -166,32 +176,40 @@ mod tests {
     use super::*;
 
     fn call(name: &str, args: &str, status: &str, image: Option<&str>) -> ToolRecord {
-        ToolRecord { name: name.into(), args: args.into(), result: String::new(), status: status.into(), image: image.map(Into::into) }
+        ToolRecord { name: name.into(), args: args.into(), result: String::new(), status: status.into(), image: image.map(Into::into), confirmed: false }
     }
 
     #[test]
     fn collects_images_files_and_pages_newest_first() {
+        let home = std::env::temp_dir().join(format!("yori-upload-{}", std::process::id()));
+        let (doc, img) = (home.join("a/周报.md"), home.join("images/1.png"));
+        for f in [&doc, &img] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        }
+        let (doc, img) = (doc.display().to_string(), img.display().to_string());
+        let write = |content: &str| serde_json::json!({"path": doc, "content": content}).to_string();
         let calls = [
-            (1, 10, call("write_file", r#"{"path":"/tmp/a/周报.md","content":"x"}"#, "ok", None)),
-            (1, 11, call("read_file", r#"{"path":"/tmp/a/周报.md"}"#, "ok", None)),
+            (1, 10, call("write_file", &write("x"), "ok", None)),
+            (1, 11, call("read_file", &serde_json::json!({"path": doc}).to_string(), "ok", None)),
             (2, 20, call("fetch_url", r#"{"url":"https://example.com/a"}"#, "ok", None)),
             (2, 21, call("fetch_url", r#"{"url":"https://bad.example"}"#, "error", None)),
-            (3, 30, call("generate_image", r#"{"prompt":"雨里的\n黑猫"}"#, "ok", Some("/h/images/1.png"))),
-            (4, 40, call("write_file", r#"{"path":"/tmp/a/周报.md","content":"y"}"#, "ok", None)),
+            (3, 30, call("generate_image", r#"{"prompt":"雨里的\n黑猫"}"#, "ok", Some(&img))),
+            (3, 31, call("generate_image", r#"{"prompt":"删掉了"}"#, "ok", Some("/no/such.png"))),
+            (4, 40, call("write_file", &write("y"), "ok", None)),
         ];
-        let got: Vec<_> = items(&calls, &[], Path::new("/h"), "yori").into_iter().map(|i| (i.kind, i.title, i.target, i.message_id)).collect();
+        let got: Vec<_> = items(&calls, &[], &home, "yori").into_iter().map(|i| (i.kind, i.title, i.target, i.message_id)).collect();
         assert_eq!(
             got,
             [
-                ("file", "周报.md".to_string(), "/tmp/a/周报.md".to_string(), 4),
-                ("media", "雨里的 黑猫".to_string(), "/h/images/1.png".to_string(), 3),
+                ("file", "周报.md".to_string(), doc.clone(), 4),
+                ("media", "雨里的 黑猫".to_string(), img.clone(), 3),
                 ("page", "example.com/a".to_string(), "https://example.com/a".to_string(), 2),
             ],
-            "读文件和失败的调用不算；同一个文件只留最新的一次"
+            "读文件和失败的调用不算；同一个文件只留最新的一次；文件已经删掉的不列"
         );
 
         // 用户发来的图片也算，和别的按时间排在一起
-        let home = std::env::temp_dir().join(format!("yori-upload-{}", std::process::id()));
         let path = save_upload(&home, "data:image/jpeg;base64,YWJj", 0).unwrap();
         assert!(path.ends_with("-0.jpg") && std::fs::read(&path).unwrap() == b"abc");
         assert!(save_upload(&home, "data:image/gif;base64,YWJj", 0).is_err() && save_upload(&home, "data:text/plain;base64,YWJj", 0).is_err());
@@ -204,6 +222,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("files/yori/黎曼 猜想.html")).unwrap(), "<h1>x</h1>", "只取文件名，出不了这个目录");
         assert!(save_document(&home, "yori", "笔记", "内容").unwrap().contains("`笔记.md`"), "没写扩展名的补上");
         assert!(save_document(&home, "yori", "  ", "x").is_err() && save_document(&home, "yori", "a.md", " ").is_err() && save_document(&home, "yori", "..", "x").is_err());
+        assert!(save_document(&home, "yori", "test.PNG", "/tmp/a.png").unwrap_err().contains("text only"), "图片之类的二进制文件存不了");
+        assert!(!home.join("files/yori/test.PNG").exists());
         let saved = [(5, 50, call("write_document", r#"{"name":"黎曼 猜想.html","content":"<h1>x</h1>"}"#, "ok", None))];
         let got = items(&saved, &[], &home, "yori");
         let doc = got.iter().find(|i| i.title == "黎曼 猜想.html").unwrap();

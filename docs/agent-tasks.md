@@ -125,6 +125,7 @@ cargo run -p yorishiro-core --example eval -- 2b qwen 判定        # 只检查�
 - 用户取消后，调用记录的状态记为 `cancelled`，返回给模型的话里写明“没有执行，不要重试”。
 - “以后不再问”写进 `config.toml` 的 `[agent].auto_approve`，从下一轮对话起生效。
 - 执行命令的工具用 `[agent].shell = true` 打开。没打开时模型看不到它。
+- 只读、并且路径都在家目录（不含点开头的文件和目录、不含 `~/Library`）或允许目录里的命令（`ls`、`cat`、`grep`、`find`、`git status` 等，可以用 `cd <目录> &&`、管道、引号、通配符、`2>/dev/null`；带 `$`、反斜杠、其他重定向的不算）直接执行；其他命令每次都确认。判断规则在 `tool.rs` 的 `shell_read_only`。
 
 做完后：角色能替用户改东西，每一步有后果的操作都经过确认。
 

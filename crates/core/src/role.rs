@@ -75,7 +75,7 @@ pub fn persona(dir: &Path, slug: &str) -> Result<Persona> {
 }
 
 /// 立绘能存成的文件：编辑器缩略图用的 `avatar.png`，和对话界面按状态切换的那几张。
-pub const AVATAR_FILES: [&str; 8] = [
+pub const AVATAR_FILES: [&str; 12] = [
     "avatar.png",
     "sprites/idle.png",
     "sprites/blink.png",
@@ -84,7 +84,17 @@ pub const AVATAR_FILES: [&str; 8] = [
     "sprites/pleased.png",
     "sprites/listen.png",
     "sprites/talk.png",
+    // 画她自己时交给画图模型的参考图
+    "refs/1.png",
+    "refs/2.png",
+    "refs/3.png",
+    "refs/4.png",
 ];
+
+/// 角色的参考图：画她自己时一起交给画图模型。没放就是空的。
+pub fn refs(dir: &Path, slug: &str) -> Vec<String> {
+    AVATAR_FILES.iter().filter(|f| f.starts_with("refs/")).filter_map(|f| resolve(dir, slug, f).ok()).filter(|p| p.is_file()).map(|p| p.display().to_string()).collect()
+}
 
 /// 把一张 PNG 存成角色的立绘。`file` 只能是 [`AVATAR_FILES`] 里的一个。
 pub fn set_avatar(dir: &Path, slug: &str, file: &str, png: &[u8]) -> Result<()> {
