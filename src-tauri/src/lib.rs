@@ -113,7 +113,7 @@ fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
 /// 把确认卡片发给界面，等用户点按钮。
 struct Ask<'a> {
     /// 用户在最近一张卡片上改过的内容
-    edit: Mutex<Option<String>>,
+    edit: Mutex<Option<serde_json::Value>>,
     pending: &'a Pending,
     channel: &'a Channel<StreamEvent>,
     dir: &'a Path,
@@ -144,7 +144,7 @@ impl Approver for Ask<'_> {
         decision
     }
 
-    fn edited(&self) -> Option<String> {
+    fn edited(&self) -> Option<serde_json::Value> {
         self.edit.lock().ok().and_then(|mut e| e.take())
     }
 }
@@ -175,7 +175,7 @@ fn set_avatar(app: State<App>, slug: String, file: String, png: Vec<u8>) -> Resu
 }
 
 #[tauri::command]
-fn resolve_confirm(app: State<App>, id: u64, decision: Decision, edit: Option<String>) {
+fn resolve_confirm(app: State<App>, id: u64, decision: Decision, edit: Option<serde_json::Value>) {
     app.pending.resolve_with(id, decision, edit);
 }
 
@@ -528,8 +528,8 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
     let app = handle.state::<App>();
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model)).map_err(err)?;
     let (result, image) = match job {
-        Job::Image { prompt, size, refs } => {
-            let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone() };
+        Job::Image { prompt, size, refs, resolution, .. } => {
+            let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone(), resolution: resolution.clone() };
             match image::generate(&app.images, &cfg.image, &req).await.map(|v| v.into_iter().next()) {
                 Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
                 Ok(None) => (Err("the image service returned no image.".to_string()), None),
@@ -674,6 +674,8 @@ fn plan(app: State<App>, role: String) -> Vec<String> {
     yorishiro_core::tool::open_plan(&app.dir, &role).lines().map(Into::into).collect()
 }
 
+// 参数是界面传过来的各个字段，Tauri 命令按名字取，拆成结构体反而要界面那边一起改
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn send(
     handle: AppHandle,

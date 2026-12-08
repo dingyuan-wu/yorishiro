@@ -1,5 +1,5 @@
 import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, BackgroundJob, Card, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
+import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 import Rich from "./Rich";
 import Library, { useImage } from "./Library";
@@ -62,7 +62,7 @@ export default function App() {
   /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision; edit?: string }[]>([]);
+  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision; edit?: CardEdit }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
   const [toast, setToast] = useState({ text: "", on: false });
@@ -697,13 +697,37 @@ export default function App() {
                       <textarea
                         rows={5}
                         spellCheck={false}
-                        value={edit ?? value}
-                        onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: e.target.value } : c)))}
+                        value={edit?.prompt ?? value}
+                        onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: { ...c.edit, prompt: e.target.value } } : c)))}
                       />
                     </label>
                   ) : (
-                    <p key={label}><b>{label}</b>{value}</p>
+                    <p key={label}>
+                      <b>{label}</b>
+                      <span>
+                        {value}
+                        {card.editable && label === "中文" && edit?.prompt !== undefined && edit.prompt !== card.lines[0][1] && <small className="card-note">英文改过了，这段中文只是原来的意思</small>}
+                      </span>
+                    </p>
                   ),
+                )}
+                {card.sizes.length > 0 && (
+                  <div className="card-sizes"><b>规格</b>
+                    <div className="seg" role="group" aria-label="规格">
+                      {card.sizes.map(([v, name]) => (
+                        <button key={v} type="button" title={v} aria-pressed={(edit?.size ?? card.size) === v} onClick={() => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: { ...c.edit, size: v } } : c)))}>{name}</button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {card.resolutions.length > 0 && (
+                  <div className="card-sizes"><b>清晰度</b>
+                    <div className="seg" role="group" aria-label="清晰度">
+                      {card.resolutions.map((r) => (
+                        <button key={r} type="button" aria-pressed={(edit?.resolution ?? card.resolution) === r} onClick={() => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: { ...c.edit, resolution: r } } : c)))}>{r}</button>
+                      ))}
+                    </div>
+                  </div>
                 )}
                 <div className="acts">
                   <button disabled={!!decision} onClick={() => decide(id, "deny")}>{decision === "deny" ? "已取消" : "取消"}</button>

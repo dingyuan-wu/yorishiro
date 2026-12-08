@@ -31,6 +31,20 @@ export interface Card {
   can_always: boolean;
   /** 第一行的内容可以改，改完随确认一起送回 */
   editable: boolean;
+  /** 可选的规格 [WxH, 名字]；非空时让用户选一个，随确认一起送回 */
+  sizes: [string, string][];
+  /** 默认选中的规格 */
+  size: string;
+  /** 可选的清晰度（云端模型才有） */
+  resolutions: string[];
+  resolution: string;
+}
+
+/** 确认时随卡片送回的改动 */
+export interface CardEdit {
+  prompt?: string;
+  size?: string;
+  resolution?: string;
 }
 
 export type Decision = "approve" | "always" | "deny";
@@ -103,7 +117,7 @@ export interface Config {
   suggest: boolean;
   /** 隔一阵没说话时角色自己开口 */
   greet: boolean;
-  image: { url: string; command: string[]; autostart: boolean; model: string };
+  image: { url: string; command: string[]; autostart: boolean; model: string; size: string; resolution: string; api_key: string; api_url: string };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
     model: string;
@@ -132,6 +146,9 @@ export interface ConfigPatch {
   image_url?: string;
   image_autostart?: boolean;
   image_model?: string;
+  image_size?: string;
+  image_resolution?: string;
+  image_api_key?: string;
   agent_model?: string;
   agent_allowed_dirs?: string[];
   agent_trusted_dirs?: string[];
@@ -259,7 +276,7 @@ export const api = {
   onJudged: (fn: (j: Judged) => void) => listen<Judged>("judged", (e) => fn(e.payload)),
   /** 把一张 PNG 存成角色的立绘 */
   setAvatar: (slug: string, file: string, png: Uint8Array) => invoke<void>("set_avatar", { slug, file, png: Array.from(png) }),
-  resolveConfirm: (id: number, decision: Decision, edit?: string) => invoke<void>("resolve_confirm", { id, decision, edit }),
+  resolveConfirm: (id: number, decision: Decision, edit?: CardEdit) => invoke<void>("resolve_confirm", { id, decision, edit }),
   library: (role: string) => invoke<LibraryItem[]>("library", { role }),
   /** 用系统默认的方式打开资料库里的文件或网页 */
   openLibraryItem: (role: string, target: string) => invoke<void>("open_library_item", { role, target }),

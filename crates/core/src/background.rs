@@ -10,7 +10,9 @@ use serde_json::json;
 /// 交到后台的一件事
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
-    Image { prompt: String, size: Option<String>, refs: Vec<String> },
+    /// `prompt_zh` 是提示词的中文，给人看的；用户改过英文的提示词就是空的（对不上了）
+    /// `resolution` 只对云端模型有用
+    Image { prompt: String, prompt_zh: String, size: Option<String>, resolution: Option<String>, refs: Vec<String> },
     /// 交给子代理的一件事
     Task { task: String },
 }
@@ -19,7 +21,7 @@ impl Job {
     /// 给界面显示的一句话
     pub fn title(&self) -> String {
         match self {
-            Job::Image { prompt, .. } => prompt.chars().take(40).collect(),
+            Job::Image { prompt, prompt_zh, .. } => if prompt_zh.is_empty() { prompt } else { prompt_zh }.chars().take(40).collect(),
             Job::Task { task } => task.chars().take(40).collect(),
         }
     }
@@ -35,7 +37,7 @@ impl Job {
     /// 做完之后挂到她那条回复上的工具记录：资料库靠它收录图片，调用记录里也看得到。
     pub fn record(&self, result: &Result<String, String>, image: Option<String>) -> ToolRecord {
         let (name, args) = match self {
-            Job::Image { prompt, size, .. } => ("generate_image", json!({"prompt": prompt, "size": size})),
+            Job::Image { prompt, prompt_zh, size, resolution, .. } => ("generate_image", json!({"prompt": prompt, "prompt_zh": prompt_zh, "size": size, "resolution": resolution})),
             Job::Task { task } => ("delegate", json!({"task": task})),
         };
         let (status, result) = match result {
@@ -77,7 +79,7 @@ mod tests {
 
     #[test]
     fn records_and_notices() {
-        let job = Job::Image { prompt: "a \"cat\"".into(), size: None, refs: vec![] };
+        let job = Job::Image { prompt: "a \"cat\"".into(), prompt_zh: String::new(), size: None, resolution: None, refs: vec![] };
         let done = job.record(&Ok("ok".into()), Some("/h/images/1.png".into()));
         assert_eq!((done.name.as_str(), done.status.as_str(), done.image.as_deref()), ("generate_image", "ok", Some("/h/images/1.png")));
         assert_eq!(serde_json::from_str::<Value>(&done.args).unwrap()["prompt"], "a \"cat\"");

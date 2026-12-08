@@ -6,7 +6,6 @@
 use crate::config::Config;
 use crate::background::{Job, Spawn};
 use crate::image::{self, Image, ImageRequest, ImageServer};
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -17,11 +16,22 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+mod desktop;
+mod feishu;
+mod files;
+mod shell;
+mod web;
+
+use desktop::*;
+use feishu::*;
+use files::*;
+use shell::*;
+use web::*;
+pub(crate) use files::expand;
+pub(crate) use web::fetch_url;
+
 /// 返回给模型的内容超过这么多字符就截断
 const MAX_OUTPUT_CHARS: usize = 4000;
-const MAX_FILE_BYTES: u64 = 200 * 1024;
-const MAX_PAGE_BYTES: usize = 1024 * 1024;
-const MAX_DIR_ENTRIES: usize = 200;
 
 /// 决定要不要用户确认。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -76,8 +86,15 @@ pub struct Card {
     pub risk: Risk,
     /// 能不能选「以后不再问」
     pub can_always: bool,
-    /// 第一行的内容用户可以改，改完的由 `Approver::edited` 取回
+    /// 第一行的内容用户可以改，改完的由 `Approver::edited` 取回（`prompt` 字段）
     pub editable: bool,
+    /// 可选的规格（`WxH`，名字）。非空时卡片上让用户选一个，选的由 `Approver::edited` 取回（`size` 字段）
+    pub sizes: Vec<(String, String)>,
+    /// 默认选中的规格
+    pub size: String,
+    /// 可选的清晰度（云端模型才有）。选的由 `Approver::edited` 取回（`resolution` 字段）
+    pub resolutions: Vec<String>,
+    pub resolution: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -92,8 +109,8 @@ pub enum Decision {
 /// 向用户要确认的一方。
 pub trait Approver: Sync {
     fn ask(&self, card: Card) -> impl Future<Output = Decision> + Send;
-    /// 用户在刚才那张卡片上改过的内容；没改或者这个实现不支持就是 None。
-    fn edited(&self) -> Option<String> {
+    /// 用户在刚才那张卡片上改过的内容，比如 `{"prompt": ..., "size": ...}`；没改或者这个实现不支持就是 None。
+    fn edited(&self) -> Option<Value> {
         None
     }
 }
@@ -111,7 +128,7 @@ impl Approver for NoApprover {
 pub struct Pending {
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
-    edits: Mutex<HashMap<u64, String>>,
+    edits: Mutex<HashMap<u64, Value>>,
 }
 
 impl Pending {
@@ -126,14 +143,14 @@ impl Pending {
 
     /// 等的那一方已经不在了（比如这一轮被停止）就什么都不做。
     /// 带着用户在卡片上改过的内容回应。
-    pub fn resolve_with(&self, id: u64, decision: Decision, edit: Option<String>) {
+    pub fn resolve_with(&self, id: u64, decision: Decision, edit: Option<Value>) {
         if let (Some(edit), Ok(mut edits)) = (edit, self.edits.lock()) {
             edits.insert(id, edit);
         }
         self.resolve(id, decision);
     }
 
-    pub fn take_edit(&self, id: u64) -> Option<String> {
+    pub fn take_edit(&self, id: u64) -> Option<Value> {
         self.edits.lock().ok()?.remove(&id)
     }
 
@@ -450,15 +467,20 @@ impl<'a, A: Approver> Tools<'a, A> {
             risk: Risk::Read,
             timeout: short,
         });
+        let w = image::prompt_words(&self.cfg.image.model);
         out.push(Spec {
             name: "generate_image",
-            description: "Draw a picture with the local image model. The user is shown your prompt first and may edit it or cancel. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
+            description: "Draw a picture with the image model. The user is shown your prompt first and may edit it or cancel. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
             parameters: json!({"type": "object", "properties": {
-                "prompt": {"type": "string", "description": "What to draw, written in English, with concrete visual detail. When reference pictures are given, describe what to make of them (pose, angle, scene, changes) and refer to the person or thing as \"the character in the reference image\" instead of describing their looks again from memory."},
+                "prompt": {"type": "string", "description": format!("What to draw, in English, about {}–{} words ({} at least, {} at most). Write it in this order: \
+1) who or what is in the picture and the features that make them recognisable (face, hair colour and style, eyes, build, distinctive accessories), stated exactly; \
+2) pose, expression and what they are doing; 3) clothing and materials; 4) setting and background; 5) light, time of day and colour; \
+6) camera: shot size, angle, composition; 7) a concrete art style (medium, line, rendering), not just an artist's or studio's name. \
+Concrete visual detail only: no story, and no feelings the picture cannot show. When reference pictures are given, describe what to make of them (pose, angle, scene, changes) and refer to the person or thing as \"the character in the reference image\" instead of describing their looks again from memory.", w.recommended.0, w.recommended.1, w.min, w.max)},
+                "prompt_zh": {"type": "string", "description": "The same prompt in Chinese, sentence for sentence, so the user can read what will be drawn. Nothing added or left out."},
                 "use_attached": {"type": "boolean", "description": "true when the user sent a picture in this conversation and wants it used: drawn after it, changed, or the same person or thing shown differently. That picture is then the only reference given to the image model, and it wins over anything you remember about how things look."},
-                "with_me": {"type": "boolean", "description": "true when you yourself appear in the picture. Your own reference pictures are then given to the image model, unless the user's picture is used."},
-                "size": {"type": "string", "description": "Optional. WIDTHxHEIGHT, for example 1024x1024 (default), 832x1216 for portrait, 1216x832 for landscape."}
-            }, "required": ["prompt"]}),
+                "with_me": {"type": "boolean", "description": "true when you yourself appear in the picture. Your own reference pictures are then given to the image model, unless the user's picture is used."}
+            }, "required": ["prompt", "prompt_zh"]}),
             // 每次都把提示词给用户看，可以改
             risk: Risk::External,
             // 首次要加载模型，单独放宽
@@ -493,14 +515,14 @@ impl<'a, A: Approver> Tools<'a, A> {
         // 服务声明只读的直接调；别的都当作会改东西，先问，可以选以后不再问。
         // 读过本机数据之后，往外发的任何调用都要问（参数里可能带着本机的内容）
         let risk = if self.read_local.load(Ordering::SeqCst) { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
-        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| *n == tool.name);
+        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.contains(&tool.name);
         if risk != Risk::Read && !skip {
             let shown: String = args.to_string().chars().take(400).collect();
             let mut lines = vec![("服务".to_string(), tool.server.clone()), ("工具".to_string(), tool.remote.clone()), ("参数".to_string(), shown)];
             if risk == Risk::External {
                 lines.push(("为什么问".into(), "这一轮里已经读过本机的数据，往外发之前需要你确认".into()));
             }
-            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write, editable: false };
+            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write, editable: false, sizes: vec![], size: String::new(), resolutions: vec![], resolution: String::new() };
             if self.approver.ask(card).await == Decision::Deny {
                 return Output { text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(), declined: true, ..Default::default() };
             }
@@ -546,9 +568,9 @@ impl<'a, A: Approver> Tools<'a, A> {
         // 读过本机的数据之后，往外发的两条路（网址、搜索词）都要先问
         let risk = if matches!(name, "fetch_url" | "web_search") && self.read_local.load(Ordering::SeqCst) {
             Risk::External
-        } else if name == "run_shell" && (shell_read_only(self.cfg, &s("command")) || shell_in_trusted(self.cfg, &s("command"))) {
-            Risk::Read
-        } else if name == "write_file" && trusted(self.cfg, &s("path")) {
+        } else if (name == "run_shell" && (shell_read_only(self.cfg, s("command")) || shell_in_trusted(self.cfg, s("command"))))
+            || (name == "write_file" && trusted(self.cfg, s("path")))
+        {
             Risk::Read
         } else {
             spec.risk
@@ -612,10 +634,14 @@ impl<'a, A: Approver> Tools<'a, A> {
                 }
                 "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.").await,
                 "generate_image" => {
-                    // 用户在卡片上改过提示词就用改过的
-                    let prompt = self.approver.edited().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| s("prompt").to_string());
+                    // 用户在卡片上改过提示词、换过规格就按改过的来；英文改过了，中文就对不上了，不再留
+                    let edit = self.approver.edited().unwrap_or_default();
+                    let prompt = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(s("prompt")).to_string();
+                    let zh = if prompt == s("prompt") { s("prompt_zh") } else { "" };
+                    let size = edit["size"].as_str().filter(|z| image::known_size(z)).unwrap_or(&self.cfg.image.size);
+                    let resolution = edit["resolution"].as_str().filter(|r| image::RESOLUTIONS.contains(r)).map(String::from);
                     let refs = self.refs(&args);
-                    let mut out = self.generate_image(&prompt, args["size"].as_str(), refs).await;
+                    let mut out = self.generate_image(&prompt, zh, size, resolution, refs).await;
                     out.confirmed = true;
                     return out;
                 }
@@ -655,8 +681,20 @@ impl<'a, A: Approver> Tools<'a, A> {
             }
             "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
             "generate_image" => {
-                let mut lines = vec![line("提示词", s("prompt")), line("尺寸", if s("size").is_empty() { "1024x1024".into() } else { s("size") })];
-                let (sent, own) = (self.sent_refs(&args).len(), self.own_refs(&args).len());
+                // 字数不对就让模型重写，不拿去打扰用户
+                let words = s("prompt").split_whitespace().count();
+                let w = image::prompt_words(&self.cfg.image.model);
+                if !(w.min..=w.max).contains(&words) {
+                    return Err(format!(
+                        "the prompt has {words} words; rewrite it in English with about {}–{} words ({} at least, {} at most), and prompt_zh to match.",
+                        w.recommended.0, w.recommended.1, w.min, w.max
+                    ));
+                }
+                if s("prompt_zh").trim().is_empty() {
+                    return Err("prompt_zh is empty: give the same prompt in Chinese.".into());
+                }
+                let mut lines = vec![line("提示词", s("prompt")), line("中文", s("prompt_zh"))];
+                let (sent, own) = (self.sent_refs(args).len(), self.own_refs(args).len());
                 if args["use_attached"].as_bool().unwrap_or(false) || args["with_me"].as_bool().unwrap_or(false) {
                     let mut said = vec![];
                     if args["use_attached"].as_bool().unwrap_or(false) {
@@ -680,7 +718,19 @@ impl<'a, A: Approver> Tools<'a, A> {
             "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
-        Ok(Card { tool: name.into(), title: title.into(), lines, risk, can_always: risk == Risk::Write && name != "generate_image", editable: name == "generate_image" })
+        let image = name == "generate_image";
+        Ok(Card {
+            tool: name.into(),
+            title: title.into(),
+            lines,
+            risk,
+            can_always: risk == Risk::Write && !image,
+            editable: image,
+            sizes: if image { image::SIZES.iter().map(|(v, _, n)| (v.to_string(), n.to_string())).collect() } else { vec![] },
+            size: if image { self.cfg.image.size.clone() } else { String::new() },
+            resolutions: if image && image::is_api(&self.cfg.image.model) { image::RESOLUTIONS.map(String::from).to_vec() } else { vec![] },
+            resolution: if image { self.cfg.image.resolution.clone() } else { String::new() },
+        })
     }
 
     /// 画图要带的参考图：用户给了就只用用户的，没给才用角色自己的；模型最多收 4 张。
@@ -699,12 +749,12 @@ impl<'a, A: Approver> Tools<'a, A> {
         if args["with_me"].as_bool().unwrap_or(false) { crate::role::refs(self.home, self.role) } else { vec![] }
     }
 
-    async fn generate_image(&self, prompt: &str, size: Option<&str>, refs: Vec<String>) -> Output {
+    async fn generate_image(&self, prompt: &str, prompt_zh: &str, size: &str, resolution: Option<String>, refs: Vec<String>) -> Output {
         if let Some(spawner) = self.background {
-            spawner.spawn(Job::Image { prompt: prompt.into(), size: size.map(Into::into), refs });
+            spawner.spawn(Job::Image { prompt: prompt.into(), prompt_zh: prompt_zh.into(), size: Some(size.into()), resolution, refs });
             return Output::ok(STARTED.into());
         }
-        let req = ImageRequest { prompt: prompt.into(), size: size.map(Into::into), seed: None, refs };
+        let req = ImageRequest { prompt: prompt.into(), size: Some(size.into()), seed: None, refs, resolution };
         match image::generate(self.images, &self.cfg.image, &req).await {
             Ok(images) => match images.into_iter().next() {
                 Some(img) => Output {
@@ -793,513 +843,9 @@ fn validate(schema: &Value, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix('~') {
-        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest.trim_start_matches('/')),
-        None => PathBuf::from(path),
-    }
-}
-
-/// 文件类工具能访问的目录：允许的加上完全放手的。
-fn file_dirs(cfg: &Config) -> Vec<String> {
-    [&cfg.agent.allowed_dirs[..], &cfg.agent.trusted_dirs[..]].concat()
-}
-
-/// 这个路径（可以还不存在，看它所在的目录）是不是在用户完全放手的目录里。
-fn trusted(cfg: &Config, path: &str) -> bool {
-    let p = expand(path.trim());
-    let Some(real) = p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))) else { return false };
-    cfg.agent.trusted_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d))
-}
-
-/// 以 `cd <完全放手的目录> &&` 开头的命令。
-// ponytail: 只看命令从哪个目录起跑，不管它后面碰了哪里（cd 进去再 rm 别处也会放行）。
-// 这是用户对这个目录说了「都不用问」的含义；要收紧就得给命令套沙箱。
-fn shell_in_trusted(cfg: &Config, command: &str) -> bool {
-    let Some((dir, rest)) = command.trim_start().strip_prefix("cd ").and_then(|c| c.trim_start().split_once(char::is_whitespace)) else { return false };
-    rest.trim_start().starts_with("&&") && Path::new(&expand(dir)).is_dir() && trusted(cfg, dir)
-}
-
-/// 把模型给的路径解析成真实路径，并确认它在允许的目录里。
-/// 先解析符号链接再比较，所以放在允许目录里、指向外面的链接进不去。
-fn resolve(cfg: &Config, path: &str) -> Result<PathBuf, String> {
-    let allowed = file_dirs(cfg).join(", ");
-    let p = expand(path.trim());
-    if !p.is_absolute() {
-        return Err(format!("`{path}` is not an absolute path. Allowed directories: {allowed}."));
-    }
-    let real = p.canonicalize().map_err(|_| format!("`{path}` does not exist."))?;
-    let inside = file_dirs(cfg).iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d));
-    if !inside {
-        return Err(format!("`{path}` is outside the directories the user allowed. Allowed directories: {allowed}."));
-    }
-    Ok(real)
-}
-
-fn list_dir(cfg: &Config, path: &str) -> Result<String, String> {
-    let dir = resolve(cfg, path)?;
-    if !dir.is_dir() {
-        return Err(format!("`{path}` is a file, not a directory. Use read_file to read it."));
-    }
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok())
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            if e.path().is_dir() { format!("{name}/") } else { name }
-        })
-        .collect();
-    names.sort();
-    let total = names.len();
-    names.truncate(MAX_DIR_ENTRIES);
-    let mut out = if names.is_empty() { "(empty directory)".to_string() } else { names.join("\n") };
-    if total > MAX_DIR_ENTRIES {
-        out.push_str(&format!("\n[{} more entries not shown]", total - MAX_DIR_ENTRIES));
-    }
-    Ok(out)
-}
-
-fn read_file(cfg: &Config, path: &str) -> Result<String, String> {
-    let file = resolve(cfg, path)?;
-    if file.is_dir() {
-        return Err(format!("`{path}` is a directory. Use list_dir to see what is in it."));
-    }
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    if size > MAX_FILE_BYTES {
-        return Err(format!("`{path}` is too large to read ({} KB; the limit is {} KB).", size / 1024, MAX_FILE_BYTES / 1024));
-    }
-    String::from_utf8(std::fs::read(&file).map_err(|e| e.to_string())?)
-        .map_err(|_| format!("`{path}` is not a text file."))
-}
-
-/// 要写的文件可能还不存在，所以校验的是它所在的目录：目录必须存在、解析符号链接后在允许的范围里。
-fn resolve_new(cfg: &Config, path: &str) -> Result<PathBuf, String> {
-    let p = expand(path.trim());
-    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
-        return Err(format!("`{path}` is not a file path."));
-    };
-    let dir = resolve(cfg, &parent.display().to_string()).map_err(|e| e.replace(&parent.display().to_string(), path))?;
-    let target = dir.join(name);
-    // 目标本身如果是符号链接，写进去就写到别处了
-    if target.is_symlink() || target.is_dir() {
-        return Err(format!("`{path}` is a directory or a link, not a regular file."));
-    }
-    Ok(target)
-}
-
-fn write_file(cfg: &Config, path: &str, content: &str) -> Result<String, String> {
-    if content.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("the content is too large ({} KB; the limit is {} KB).", content.len() / 1024, MAX_FILE_BYTES / 1024));
-    }
-    let target = resolve_new(cfg, path)?;
-    std::fs::write(&target, content).map_err(|e| e.to_string())?;
-    Ok(format!("Wrote {} characters to {}.", content.chars().count(), target.display()))
-}
-
-fn is_url(target: &str) -> bool {
-    target.starts_with("http://") || target.starts_with("https://")
-}
-
-/// 只接受网址或应用名。应用名里不许有路径分隔符和开头的减号，免得被当成 `open` 的别的参数。
-fn open_target(target: &str) -> Result<String, String> {
-    let t = target.trim();
-    let app_ok = !t.is_empty() && !t.starts_with('-') && t.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c));
-    if is_url(t) || app_ok {
-        Ok(t.to_string())
-    } else {
-        Err(format!("`{target}` is neither an http(s) URL nor an application name."))
-    }
-}
-
-async fn open(target: &str) -> Result<String, String> {
-    let t = open_target(target)?;
-    let mut cmd = tokio::process::Command::new("/usr/bin/open");
-    if !is_url(&t) {
-        cmd.arg("-a");
-    }
-    let out = cmd.arg(&t).output().await.map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(format!("Opened {t}."))
-    } else {
-        Err(format!("could not open `{t}`: {}", String::from_utf8_lossy(&out.stderr).trim()))
-    }
-}
-
-async fn run_shell(command: &str) -> Result<String, String> {
-    let out = tokio::process::Command::new("/bin/zsh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(dirs::home_dir().unwrap_or_default())
-        .stdin(std::process::Stdio::null())
-        // 超时或这一轮被停止时，future 被丢弃，进程跟着结束
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
-    let mut report = format!("exit code: {}", out.status.code().map_or("killed".into(), |c| c.to_string()));
-    for (label, body) in [("stdout", text(&out.stdout)), ("stderr", text(&out.stderr))] {
-        if !body.is_empty() {
-            report.push_str(&format!("\n{label}:\n{body}"));
-        }
-    }
-    Ok(report)
-}
-
-enum Tok {
-    /// 去掉引号之后的词；`glob` 是说里面有没加引号的通配符
-    Word { text: String, glob: bool },
-    Op(&'static str),
-}
-
-/// 把命令行切成词和连接符。只认引号、通配符、`|`、`&&`、`||`、`;`，
-/// 遇到变量、命令替换、反斜杠、重定向这些说不准的写法就返回 None。
-fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
-    // 丢掉报错信息不改变命令做什么
-    let src = command.replace("2>/dev/null", "").replace("2>&1", "");
-    let mut out = vec![];
-    let mut cur: Option<(String, bool)> = None;
-    let mut chars = src.chars().peekable();
-    fn flush(cur: &mut Option<(String, bool)>, out: &mut Vec<Tok>) {
-        if let Some((text, glob)) = cur.take() {
-            out.push(Tok::Word { text, glob });
-        }
-    }
-    while let Some(c) = chars.next() {
-        match c {
-            ' ' | '\t' => flush(&mut cur, &mut out),
-            '\'' => {
-                let word = cur.get_or_insert_with(Default::default);
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => word.0.push(c),
-                    }
-                }
-            }
-            '"' => {
-                let word = cur.get_or_insert_with(Default::default);
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '$' | '`' => return None,
-                        '\\' => match chars.next()? {
-                            c @ ('$' | '`' | '"' | '\\') => word.0.push(c),
-                            c => word.0.extend(['\\', c]),
-                        },
-                        c => word.0.push(c),
-                    }
-                }
-            }
-            '|' | '&' | ';' => {
-                flush(&mut cur, &mut out);
-                let double = chars.next_if_eq(&c).is_some();
-                out.push(Tok::Op(match (c, double) {
-                    ('|', false) => "|",
-                    ('|', true) => "||",
-                    ('&', true) => "&&",
-                    (';', false) => ";",
-                    _ => return None,
-                }));
-            }
-            '*' | '?' | '[' | ']' => {
-                let word = cur.get_or_insert_with(Default::default);
-                word.0.push(c);
-                word.1 = true;
-            }
-            '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '>' | '!' | '#' | '\n' => return None,
-            // 词首的 = 和 ~用户名 会被 zsh 展开成别的路径
-            '=' if cur.is_none() => return None,
-            '~' if cur.is_none() && !chars.peek().is_none_or(|n| "/ \t|&;".contains(*n)) => return None,
-            c => cur.get_or_insert_with(Default::default).0.push(c),
-        }
-    }
-    flush(&mut cur, &mut out);
-    Some(out)
-}
-
-/// 这条命令是不是只读、而且只碰可以直接读的地方。是的话不用问用户。拿不准的一律去问。
-// ponytail: 只看命令里写出来的路径。递归的命令（grep -r、find）会读到目录里的 .env 这类文件，
-// 加上 -L 还会跟着符号链接出去。要堵就得按命令解析每个参数的含义。
-fn shell_read_only(cfg: &Config, command: &str) -> bool {
-    const INFO: &[&str] = &["pwd", "date", "whoami", "uname", "which", "echo"];
-    const READ: &[&str] = &["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "stat", "du", "diff", "git", "sort", "uniq", "cut", "basename", "dirname"];
-    const GIT: &[&str] = &["status", "log", "diff", "show", "blame", "ls-files", "rev-parse"];
-    // 会写文件或者执行别的程序的参数
-    const WRITES: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls"];
-    const WRITE_PREFIXES: &[&str] = &["--output", "--pre", "-fprint", "--hostname-bin"];
-    let Some(tokens) = shell_tokens(command) else { return false };
-    let mut cwd = dirs::home_dir().unwrap_or_default();
-    // 能直接读的地方：允许的目录，加上家目录里不带点开头、也不在 Library 底下的部分。
-    // 点开头的多半是配置和密钥（.ssh、.aws、.env），Library 里是别的应用的数据
-    let home = cwd.canonicalize().unwrap_or_default();
-    let inside = |p: &Path| -> Result<PathBuf, String> {
-        resolve(cfg, &p.display().to_string()).or_else(|e| {
-            let real = p.canonicalize().map_err(|_| e.clone())?;
-            let mut rest = real.strip_prefix(&home).map_err(|_| e.clone())?.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
-            let plain = rest.clone().all(|c| !c.starts_with('.')) && rest.next().as_deref() != Some("Library");
-            if plain { Ok(real) } else { Err(e) }
-        })
-    };
-    let segments: Vec<&[Tok]> = tokens.split(|t| matches!(t, Tok::Op(_))).collect();
-    let ops: Vec<&str> = tokens.iter().filter_map(|t| if let Tok::Op(op) = t { Some(*op) } else { None }).collect();
-    for (i, segment) in segments.iter().enumerate() {
-        let words: Vec<(&str, bool)> = segment.iter().filter_map(|t| if let Tok::Word { text, glob } = t { Some((text.as_str(), *glob)) } else { None }).collect();
-        let Some((&(cmd, false), args)) = words.split_first() else { return false };
-        let piped_in = i > 0 && ops[i - 1] == "|";
-        let next = ops.get(i).copied();
-        let at = |cwd: &Path, v: &str| if v.starts_with(['/', '~']) { expand(v) } else { cwd.join(v) };
-        if cmd == "cd" {
-            // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑
-            let [(dir, false)] = args else { return false };
-            match inside(&at(&cwd, dir)) {
-                Ok(dir) if dir.is_dir() && !piped_in && next == Some("&&") => cwd = dir,
-                _ => return false,
-            }
-            continue;
-        }
-        if INFO.contains(&cmd) {
-            if args.iter().any(|a| a.1) {
-                return false;
-            }
-            continue;
-        }
-        let texts: Vec<&str> = args.iter().map(|a| a.0).collect();
-        if !READ.contains(&cmd)
-            || texts.iter().any(|a| WRITES.contains(a) || WRITE_PREFIXES.iter().any(|p| a.starts_with(p)))
-            || (cmd == "sort" && texts.contains(&"-o"))
-            // uniq 的第二个参数是输出文件
-            || (cmd == "uniq" && texts.iter().any(|a| !a.starts_with('-')))
-        {
-            return false;
-        }
-        if cmd == "git" {
-            let sub = if let ["-C", _, sub, ..] = texts[..] { Some(sub) } else { texts.first().copied() };
-            if !sub.is_some_and(|s| GIT.contains(&s)) {
-                return false;
-            }
-        }
-        // 每个指到真实文件的参数都得在允许的目录里
-        let mut paths = 0;
-        for &(arg, glob) in args {
-            let (flag, value) = match arg.split_once('=') {
-                Some((_, v)) => (false, v),
-                None => (arg.starts_with('-'), arg),
-            };
-            if flag {
-                // -f/etc/passwd 这种贴在一起的写法分不清，去问
-                if value.contains('/') {
-                    return false;
-                }
-                continue;
-            }
-            let wild = if glob { value.find(['*', '?', '[']) } else { None };
-            let target = match wild {
-                // 通配符展开出来的东西都在它前面那一层目录底下，只要中间没有 ..
-                Some(_) if value.contains("..") => return false,
-                Some(n) => match value[..n].rfind('/') {
-                    Some(slash) => at(&cwd, &value[..=slash]),
-                    None => cwd.clone(),
-                },
-                None => at(&cwd, value),
-            };
-            if wild.is_some() || target.symlink_metadata().is_ok() {
-                if inside(&target).is_err() {
-                    return false;
-                }
-                paths += 1;
-            }
-        }
-        // 没给路径、也没有上一段的输出可读，读的就是当前目录（ls、grep -r）
-        if !piped_in && paths == 0 && inside(&cwd).is_err() {
-            return false;
-        }
-    }
-    !segments.is_empty()
-}
-
-pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
-    let url = url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(format!("`{url}` is not an http or https URL."));
-    }
-    let resp = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("could not fetch `{url}`: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("`{url}` returned HTTP {}.", resp.status()));
-    }
-    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("text/html").to_ascii_lowercase();
-    if !(kind.contains("text") || kind.contains("json") || kind.contains("xml")) {
-        return Err(format!("`{url}` is not a text page (content type: {kind})."));
-    }
-    // 边收边数，超过上限就停，不把整个大文件读进内存
-    let mut body = vec![];
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-        if body.len() > MAX_PAGE_BYTES {
-            body.truncate(MAX_PAGE_BYTES);
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&body);
-    Ok(if kind.contains("html") { html_to_text(&text) } else { text.into_owned() })
-}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
-const CALENDAR_HELPER: &str = include_str!("../helpers/calendar.swift");
-
-/// 日历帮手的可执行文件。第一次用到时编译，放在数据目录的 `bin/` 下；脚本变了文件名跟着变，自然会重新编译。
-async fn calendar_helper(home: &Path) -> Result<PathBuf, String> {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    CALENDAR_HELPER.hash(&mut hasher);
-    let dir = home.join("bin");
-    let bin = dir.join(format!("yori-calendar-{:016x}", hasher.finish()));
-    if bin.exists() {
-        return Ok(bin);
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let source = dir.join("calendar.swift");
-    std::fs::write(&source, CALENDAR_HELPER).map_err(|e| e.to_string())?;
-    let out = tokio::process::Command::new("/usr/bin/swiftc")
-        .args(["-O", "-o"])
-        .arg(&bin)
-        .arg(&source)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("the calendar helper could not be built ({e}). It needs Apple's command line developer tools: the user can install them with `xcode-select --install`."))?;
-    if !out.status.success() {
-        return Err(format!("the calendar helper could not be built: {}", String::from_utf8_lossy(&out.stderr).chars().take(400).collect::<String>()));
-    }
-    Ok(bin)
-}
-
-/// 调日历帮手。它的输出第一行以 ERR 开头就是出错了。
-async fn calendar(home: &Path, args: &[&str]) -> Result<String, String> {
-    let bin = calendar_helper(home).await?;
-    let out = tokio::process::Command::new(bin).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    match text.strip_prefix("ERR ") {
-        Some(e) => Err(e.to_string()),
-        None if text.is_empty() => Err(format!("the calendar helper gave no output. {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())),
-        None => Ok(text),
-    }
-}
-
-// 飞书的结果只挑用得上的字段，一条一行。原样的输出是很宽的表格，消息正文还会被它自己截断
-const FEISHU_CHATS: &str = r#".data.chats[] | [.chat_id, .chat_mode, (.name // ""), (if .p2p_target_id then "direct chat with " + .p2p_target_id else "" end)] | join(" | ")"#;
-const FEISHU_MESSAGES: &str = r#".data.messages[] | select(.deleted | not) | [.create_time, "from " + (.sender.id // "?"), .msg_type, (.content | tostring | gsub("\\s+"; " ") | .[0:240])] | join(" | ")"#;
-const FEISHU_FOUND: &str = r#".data.messages[] | select(.deleted | not) | [.create_time, "in " + (.chat_name // .chat_id), "from " + (.sender.id // "?"), (.content | tostring | gsub("\\s+"; " ") | .[0:240])] | join(" | ")"#;
-
-/// 调飞书的命令行工具，只用它只读的几个命令。`filter` 是交给它的 jq 表达式，把结果挑成一条一行。
-async fn feishu(cli: &str, args: &[&str], filter: &str, empty: &str) -> Result<String, String> {
-    let out = tokio::process::Command::new(expand(cli))
-        .args(args)
-        .args(["--as", "user", "-q", filter])
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("could not run the Feishu command line tool at `{cli}`: {e}"))?;
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
-    if !out.status.success() {
-        let detail: String = if stderr.is_empty() { stdout } else { stderr }.chars().take(500).collect();
-        return Err(format!("Feishu returned an error: {detail}\nIf this is about login or an expired token, the user needs to run `lark-cli auth login --domain im` in a terminal."));
-    }
-    // 每一行是一个带引号的 JSON 字符串，解开；解不开的原样留着
-    let lines: Vec<String> = stdout.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<String>(l).unwrap_or_else(|_| l.to_string()).replace('\n', " ")).collect();
-    Ok(if lines.is_empty() { empty.to_string() } else { lines.join("\n") })
-}
-
-const SEARCH_RESULTS: usize = 5;
-const SEARCH_EXCERPT_CHARS: usize = 500;
-
-/// 搜索。用的是 Exa 的 MCP 接口：发一个 JSON-RPC 的工具调用，回的是一行 `data: {...}`（SSE）或者直接是 JSON。
-async fn web_search(endpoint: &str, key: &str, query: &str) -> Result<String, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err("the query is empty.".into());
-    }
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "web_search_exa", "arguments": {"query": query, "numResults": SEARCH_RESULTS}}});
-    let resp = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?
-        .post(endpoint)
-        .header("Accept", "application/json, text/event-stream");
-    let resp = if key.is_empty() { resp } else { resp.bearer_auth(key) };
-    let resp = resp
-        .json(&body)
-        .send()
-        .await
-        // 报错里不带网址：有人把 key 写在网址里，不能让它跟着报错进到对话里
-        .map_err(|e| format!("the search service could not be reached: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        return Err(format!("the search service returned HTTP {}.", resp.status()));
-    }
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    let results = search_results(&text)?;
-    Ok(if results.is_empty() { format!("No results for `{query}`. Try other words.") } else { results })
-}
-
-/// 从搜索服务的回应里取出结果，压成「标题 / 地址 / 一段摘录」。
-fn search_results(response: &str) -> Result<String, String> {
-    let payload = response.lines().find_map(|l| l.strip_prefix("data:")).unwrap_or(response).trim();
-    let value: Value = serde_json::from_str(payload).map_err(|_| "the search service sent something that could not be read.".to_string())?;
-    if let Some(e) = value["error"]["message"].as_str() {
-        return Err(format!("the search service reported an error: {e}"));
-    }
-    let text = value["result"]["content"][0]["text"].as_str().unwrap_or_default();
-    // 每条结果以「Title: 」开头，后面是 URL、发布时间、作者和摘录
-    let mut out = vec![];
-    for block in text.split("\nTitle: ").map(|b| b.trim_start_matches("Title: ")).filter(|b| !b.trim().is_empty()) {
-        let title = block.lines().next().unwrap_or_default().trim();
-        let Some(url) = block.lines().find_map(|l| l.strip_prefix("URL: ")) else { continue };
-        let excerpt = block.split_once("Highlights:").map_or("", |x| x.1).split_whitespace().collect::<Vec<_>>().join(" ");
-        let excerpt: String = excerpt.chars().take(SEARCH_EXCERPT_CHARS).collect();
-        out.push(format!("{}. {title}\n   {}\n   {excerpt}", out.len() + 1, url.trim()));
-    }
-    Ok(out.join("\n"))
-}
-
-/// 去掉标签，留正文。
-// ponytail: 手写的粗糙版本，不处理嵌套怪异的页面和全部字符实体；正文提取不够好时换成专门的库
-fn html_to_text(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < html.len() {
-        let rest = &html[i..];
-        if let Some(tag) = ["script", "style", "noscript"].iter().find(|t| lower[i..].starts_with(&format!("<{t}"))) {
-            // 整段跳过，连同里面的内容
-            i += lower[i..].find(&format!("</{tag}")).unwrap_or(rest.len());
-            i += lower[i..].find('>').map_or(lower.len() - i, |n| n + 1);
-        } else if rest.starts_with('<') {
-            i += rest.find('>').map_or(rest.len(), |n| n + 1);
-            out.push('\n');
-        } else {
-            let end = rest.find('<').unwrap_or(rest.len());
-            out.push_str(&rest[..end]);
-            i += end;
-        }
-    }
-    let out = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")]
-        .iter()
-        .fold(out, |s, (from, to)| s.replace(from, to));
-    // 每行去掉首尾空白，丢掉空行
-    out.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -1508,36 +1054,72 @@ mod tests {
     }
 
     #[test]
+    fn prompt_length_limit_follows_the_image_model() {
+        let (d, mut cfg, images) = setup("prompt-words");
+        let spawner = Recorder(Mutex::new(vec![]));
+        let yes = user(Decision::Approve);
+        let long = json!({"prompt": "detail ".repeat(400), "prompt_zh": "细节"}).to_string();
+        let out = block_on(Tools::new(&cfg, &images, &yes, &d).in_background(&spawner).run("generate_image", &long));
+        assert!(!out.ok && out.text.contains("300 at most"), "Z-Image 只收 300 词：{}", out.text);
+        cfg.image.model = "seedream-5-5".into();
+        let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner);
+        assert!(tools.definitions().iter().any(|t| t.to_string().contains("200–500 words")), "工具说明跟着模型变");
+        assert!(block_on(tools.run("generate_image", &long)).ok, "云端模型收得下 400 词");
+        let short = json!({"prompt": "detail ".repeat(80), "prompt_zh": "细节"}).to_string();
+        assert!(block_on(tools.run("generate_image", &short)).text.contains("120 at least"), "云端模型下限更高");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn slow_tools_are_handed_to_the_background() {
         let (d, cfg, images) = setup("background");
         let spawner = Recorder(Mutex::new(vec![]));
-        // 画图前把提示词给用户看：没人可问就不画，用户改过就按改过的画
-        assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat"}"#)).declined);
+        // 合格的提示词：英文 20–150 词，带中文
+        let cat = "a small black cat with green eyes sitting on a worn wooden windowsill at dusk, tail curled around its paws, rain running down the glass, warm lamp light from inside the room, \
+                   blue evening outside, soft focus background, medium shot at eye level, watercolor illustration with fine ink lines and soft washes. The cat looks out at the street below, ears turned forward, whiskers catching the light; a potted fern and an old brass key sit beside it on the sill, and drops gather at the bottom of the window frame";
+        let draw = |extra: serde_json::Value| {
+            let mut v = json!({"prompt": cat, "prompt_zh": "黄昏时坐在木窗台上的黑猫"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v.to_string()
+        };
+        // 画图前把提示词给用户看：没人可问就不画
+        assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", &draw(json!({})))).declined);
+        // 字数不对、没有中文：直接退回给模型，不问用户
+        let yes = user(Decision::Approve);
+        let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner);
+        let short = block_on(tools.run("generate_image", r#"{"prompt":"a cat","prompt_zh":"猫"}"#));
+        assert!(!short.ok && short.text.contains("has 2 words"), "{}", short.text);
+        assert!(block_on(tools.run("generate_image", &draw(json!({"prompt_zh": " "})))).text.contains("prompt_zh is empty"));
+        assert!(spawner.0.lock().unwrap().is_empty());
+
+        // 用户在卡片上改了提示词、换了规格：按改过的画，中文对不上了就不留
         struct Rewrites;
         impl Approver for Rewrites {
             async fn ask(&self, card: Card) -> Decision {
-                assert!(card.editable && !card.can_always && card.lines[0] == ("提示词".to_string(), "a cat".to_string()));
+                assert!(card.editable && !card.can_always && card.lines[0].0 == "提示词" && card.lines[1] == ("中文".to_string(), "黄昏时坐在木窗台上的黑猫".to_string()));
+                assert_eq!((card.sizes.len(), card.size.as_str()), (5, "1024x1024"), "可选规格，默认的是设置里的");
+                assert!(card.resolutions.is_empty(), "本地模型没有清晰度可选");
                 Decision::Approve
             }
-            fn edited(&self) -> Option<String> {
-                Some("a dog".into())
+            fn edited(&self) -> Option<Value> {
+                Some(json!({"prompt": "a dog", "size": "768x1344", "resolution": "4K"}))
             }
         }
-        block_on(Tools::new(&cfg, &images, &Rewrites, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat"}"#));
-        assert_eq!(spawner.0.lock().unwrap().drain(..).collect::<Vec<_>>(), [Job::Image { prompt: "a dog".into(), size: None, refs: vec![] }]);
-        let yes = user(Decision::Approve);
-        let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner);
-        let a = block_on(tools.run("generate_image", r#"{"prompt":"a cat","size":"832x1216"}"#));
+        block_on(Tools::new(&cfg, &images, &Rewrites, &d).in_background(&spawner).run("generate_image", &draw(json!({}))));
+        assert_eq!(spawner.0.lock().unwrap().drain(..).collect::<Vec<_>>(), [Job::Image { prompt: "a dog".into(), prompt_zh: String::new(), size: Some("768x1344".into()), resolution: Some("4K".into()), refs: vec![] }]);
+
+        // 没改：用原来的提示词和中文、设置里的规格
+        let a = block_on(tools.run("generate_image", &draw(json!({}))));
         let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
         assert!(a.ok && b.ok && a.image.is_none() && a.text.contains("NOT done yet") && b.text == a.text, "马上返回，不说结果");
-        assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: "a cat".into(), size: Some("832x1216".into()), refs: vec![] }, Job::Task { task: "年糕的做法".into() }]);
+        assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: cat.into(), prompt_zh: "黄昏时坐在木窗台上的黑猫".into(), size: Some("1024x1024".into()), resolution: None, refs: vec![] }, Job::Task { task: "年糕的做法".into() }]);
         // 用户发来的图：要了才当参考图带上
         spawner.0.lock().unwrap().clear();
         let sent = vec!["/u/paste-0.png".to_string()];
         let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner).with_attached(&sent);
-        block_on(tools.run("generate_image", r#"{"prompt":"x"}"#));
-        block_on(tools.run("generate_image", r#"{"prompt":"x","use_attached":true}"#));
-        block_on(tools.run("generate_image", r#"{"prompt":"x","use_attached":true,"with_me":true}"#));
+        block_on(tools.run("generate_image", &draw(json!({}))));
+        block_on(tools.run("generate_image", &draw(json!({"use_attached": true}))));
+        block_on(tools.run("generate_image", &draw(json!({"use_attached": true, "with_me": true}))));
         let refs: Vec<_> = spawner.0.lock().unwrap().iter().map(|j| match j { Job::Image { refs, .. } => refs.clone(), _ => vec![] }).collect();
         assert_eq!(refs, [vec![], sent.clone(), sent.clone()], "用户给了图就只用用户的");
         std::fs::remove_dir_all(d).unwrap();
@@ -1636,7 +1218,7 @@ mod tests {
             (format!("cat {ok}/a.txt && rm {ok}/a.txt"), false),
             (format!("cat {ok}/a.txt | sh"), false),
             (format!("cat $(echo {ok}/a.txt)"), false),
-            (format!(r#"cat "$HOME/x""#), false),
+            (r#"cat "$HOME/x""#.to_string(), false),
             (format!("find {ok} -delete"), false),
             (format!("sort {ok}/a.txt -o {ok}/a.txt"), false),
             (format!("git -C {ok} push"), false),
@@ -1742,7 +1324,9 @@ mod tests {
         cfg.image.autostart = false;
         let yes = user(Decision::Approve);
         let tools = Tools::new(&cfg, &images, &yes, &d);
-        let out = block_on(tools.run("generate_image", r#"{"prompt":"a cat"}"#));
+        let prompt = "a small black cat with green eyes sitting on a worn wooden windowsill at dusk, tail curled around its paws, rain running down the glass, warm lamp light from inside the room, \
+                      blue evening outside, soft focus background, medium shot at eye level, watercolor illustration with fine ink lines. The cat looks out at the street below, ears turned forward, whiskers catching the light; a potted fern and an old brass key sit beside it on the sill, and drops gather at the bottom of the window frame";
+        let out = block_on(tools.run("generate_image", &json!({"prompt": prompt, "prompt_zh": "窗台上的黑猫"}).to_string()));
         assert!(!out.ok && out.text.contains("could not generate the image"), "{}", out.text);
         std::fs::remove_dir_all(d).unwrap();
     }

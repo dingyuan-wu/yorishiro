@@ -432,6 +432,25 @@ const IMAGE_MODELS = [
   ["qwen-image-edit", "Qwen-Image 2.1 Turbo Edit", "能照着参考图画，改图更准，慢一些"],
 ] as const;
 
+// 云端模型，和 core 里 image::API_MODELS 对应。价格是 APIMart 金卡价，以实际扣费为准
+const API_IMAGE_MODELS = [
+  ["gemini-nano-banana-2.1-ext", "Nano Banana 2.1", "Google，改图和角色一致性好；1K $0.012 / 2K $0.014 / 4K $0.018 一张"],
+  ["gpt-image-2-ext", "GPT Image 2", "OpenAI，最听提示词的话；1K $0.0085 / 2K $0.015 / 4K $0.022 一张"],
+  ["seedream-5-5", "Seedream 5.5", "字节，最多 10 张参考图，中文好；1K $0.016 / 2K $0.028 / 4K $0.063 一张"],
+] as const;
+
+// 和 core 里 image::RESOLUTIONS 对应
+const IMAGE_RESOLUTIONS = ["1K", "2K", "4K"] as const;
+
+// 和 core 里 image::SIZES 对应
+const IMAGE_SIZES = [
+  ["1024x1024", "方形 1:1"],
+  ["832x1216", "竖 2:3"],
+  ["768x1344", "竖 9:16"],
+  ["1216x832", "横 3:2"],
+  ["1344x768", "横 16:9"],
+] as const;
+
 function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boolean }) {
   const [status, setStatus] = useState<ImageStatus>();
   const [acting, setActing] = useState(false);
@@ -439,6 +458,8 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
   const [drawing, setDrawing] = useState(false);
   const [image, setImage] = useState<GeneratedImage>();
   const [error, setError] = useState<string>();
+  const [showKey, setShowKey] = useState(false);
+  const cloud = API_IMAGE_MODELS.find((m) => m[0] === cfg.image.model);
 
   // 只在这一页开着的时候轮询状态
   useEffect(() => {
@@ -490,15 +511,53 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
           {running ? "停止" : "启动"}
         </button>
       </Row>
-      <Row title="模型" note={`${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。一次只加载一个，换了之后下一张图会先卸载旧的再加载`}>
+      <Row
+        title="模型"
+        note={
+          cloud
+            ? `${cloud[2]}。走 APIMart 云端：提示词、你发的图和角色参考图会发到 APIMart 和模型厂商`
+            : `${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。本机运行，一次只加载一个，换了之后下一张图会先卸载旧的再加载`
+        }
+      >
         <select className="model-pick" value={cfg.image.model} aria-label="生图模型" onChange={(e) => save({ image_model: e.target.value })}>
-          {IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          <optgroup label="本机">{IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
+          <optgroup label="云端 · APIMart">{API_IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
+        </select>
+      </Row>
+      {cloud && (
+        <Row title="清晰度" note="云端模型画多大；确认卡片上可以临时换。4K 更贵也更慢">
+          <div className="seg">
+            {IMAGE_RESOLUTIONS.map((r) => (
+              <button key={r} type="button" aria-pressed={cfg.image.resolution === r} onClick={() => save({ image_resolution: r })}>{r}</button>
+            ))}
+          </div>
+        </Row>
+      )}
+      <Row title="默认规格" note="画图时默认用这个，确认卡片上可以临时换">
+        <select className="model-pick" value={cfg.image.size} aria-label="默认规格" onChange={(e) => save({ image_size: e.target.value })}>
+          {IMAGE_SIZES.map(([v, name]) => <option key={v} value={v}>{name}（{v}）</option>)}
         </select>
       </Row>
       <Row title="需要时自动启动" note="生图时服务没在跑就先拉起">
         <Switch on={cfg.image.autostart} label="需要时自动启动" onChange={(on) => save({ image_autostart: on })} />
       </Row>
       <div className="stack" style={{ marginTop: 14 }}>
+        {cloud && (
+          <div className="field">
+            <label htmlFor="a-img-key">APIMART KEY</label>
+            <div className="in">
+              <input
+                id="a-img-key"
+                type={showKey ? "text" : "password"}
+                defaultValue={cfg.image.api_key}
+                placeholder="在 apimart.ai/keys 创建"
+                spellCheck={false}
+                onBlur={(e) => e.target.value.trim() !== cfg.image.api_key && save({ image_api_key: e.target.value.trim() })}
+              />
+              <button type="button" onClick={() => setShowKey((v) => !v)}>{showKey ? "隐藏" : "显示"}</button>
+            </div>
+          </div>
+        )}
         <div className="field">
           <label htmlFor="a-img">URL</label>
           <div className="in">

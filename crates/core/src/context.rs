@@ -167,14 +167,6 @@ pub fn window_start(history: &[Message], budget: usize) -> usize {
     start
 }
 
-/// 拼出发给模型的消息。顺序是有意的：
-///
-/// 1. 人设 + 平台规则：固定不变，放最前，服务端的前缀缓存能一直命中
-/// 2. 长期记忆的索引 + 对话摘要：很少变，紧跟其后
-/// 3. 窗口内的历史原文
-/// 4. 末尾的附注：当前时间、风格锚点。每轮都变，放最后才不会让前面的缓存失效，
-///    离模型要说的下一句也最近
-// ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
 /// 用户档案最多多少个字：每轮都整份发给模型，不能太长
 pub const MAX_USER_PROFILE_CHARS: usize = 4000;
 
@@ -207,6 +199,14 @@ pub fn with_user(persona: &str, profile: &str) -> String {
     )
 }
 
+/// 拼出发给模型的消息。顺序是有意的：
+///
+/// 1. 人设 + 平台规则：固定不变，放最前，服务端的前缀缓存能一直命中
+/// 2. 长期记忆的索引 + 对话摘要：很少变，紧跟其后
+/// 3. 窗口内的历史原文
+/// 4. 末尾的附注：当前时间、风格锚点。每轮都变，放最后才不会让前面的缓存失效，
+///    离模型要说的下一句也最近
+// ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
 pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -> Vec<ChatMessage> {
     let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
 

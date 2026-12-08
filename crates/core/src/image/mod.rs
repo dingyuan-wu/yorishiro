@@ -1,4 +1,4 @@
-//! 本地生图服务（mflux-server）：拉起 / 停止 / 状态 / 生图。
+//! 生图：本地生图服务（mflux-server）的拉起 / 停止 / 状态 / 生图；选了云端模型时改走 [`apimart`]。
 //!
 //! 服务是一个独立的 Python 进程，接口兼容 OpenAI 的 /v1/images/generations。
 //! 应用拉起的进程会记 pid 文件：应用崩溃或 `tauri dev` 重启后，下次启动能认回来继续管理。
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod apimart;
 
 /// 开发期 mflux-server 就在仓库里。ponytail: 编译期路径，打包分发时改成 config 里显式配置
 const SERVER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../mflux-server");
@@ -26,6 +28,64 @@ pub struct ImageConfig {
     pub autostart: bool,
     /// 用哪个模型，名字见 mflux-server 的 MODELS。服务一次只放一个，换了它会先卸载再加载
     pub model: String,
+    /// 默认规格 `WxH`，取 [`SIZES`] 里的一个。画图卡片上可以临时换
+    pub size: String,
+    /// 云端模型的默认清晰度，取 [`RESOLUTIONS`] 里的一个。本地模型不看它
+    pub resolution: String,
+    /// 云端模型（APIMart）的 API Key
+    pub api_key: String,
+    /// 云端模型的接口地址，带 /v1
+    pub api_url: String,
+}
+
+/// 可选的规格：（`WxH`，宽高比，给人看的名字）。本地模型按 `WxH` 画，都在 100 万像素上下、是 32 的倍数；
+/// 云端模型只用宽高比，大小由清晰度决定
+pub const SIZES: [(&str, &str, &str); 5] = [
+    ("1024x1024", "1:1", "方形 1:1"),
+    ("832x1216", "2:3", "竖 2:3"),
+    ("768x1344", "9:16", "竖 9:16"),
+    ("1216x832", "3:2", "横 3:2"),
+    ("1344x768", "16:9", "横 16:9"),
+];
+
+/// 云端模型可选的清晰度
+pub const RESOLUTIONS: [&str; 3] = ["1K", "2K", "4K"];
+
+/// 云端模型（APIMart）：（模型名，给人看的名字）
+pub const API_MODELS: [(&str, &str); 3] =
+    [("gemini-nano-banana-2.1-ext", "Nano Banana 2.1"), ("gpt-image-2-ext", "GPT Image 2"), ("seedream-5-5", "Seedream 5.5")];
+
+/// 是不是可选的规格之一
+pub fn known_size(size: &str) -> bool {
+    SIZES.iter().any(|(s, ..)| *s == size)
+}
+
+/// 这个模型走云端接口
+pub fn is_api(model: &str) -> bool {
+    API_MODELS.iter().any(|(m, _)| *m == model)
+}
+
+/// 画图提示词的英文词数：建议范围和硬性上下限。
+pub struct PromptWords {
+    pub recommended: (usize, usize),
+    pub min: usize,
+    pub max: usize,
+}
+
+/// 按模型定，上限看各家收多少：
+/// - Z-Image 文字编码只收 512 个 token，300 词左右还放得下；Klein（4096 token）、Qwen（2048 token）放到 500
+/// - Seedream 官方建议英文不超过 600 词，再多它会顾此失彼
+/// - GPT Image 上限 32000 个字符，约 4000 词；Nano Banana 没写上限，按同样的量算
+///
+/// 下限：本地 60 词，云端 120 词。云端模型吃得下细节，写少了就浪费了它
+pub fn prompt_words(model: &str) -> PromptWords {
+    let (recommended, min, max) = match model {
+        "z-image-turbo" => ((100, 220), 60, 300),
+        "seedream-5-5" => ((200, 500), 120, 600),
+        m if is_api(m) => ((250, 700), 120, 4000),
+        _ => ((120, 350), 60, 500),
+    };
+    PromptWords { recommended, min, max }
 }
 
 impl Default for ImageConfig {
@@ -45,6 +105,10 @@ impl Default for ImageConfig {
             ],
             autostart: true,
             model: "z-image-turbo".into(),
+            size: SIZES[0].0.into(),
+            resolution: "2K".into(),
+            api_key: String::new(),
+            api_url: "https://api.apimart.ai/v1".into(),
         }
     }
 }
@@ -98,6 +162,9 @@ pub struct ImageRequest {
     /// 参考图的本机路径。服务用的模型不支持参考图时会被忽略
     #[serde(default)]
     pub refs: Vec<String>,
+    /// 云端模型的清晰度，不给就用配置里的
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 fn request_body(model: &str, req: &ImageRequest) -> serde_json::Value {
@@ -123,6 +190,8 @@ fn alive(pid: i32) -> bool {
 pub struct ImageServer {
     pid_file: PathBuf,
     log_file: PathBuf,
+    /// 图片存在哪（数据目录的 images/）。本地服务自己往这里存，云端的图下载回来也放这里
+    images_dir: PathBuf,
     /// 本应用管理的进程（进程组长的 pid）
     pid: Mutex<Option<i32>>,
     /// 管理的进程意外退出的说明
@@ -143,6 +212,7 @@ impl ImageServer {
         Self {
             pid_file,
             log_file: dir.join("logs").join("mflux-server.log"),
+            images_dir: dir.join("images"),
             pid: Mutex::new(adopted),
             exit_error: Mutex::new(None),
         }
@@ -274,6 +344,9 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     if req.prompt.trim().is_empty() {
         return Err(Error::Msg("提示词不能为空".into()));
     }
+    if is_api(&cfg.model) {
+        return apimart::generate(&server.images_dir, cfg, req).await.map(|img| vec![img]);
+    }
     if health(cfg).await.is_none() {
         if !cfg.autostart {
             return Err(Error::Msg("生图服务没有在运行".into()));
@@ -310,7 +383,7 @@ mod tests {
 
     #[test]
     fn builds_request_body() {
-        let req = |size: Option<&str>, seed| ImageRequest { prompt: "猫".into(), size: size.map(Into::into), seed, refs: vec![] };
+        let req = |size: Option<&str>, seed| ImageRequest { prompt: "猫".into(), size: size.map(Into::into), seed, refs: vec![], resolution: None };
         let b = request_body("flux3-klein", &req(None, None));
         assert_eq!(b, json!({"model": "flux3-klein", "prompt": "猫", "size": "1024x1024", "response_format": "b64_json"}));
         assert_eq!(request_body("x", &req(Some("832x1216"), Some(7)))["seed"], 7);
@@ -329,7 +402,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let server = ImageServer::new(&dir);
         // 端口 9 (discard) 本机不会有服务
-        let cfg = ImageConfig { url: "http://127.0.0.1:9".into(), command: vec![], autostart: false, model: "z-image-turbo".into() };
+        let cfg = ImageConfig { url: "http://127.0.0.1:9".into(), command: vec![], autostart: false, ..Default::default() };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert_eq!(rt.block_on(server.status(&cfg)), Status::Stopped { error: None });
         assert!(rt.block_on(server.start(&cfg)).is_err()); // command 为空不拉起
@@ -343,13 +416,12 @@ mod tests {
     fn lifecycle_with_real_server() {
         let dir = std::env::temp_dir().join(format!("yorishiro-image-it-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = ImageConfig::default();
-        cfg.url = "http://127.0.0.1:8199".into();
+        let mut cfg = ImageConfig { url: "http://127.0.0.1:8199".into(), ..Default::default() };
         *cfg.command.last_mut().unwrap() = "8199".into();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         let server = ImageServer::new(&dir);
-        let req = ImageRequest { prompt: "a red apple on a table".into(), size: Some("512x512".into()), seed: Some(1), refs: vec![] };
+        let req = ImageRequest { prompt: "a red apple on a table".into(), size: Some("512x512".into()), seed: Some(1), refs: vec![], resolution: None };
         let imgs = rt.block_on(generate(&server, &cfg, &req)).unwrap(); // autostart 拉起
         assert_eq!(imgs.len(), 1);
         assert!(Path::new(&imgs[0].path).exists() && imgs[0].b64.starts_with("iVBOR"));

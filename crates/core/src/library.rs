@@ -137,7 +137,8 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
         let args: Value = serde_json::from_str(&call.args).unwrap_or_default();
         let s = |k: &str| args[k].as_str().unwrap_or_default();
         let (kind, title, target) = match (call.name.as_str(), &call.image) {
-            ("generate_image", Some(path)) => ("media", short(s("prompt"), 60), path.clone()),
+            // 有中文就用中文当标题，方便看
+            ("generate_image", Some(path)) => ("media", short(if s("prompt_zh").is_empty() { s("prompt") } else { s("prompt_zh") }, 60), path.clone()),
             ("write_file", _) => {
                 let path = crate::tool::expand(s("path"));
                 ("file", path.file_name().unwrap_or_default().to_string_lossy().to_string(), path.display().to_string())

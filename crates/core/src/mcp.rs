@@ -55,7 +55,7 @@ impl Server {
         if self.url.trim().is_empty() == self.command.is_empty() {
             return Err("网址和本机命令要填一个，且只填一个".into());
         }
-        if !self.url.is_empty() && !(self.url.starts_with("http://") || self.url.starts_with("https://")) {
+        if !(self.url.is_empty() || self.url.starts_with("http://") || self.url.starts_with("https://")) {
             return Err("网址要以 http:// 或 https:// 开头".into());
         }
         Ok(())

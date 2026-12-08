@@ -62,7 +62,12 @@ models:
 #   url: http://127.0.0.1:8188
 #   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
 #   autostart: true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
-#   model: z-image-turbo   # z-image-turbo / flux3-klein / qwen-image-edit；后两个能用参考图。服务一次只放一个模型
+#   size: 1024x1024        # 默认规格：1024x1024 / 832x1216 / 768x1344 / 1216x832 / 1344x768，画图卡片上可以临时换
+#   model: z-image-turbo   # 本地：z-image-turbo / flux3-klein / qwen-image-edit，后两个能用参考图，服务一次只放一个模型
+#                          # 云端（APIMart）：gemini-nano-banana-2.1-ext / gpt-image-2-ext / seedream-5-5，都能用参考图
+#   resolution: 2K         # 云端模型的清晰度：1K / 2K / 4K
+#   api_key: sk-...        # 云端模型的 APIMart Key
+#   api_url: https://api.apimart.ai/v1
 "#;
 
 /// 一个可用的模型
@@ -309,6 +314,9 @@ pub struct Patch {
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
     pub image_model: Option<String>,
+    pub image_size: Option<String>,
+    pub image_resolution: Option<String>,
+    pub image_api_key: Option<String>,
     pub agent_model: Option<String>,
     pub agent_allowed_dirs: Option<Vec<String>>,
     pub agent_trusted_dirs: Option<Vec<String>>,
@@ -373,9 +381,18 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if let Some(on) = patch.judge {
         t.insert("judge".into(), on.into());
     }
-    let nested: [(&str, &str, Option<toml::Value>); 8] = [
+    if patch.image_size.as_deref().is_some_and(|s| !crate::image::known_size(s)) {
+        return Err(Error::Msg("不是可选的规格".into()));
+    }
+    if patch.image_resolution.as_deref().is_some_and(|r| !crate::image::RESOLUTIONS.contains(&r)) {
+        return Err(Error::Msg("不是可选的清晰度".into()));
+    }
+    let nested: [(&str, &str, Option<toml::Value>); 11] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
         ("image", "model", patch.image_model.clone().map(Into::into)),
+        ("image", "size", patch.image_size.clone().map(Into::into)),
+        ("image", "resolution", patch.image_resolution.clone().map(Into::into)),
+        ("image", "api_key", patch.image_api_key.clone().map(|k| k.trim().to_string().into())),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),

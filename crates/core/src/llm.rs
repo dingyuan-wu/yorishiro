@@ -117,7 +117,7 @@ pub async fn ping(cfg: &Config) -> Result<()> {
 }
 
 /// 图片文件的类型，按扩展名。
-fn mime(path: &str) -> &'static str {
+pub(crate) fn mime(path: &str) -> &'static str {
     if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" } else if path.ends_with(".webp") { "image/webp" } else { "image/png" }
 }
 
