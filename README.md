@@ -96,14 +96,34 @@ mcp:
 
 ### 生图（可选）
 
-先按 [mflux-server/README.md](mflux-server/README.md) 准备好模型。默认配置就能用：应用会用 `uv` 拉起仓库里的 `mflux-server`（端口 8188），日志在数据目录的 `logs/mflux-server.log`。需要改的话在 `config.yaml` 里加：
+本机模型和 APIMart 云端可以同时配好，`image.model`（设置 → 生图 → 默认模型）决定画图时用哪个：
+
+| 默认模型 | 走哪里 |
+|---|---|
+| `z-image-turbo` / `flux3-klein` / `qwen-image-edit` | 本机 `mflux-server` |
+| `gemini-nano-banana-2.1-ext` / `gpt-image-2-ext` / `seedream-5-5` | APIMart 云端，都能用参考图 |
 
 ```yaml
 image:
+  model: flux3-klein        # 默认模型
+  size: 832x1216            # 默认规格，确认卡片上可临时换
+  resolution: 2K            # 清晰度 1K/2K/4K，只对云端模型生效
+  # 本机服务
   url: http://127.0.0.1:8188
   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
-  autostart: true   # 生图时服务没在跑就自动拉起
+  autostart: true           # 用本机模型时服务没在跑就自动拉起
+  # APIMart 云端
+  api_key: sk-...           # 在 https://apimart.ai/keys 创建
+  api_url: https://api.apimart.ai/v1
 ```
+
+**本机**：先按 [mflux-server/README.md](mflux-server/README.md) 准备好模型。默认配置就能用：应用会用 `uv` 拉起仓库里的 `mflux-server`（端口 8188），日志在数据目录的 `logs/mflux-server.log`。
+
+**APIMart 云端**：
+- 填好 `api_key` 就能用，不需要本机服务。异步提交后轮询，画好的图下载到数据目录的 `images/<角色>/`。
+- 按张计费，各模型的价格写在设置页默认模型的说明里，以 APIMart 实际扣费为准。
+- 提示词、用户发的图和角色参考图（`refs/`）会发给 APIMart 和模型厂商。
+- Key 只存在本机的 `config.yaml`。Key 不对会提示 401，余额不足提示 402。
 
 - 应用拉起的进程记在数据目录的 `mflux-server.pid`，应用崩溃或 `tauri dev` 重启后能认回来继续管理。
 - 服务若已由别处拉起（如 launchd），侧栏显示「外部运行」，只用不停。`command: []` 表示应用从不拉起服务。

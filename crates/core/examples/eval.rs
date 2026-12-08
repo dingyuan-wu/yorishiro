@@ -147,7 +147,9 @@ fn main() {
             let history = db.history(thread).unwrap();
             let turn = history.iter().filter(|m| m.sender == "user").count();
             let approver = AutoApprove(Mutex::new(vec![]));
-            let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools);
+            // 和应用里一样按需加载工具：最近用过的分组先带上
+            let preload = yorishiro_core::tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools));
+            let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools).lazy(&preload);
             let messages = context::assemble(
                 &context::with_user(&persona.role.prompt, &context::user_profile(&home)),
                 &history,

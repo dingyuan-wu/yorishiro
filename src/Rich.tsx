@@ -3,10 +3,12 @@ import { Fragment, ReactNode } from "react";
 // ponytail: 只认回复里常见的几样（段落、列表、标题、代码、加粗、表格），不是完整的 Markdown。
 // 出现链接这些认不出的写法时原样显示；要完整支持时换成一个 Markdown 库。
 
+// 全角括号里是一整句（以。！？…结尾）的，是角色没说出口的内心活动，显示成灰色；「（含鞋跟）」这种注释不算
 function inline(s: string): ReactNode[] {
-  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((p, i) =>
+  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|（[^（）\n]*[。！？…]）)/).map((p, i) =>
     p.length > 2 && p.startsWith("`") ? <code key={i}>{p.slice(1, -1)}</code>
     : p.length > 4 && p.startsWith("**") ? <strong key={i}>{p.slice(2, -2)}</strong>
+    : p.startsWith("（") && p.endsWith("）") ? <span key={i} className="thought">{p}</span>
     : p,
   );
 }
@@ -29,6 +31,39 @@ function blocks(text: string) {
     else out.push({ kind: k, lines: [line] });
   }
   return out.filter((b) => b.kind !== "blank");
+}
+
+/**
+ * 以「旁白：」开头的一行是一段旁白，其余连着的行是她说的话；写在一行中间的「旁白：」也从那里切开。
+ * 旁白只认这一行：模型写完旁白常常不空行就接着说话，跨行算旁白会把话吞进去。多段旁白就写多行「旁白：」
+ */
+export function splitNarration(text: string) {
+  const out: { narr: boolean; text: string }[] = [];
+  for (const line of text.replace(/([^\n])[ \t]*(旁白\s*[:：])/g, "$1\n$2").split("\n")) {
+    const m = line.match(/^\s*旁白\s*[:：]\s*(.*)$/);
+    const last = out[out.length - 1];
+    if (m) out.push({ narr: true, text: m[1] });
+    else if (last && !last.narr) last.text += "\n" + line;
+    else out.push({ narr: false, text: line });
+  }
+  return out.filter((s) => s.text.trim());
+}
+
+/** 角色的一条回复：说的话一个气泡，每段旁白单独一个气泡、套上括号。`id` 挂在第一个气泡上，跳转定位用 */
+export function Reply({ text, id, out }: { text: string; id?: string; out?: boolean }) {
+  const segs = splitNarration(text);
+  const dim = out ? " out" : "";
+  if (!segs.length) return <div id={id} className={`msg her${dim}`}><Rich text={text} /></div>;
+  return (
+    <>
+      {segs.map((s, k) => {
+        const t = s.text.trim();
+        return s.narr
+          ? <div key={k} id={k ? undefined : id} className={`msg narr${dim}`}>{/^[（(][\s\S]*[）)]$/.test(t) ? t : `（${t}）`}</div>
+          : <div key={k} id={k ? undefined : id} className={`msg her${dim}`}><Rich text={s.text} /></div>;
+      })}
+    </>
+  );
 }
 
 /** 角色回复的正文。 */

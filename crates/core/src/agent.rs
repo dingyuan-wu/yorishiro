@@ -63,11 +63,18 @@ impl Cancel {
 /// 才能放进 Tauri 的异步命令里。
 pub trait Exec {
     fn exec(&mut self, name: &str, args: &str) -> impl Future<Output = Output> + Send;
+    /// 每一步发给模型的工具定义；None 就用开头给的那份。懒加载时 load_tools 之后会变多
+    fn tools(&self) -> Option<Vec<Value>> {
+        None
+    }
 }
 
 impl<A: crate::tool::Approver> Exec for crate::tool::Tools<'_, A> {
     fn exec(&mut self, name: &str, args: &str) -> impl Future<Output = Output> + Send {
         self.run(name, args)
+    }
+    fn tools(&self) -> Option<Vec<Value>> {
+        self.current_definitions()
     }
 }
 
@@ -197,8 +204,9 @@ pub(crate) async fn run(
         let mut first = true;
         shrink(&mut messages, cfg.context_limit);
         let (mut said, mut retried) = (false, false);
+        let current = if last || tools.is_empty() { vec![] } else { exec.tools().unwrap_or_else(|| tools.to_vec()) };
         let reply = loop {
-            let result = llm::stream_pieces(cfg, &messages, if last { &[] } else { tools }, cancel.cancelled(), |piece| {
+            let result = llm::stream_pieces(cfg, &messages, &current, cancel.cancelled(), |piece| {
                 said = true;
                 match piece {
                     llm::Piece::Text(_) if hold => {}

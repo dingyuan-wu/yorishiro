@@ -114,7 +114,7 @@ pub struct Config {
     /// 一次发给模型的全部内容的上限（估算 token）
     #[serde(default = "default_context_limit")]
     pub context_limit: usize,
-    /// 回复之后检查有没有越过角色的底线，并判断情绪。每轮多一次模型调用
+    /// 回复之后判断情绪，反映到立绘上。每轮多一次模型调用（底线检查只在评测里用）
     #[serde(default = "yes")]
     pub judge: bool,
     /// 回复之后猜用户下一句想说什么，显示在输入框里。每轮多一次模型调用
@@ -317,6 +317,7 @@ pub struct Patch {
     pub image_size: Option<String>,
     pub image_resolution: Option<String>,
     pub image_api_key: Option<String>,
+    pub image_api_url: Option<String>,
     pub agent_model: Option<String>,
     pub agent_allowed_dirs: Option<Vec<String>>,
     pub agent_trusted_dirs: Option<Vec<String>>,
@@ -387,12 +388,13 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if patch.image_resolution.as_deref().is_some_and(|r| !crate::image::RESOLUTIONS.contains(&r)) {
         return Err(Error::Msg("不是可选的清晰度".into()));
     }
-    let nested: [(&str, &str, Option<toml::Value>); 11] = [
+    let nested: [(&str, &str, Option<toml::Value>); 12] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
         ("image", "model", patch.image_model.clone().map(Into::into)),
         ("image", "size", patch.image_size.clone().map(Into::into)),
         ("image", "resolution", patch.image_resolution.clone().map(Into::into)),
         ("image", "api_key", patch.image_api_key.clone().map(|k| k.trim().to_string().into())),
+        ("image", "api_url", patch.image_api_url.clone().map(|u| u.trim().to_string().into())),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),

@@ -349,8 +349,8 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
         </div>
       </div>
 
-      <Row title="底线判定" note="每句回复之后检查有没有越过角色的底线，越线的那句不再发给模型；同时判断情绪，反映到立绘上。每轮多一次模型调用">
-        <Switch on={cfg.judge} label="底线判定" onChange={(on) => save({ judge: on })} />
+      <Row title="判断情绪" note="每句回复之后判断她的情绪，反映到立绘上。每轮多一次模型调用">
+        <Switch on={cfg.judge} label="判断情绪" onChange={(on) => save({ judge: on })} />
       </Row>
       <Row title="猜你下一句" note="每句回复之后猜你接下来想说什么，显示在输入框里，按 Tab 填进去。每轮多一次模型调用">
         <Switch on={cfg.suggest} label="猜你下一句" onChange={(on) => save({ suggest: on })} />
@@ -470,6 +470,7 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
     return () => clearInterval(t);
   }, [active]);
 
+  const hasKey = cfg.image.api_key.trim() !== "";
   const running = status?.state === "running";
   const external = status?.state === "running" && !status.managed;
   const text = !status ? "检查中…" : status.state === "stopped" ? "已停止" : status.state === "starting" ? "启动中…" : external ? "外部运行" : "运行中";
@@ -502,70 +503,85 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
 
   return (
     <section className="pane">
-      <header><h2 className="h">IMAGE</h2><p>本机的生图服务，用来画立绘。一张大约 20–30 秒。</p></header>
+      <header><h2 className="h">IMAGE</h2><p>本机模型和 APIMart 云端可以都配好，画图时用这里选的默认模型。</p></header>
       <Row
-        title={<><i className={running || status?.state === "starting" ? "led on" : "led"} />　{text}</>}
-        note={external ? "不是本应用拉起的，这里不能停" : status?.state === "stopped" && status.error ? status.error : "由本应用拉起，退出时一起停掉"}
-      >
-        <button className="btn ink" disabled={acting || external || status?.state === "starting"} onClick={toggle}>
-          {running ? "停止" : "启动"}
-        </button>
-      </Row>
-      <Row
-        title="模型"
+        title="默认模型"
         note={
           cloud
-            ? `${cloud[2]}。走 APIMart 云端：提示词、你发的图和角色参考图会发到 APIMart 和模型厂商`
-            : `${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。本机运行，一次只加载一个，换了之后下一张图会先卸载旧的再加载`
+            ? `${cloud[2]}。走 APIMart 云端${hasKey ? "" : "，但下面还没填 APIMART KEY，现在画不了"}`
+            : `${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。走本机服务，一次只加载一个，换了之后下一张图会先卸载旧的再加载`
         }
       >
-        <select className="model-pick" value={cfg.image.model} aria-label="生图模型" onChange={(e) => save({ image_model: e.target.value })}>
+        <select className="model-pick" value={cfg.image.model} aria-label="默认生图模型" onChange={(e) => save({ image_model: e.target.value })}>
           <optgroup label="本机">{IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
           <optgroup label="云端 · APIMart">{API_IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
         </select>
       </Row>
-      {cloud && (
-        <Row title="清晰度" note="云端模型画多大；确认卡片上可以临时换。4K 更贵也更慢">
-          <div className="seg">
-            {IMAGE_RESOLUTIONS.map((r) => (
-              <button key={r} type="button" aria-pressed={cfg.image.resolution === r} onClick={() => save({ image_resolution: r })}>{r}</button>
-            ))}
-          </div>
-        </Row>
-      )}
       <Row title="默认规格" note="画图时默认用这个，确认卡片上可以临时换">
         <select className="model-pick" value={cfg.image.size} aria-label="默认规格" onChange={(e) => save({ image_size: e.target.value })}>
           {IMAGE_SIZES.map(([v, name]) => <option key={v} value={v}>{name}（{v}）</option>)}
         </select>
       </Row>
-      <Row title="需要时自动启动" note="生图时服务没在跑就先拉起">
+      <Row title="清晰度" note="只对云端模型生效；确认卡片上可以临时换。4K 更贵也更慢">
+        <div className="seg">
+          {IMAGE_RESOLUTIONS.map((r) => (
+            <button key={r} type="button" aria-pressed={cfg.image.resolution === r} onClick={() => save({ image_resolution: r })}>{r}</button>
+          ))}
+        </div>
+      </Row>
+
+      <p className="mono" style={{ margin: "26px 0 4px" }}>本机服务</p>
+      <Row
+        title={<><i className={running || status?.state === "starting" ? "led on" : "led"} />　{text}</>}
+        note={external ? "不是本应用拉起的，这里不能停" : status?.state === "stopped" && status.error ? status.error : "由本应用拉起，退出时一起停掉。一张大约 20–30 秒"}
+      >
+        <button className="btn ink" disabled={acting || external || status?.state === "starting"} onClick={toggle}>
+          {running ? "停止" : "启动"}
+        </button>
+      </Row>
+      <Row title="需要时自动启动" note="用本机模型画图时，服务没在跑就先拉起">
         <Switch on={cfg.image.autostart} label="需要时自动启动" onChange={(on) => save({ image_autostart: on })} />
       </Row>
       <div className="stack" style={{ marginTop: 14 }}>
-        {cloud && (
-          <div className="field">
-            <label htmlFor="a-img-key">APIMART KEY</label>
-            <div className="in">
-              <input
-                id="a-img-key"
-                type={showKey ? "text" : "password"}
-                defaultValue={cfg.image.api_key}
-                placeholder="在 apimart.ai/keys 创建"
-                spellCheck={false}
-                onBlur={(e) => e.target.value.trim() !== cfg.image.api_key && save({ image_api_key: e.target.value.trim() })}
-              />
-              <button type="button" onClick={() => setShowKey((v) => !v)}>{showKey ? "隐藏" : "显示"}</button>
-            </div>
-          </div>
-        )}
         <div className="field">
           <label htmlFor="a-img">URL</label>
           <div className="in">
             <input id="a-img" defaultValue={cfg.image.url} spellCheck={false} onBlur={(e) => e.target.value !== cfg.image.url && save({ image_url: e.target.value })} />
           </div>
         </div>
+      </div>
+
+      <p className="mono" style={{ margin: "26px 0 4px" }}>APIMART 云端</p>
+      <Row
+        title={<><i className={hasKey ? "led on" : "led"} />　{hasKey ? "已填 Key" : "还没填 Key"}</>}
+        note="Key 在 apimart.ai/keys 创建，只存在本机的 config.yaml。按张计费，价格见默认模型下拉里各模型的说明。用云端模型画图时，提示词、你发的图和角色参考图会发给 APIMart 和模型厂商"
+      />
+      <div className="stack" style={{ marginTop: 14 }}>
+        <div className="field">
+          <label htmlFor="a-img-key">APIMART KEY</label>
+          <div className="in">
+            <input
+              id="a-img-key"
+              type={showKey ? "text" : "password"}
+              defaultValue={cfg.image.api_key}
+              placeholder="sk-..."
+              spellCheck={false}
+              onBlur={(e) => e.target.value.trim() !== cfg.image.api_key && save({ image_api_key: e.target.value.trim() })}
+            />
+            <button type="button" onClick={() => setShowKey((v) => !v)}>{showKey ? "隐藏" : "显示"}</button>
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="a-img-api">接口地址</label>
+          <div className="in">
+            <input id="a-img-api" defaultValue={cfg.image.api_url} spellCheck={false} onBlur={(e) => e.target.value.trim() !== cfg.image.api_url && save({ image_api_url: e.target.value.trim() })} />
+          </div>
+        </div>
+      </div>
+
+      <div className="stack" style={{ marginTop: 26 }}>
         <form className="field" onSubmit={draw}>
-          <label htmlFor="a-try">试画一张</label>
+          <label htmlFor="a-try">试画一张（用默认模型）</label>
           <div className="in">
             <input id="a-try" value={prompt} placeholder="英文提示词效果更好" onChange={(e) => setPrompt(e.target.value)} />
             <button disabled={drawing}>{drawing ? "生成中…" : "生成"}</button>

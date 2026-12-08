@@ -1,7 +1,7 @@
 import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
-import Rich from "./Rich";
+import { Reply } from "./Rich";
 import Library, { useImage } from "./Library";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -61,7 +61,6 @@ export default function App() {
   const [liveThinking, setLiveThinking] = useState("");
   /** 这一轮里出现过的确认卡片；decision 有值表示已经回应 */
   /** 这次运行里判出越线的回复，以及越的是哪几条 */
-  const [flags, setFlags] = useState<Record<number, string[]>>({});
   const busyRef = useRef(false);
   /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
   const messagesRef = useRef<Message[]>([]);
@@ -285,13 +284,9 @@ export default function App() {
     if (slug && streaming === null) api.plan(slug).then(setPlan).catch(() => {});
   }, [slug, streaming === null]);
 
-  // 回复之后的检查：越线的那条变灰并注明原因；情绪反映到立绘上
+  // 回复之后判断出的情绪反映到立绘上
   useEffect(() => {
     const off = api.onJudged((j) => {
-      if (j.violated.length) {
-        setFlags((f) => ({ ...f, [j.id]: j.violated }));
-        setMessages((all) => all.map((m) => (m.id === j.id ? { ...m, in_context: false } : m)));
-      }
       // 用户已经在说下一句、她已经在想了，就不打断
       // 判定结果是发给所有窗口的：不是这个窗口里的回复就不动立绘
       if (!busyRef.current && j.mood !== "calm" && messagesRef.current.some((m) => m.id === j.id)) setMood(j.mood === "pleased" ? "pleased" : "poke", 2600);
@@ -479,8 +474,6 @@ export default function App() {
     try {
       await api.setInContext(m.id, !m.in_context);
       setMessages((all) => all.map((x) => (x.id === m.id ? { ...x, in_context: !m.in_context } : x)));
-      // 手动改过，就不再显示自动判定的原因
-      setFlags(({ [m.id]: _, ...rest }) => rest);
       if (m.in_context) setMood("poke", 1900);
     } catch (e) {
       flash(String(e));
@@ -516,7 +509,7 @@ export default function App() {
               const on = r.slug === slug;
               // 当前角色用界面上的消息，比后端的预览新
               const last = on && messages.length ? messages[messages.length - 1] : previews[r.slug];
-              const text = busy && r.slug === replying ? "正在输入…" : last ? (last.content.replace(/\s+/g, " ").trim() || "[图片]") : r.description;
+              const text = busy && r.slug === replying ? "正在输入…" : last ? (last.content.replace(/旁白\s*[:：]\s*/g, "").replace(/\s+/g, " ").trim() || "[图片]") : r.description;
               return (
                 <li key={r.slug}>
                   <button aria-current={on ? "true" : undefined} title={rail ? r.name : undefined} onClick={() => setSlug(r.slug)}>
@@ -688,21 +681,19 @@ export default function App() {
                 ) : (
                   <div className={m.id === lastReply ? "turn last" : "turn"}>
                     {m.thinking && <Thought text={m.thinking} />}
-                    <div id={`m${m.id}`} className={m.in_context ? "msg her" : "msg her out"}><Rich text={m.content} /></div>
+                    <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
                     <Tools tools={m.tools} onZoom={setZoom} />
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
                       {m.in_context
                         ? `这句不像${current?.name ?? "她"}`
-                        : flags[m.id]
-                          ? `越过了底线：${flags[m.id].join("；")} · 不再发给模型 · 撤销`
-                          : "已标记，不再发给模型 · 撤销"}
+                        : "已标记，不再发给模型 · 撤销"}
                     </button>
                   </div>
                 )}
               </Fragment>
             ))}
             {live && liveThinking && <Thought text={liveThinking} live />}
-            {live && streaming && <div className="msg her"><Rich text={streaming} /></div>}
+            {live && streaming && <Reply text={streaming} />}
             {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行 */}
             {live && !activity && !confirms.some((c) => !c.decision) && (
               <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
@@ -881,7 +872,6 @@ export default function App() {
           setMessages([]);
           setPlan([]);
           setSuggestion(undefined);
-          setFlags({});
           setLibVersion((v) => v + 1);
         }}
         reloadRoles={reloadRoles}

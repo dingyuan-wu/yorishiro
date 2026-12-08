@@ -15,7 +15,7 @@ use yorishiro_core::image::{self, Image, ImageRequest, ImageServer, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::tool::{Approver, Card, Decision, Pending, Tools};
-use yorishiro_core::{config, context, judge, library, llm, mcp, memory, role, schedule, skill, subagent, suggest};
+use yorishiro_core::{config, context, judge, library, llm, mcp, memory, role, schedule, skill, subagent, suggest, tool};
 
 struct App {
     dir: PathBuf,
@@ -158,13 +158,11 @@ struct Suggested {
     text: String,
 }
 
-/// 回复之后的检查结果，作为全局事件 `judged` 发给界面
+/// 回复之后判断出的情绪，作为全局事件 `judged` 发给界面
 #[derive(Clone, Serialize)]
 struct Judged {
     /// 哪条回复
     id: i64,
-    /// 被越过的底线的原文；非空时这条回复已经不再发给模型
-    violated: Vec<String>,
     /// calm / pleased / annoyed
     mood: String,
 }
@@ -329,11 +327,17 @@ fn data_overview(app: State<App>, role: Option<String>) -> Result<Overview, Stri
     })
 }
 
-/// 工具说明有多大（估算 token）
-fn definitions_size(cfg: &Config, app: &App) -> usize {
+/// 最近几条消息里用过的工具分组：下一轮预先加载
+fn recent_tool_groups(history: &[yorishiro_core::db::Message]) -> Vec<String> {
+    tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools))
+}
+
+/// 下一轮开头的工具说明有多大（估算 token）：按需加载，只算核心工具和最近用过的分组
+fn definitions_size(cfg: &Config, app: &App, history: &[yorishiro_core::db::Message]) -> usize {
     // 外面接进来的工具只算已经问到手的，这里不联网
     let mcp_tools = mcp::cached(&cfg.mcp);
-    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).with_mcp(&mcp_tools);
+    let preload = recent_tool_groups(history);
+    let tools = Tools::new(cfg, &app.images, &yorishiro_core::tool::NoApprover, &app.dir).with_mcp(&mcp_tools).lazy(&preload);
     tools.definitions().iter().map(|t| context::estimate_tokens(&t.to_string())).sum()
 }
 
@@ -385,10 +389,10 @@ fn context_usage(app: State<App>, role: String) -> Result<ContextUsage, String> 
     let persona = role::persona(&app.dir, &role).map_err(err)?;
     let cfg = config::load(&app.dir).map_err(err)?;
     let size = context::estimate_tokens;
-    let tools = definitions_size(&cfg, &app);
     let db = app.db.lock().map_err(err)?;
     let thread = db.main_thread(&role).map_err(err)?;
     let history = db.history(thread).map_err(err)?;
+    let tools = definitions_size(&cfg, &app, &history);
     let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
     let live = context::live(&history, upto);
     let skills = size(&skill::index(&app.dir)) + skill::active(&app.dir, live, cfg.history_budget).iter().map(|s| size(&s.1)).sum::<usize>();
@@ -479,7 +483,7 @@ fn prepare(app: &App, db: &Db, cfg: &Config, persona: &role::Persona, thread: i6
     let prompt = context::with_user(&role.prompt, &context::user_profile(&app.dir));
     // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
     let fixed: usize = context::assemble(&prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>()
-        + definitions_size(cfg, app);
+        + definitions_size(cfg, app, history);
     let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, fixed);
     Ok((context::assemble(&prompt, live, budget, &extras), budget))
 }
@@ -713,7 +717,7 @@ async fn send(
     let (mcp_tools, _) = mcp::catalog(&cfg.mcp, false).await;
 
     // 锁只在同步段内持有，不跨 await
-    let (thread, messages, job, attached) = {
+    let (thread, messages, job, attached, preload) = {
         let db = app.db.lock().map_err(err)?;
         let thread = db.main_thread(&role.slug).map_err(err)?;
         if images.len() > library::MAX_UPLOADS {
@@ -729,13 +733,15 @@ async fn send(
         let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
         // 用户最近发来的图：她画图时可以拿来当参考图。和发给模型看的是同一条（见 context）
         let attached = history.iter().rev().find(|m| m.in_context && m.sender == "user" && !m.images.is_empty()).map(|m| m.images.clone()).unwrap_or_default();
+        let preload = recent_tool_groups(&history);
         // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
-        (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?, attached)
+        (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?, attached, preload)
     };
 
     let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.slug.clone(), model: model.clone() };
-    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools).with_attached(&attached);
+    // 工具按需加载：闲聊时只带核心工具，办事时模型自己 load_tools；最近用过的分组先带上
+    let tools = Tools::new(&cfg, &app.images, &ask, &app.dir).for_role(&role.slug).in_background(&spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload);
     let definitions = tools.definitions();
     let outcome = agent::respond(
         &cfg,
@@ -777,7 +783,7 @@ async fn send(
         }
         message
     };
-    let (id, reply, used_tools) = (message.id, message.content.clone(), !message.tools.is_empty());
+    let (id, reply) = (message.id, message.content.clone());
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
 
     // 回复已经交出去了，下面两件事放到后台，不让用户等。有办事模型就用它，通常比本地小模型稳
@@ -808,18 +814,11 @@ async fn send(
     }
     if cfg.judge {
         let judge_cfg = helper;
-        // 判定模型只看得到这一问一答，看不到工具的结果，办事的回复常被误判成「编造」；
-        // 标错了模型下一轮就不记得刚查过什么。所以调过工具的回复只看情绪，不查底线
-        let limits = if used_tools { vec![] } else { persona.limits };
+        // 只判断情绪，反映到立绘上。不再查底线：误判多，标错了的回复就不再发给模型
         tauri::async_runtime::spawn(async move {
             // 判定失败（模型不通等）就当没发生，不打扰对话
-            let Ok(verdict) = judge::judge(&judge_cfg, &limits, &text, &reply).await else { return };
-            if !verdict.violated.is_empty() {
-                if let Ok(db) = handle.state::<App>().db.lock() {
-                    let _ = db.set_in_context(id, false);
-                }
-            }
-            let _ = handle.emit("judged", Judged { id, violated: verdict.violated, mood: verdict.mood });
+            let Ok(verdict) = judge::judge(&judge_cfg, &[], &text, &reply).await else { return };
+            let _ = handle.emit("judged", Judged { id, mood: verdict.mood });
         });
     }
     Ok(())

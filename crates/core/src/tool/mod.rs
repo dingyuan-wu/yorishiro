@@ -180,12 +180,125 @@ pub struct Tools<'a, A> {
     mcp: &'a [crate::mcp::Tool],
     /// 用户在对话里最近发来的图片（本机路径），画图时可以当参考图
     attached: &'a [String],
+    /// 懒加载：开头只给核心工具和 load_tools，其余分组按需加载。None 是一次全给
+    loaded: Option<Mutex<Vec<&'static str>>>,
+}
+
+/// 懒加载的工具分组：（名字，给模型看的说明）。不在任何组里的是核心工具，一直都给
+const GROUPS: [(&str, &str); 7] = [
+    ("files", "list, read and write files in the allowed folders; save a document to the library (write_document); open a web page or app (open)"),
+    ("web", "search the web and read web pages"),
+    ("shell", "run shell commands"),
+    ("calendar", "read and add to the user's calendar and Reminders"),
+    ("feishu", "read the user's Feishu chats and messages"),
+    ("tasks", "multi-step work: a to-do list shown to the user (plan) and a helper that researches on its own (delegate)"),
+    ("mcp", "tools from connected services"),
+];
+
+/// 一个工具属于哪个懒加载分组；核心工具是 None。
+pub fn group_of(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "list_dir" | "read_file" | "write_file" | "write_document" | "open" => "files",
+        "web_search" | "fetch_url" => "web",
+        "run_shell" => "shell",
+        "calendar_events" | "calendar_add" | "todo_list" | "todo_add" => "calendar",
+        "feishu_chats" | "feishu_messages" | "feishu_search" => "feishu",
+        "plan" | "delegate" => "tasks",
+        n if n.starts_with("mcp_") => "mcp",
+        _ => return None,
+    })
+}
+
+/// 最近用过的分组，下一轮预先加载，连着办事不用每轮再 load_tools。包括 load_tools 本身加载过的
+pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for r in records {
+        let names: Vec<&str> = if r.name == "load_tools" {
+            let args: Value = serde_json::from_str(&r.args).unwrap_or_default();
+            args["groups"].as_str().unwrap_or_default().split([',', ' ', '，']).map(str::trim).filter(|g| !g.is_empty()).map(|g| GROUPS.iter().find(|(n, _)| *n == g).map_or("", |(n, _)| *n)).collect()
+        } else {
+            group_of(&r.name).into_iter().collect()
+        };
+        for g in names.into_iter().filter(|g| !g.is_empty()) {
+            if !out.iter().any(|o| o == g) {
+                out.push(g.to_string());
+            }
+        }
+    }
+    out
 }
 
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[], attached: &[] }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None }
+    }
+
+    /// 懒加载：开头只给核心工具、`preload` 里的分组和 load_tools，别的分组等模型自己加载。
+    /// 没加载的工具照样能执行（按完整的工具表校验），加载只是让模型看到它的参数说明。
+    pub fn lazy(mut self, preload: &[String]) -> Self {
+        let groups = GROUPS.iter().map(|(n, _)| *n).filter(|n| preload.iter().any(|p| p == n)).collect();
+        self.loaded = Some(Mutex::new(groups));
+        self
+    }
+
+    /// 懒加载时的当前工具定义（load_tools 之后会变）；不是懒加载就是 None，用开头给的那份
+    pub fn current_definitions(&self) -> Option<Vec<Value>> {
+        self.loaded.is_some().then(|| self.definitions())
+    }
+
+    /// 这次能用到的分组（配置里没开的工具，它所在的组就不出现）
+    fn available_groups(&self) -> Vec<&'static str> {
+        let specs = self.offered();
+        GROUPS
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|g| if *g == "mcp" { !self.mcp.is_empty() && !self.sub } else { specs.iter().any(|s| group_of(s.name) == Some(*g)) })
+            .collect()
+    }
+
+    fn load_tools_spec(&self, missing: &[&str]) -> Value {
+        let services: Vec<&str> = self.mcp.iter().map(|t| t.server.as_str()).fold(vec![], |mut v, s| {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+            v
+        });
+        let list: Vec<String> = GROUPS
+            .iter()
+            .filter(|(n, _)| missing.contains(n))
+            .map(|(n, d)| if *n == "mcp" { format!("{n}: {d} ({})", services.join(", ")) } else { format!("{n}: {d}") })
+            .collect();
+        json!({"type": "function", "function": {
+            "name": "load_tools",
+            "description": format!("Load more tools when a task needs them; then call those tools in this same reply. Not needed for ordinary conversation. Groups — {}.", list.join("; ")),
+            "parameters": {"type": "object", "properties": {"groups": {"type": "string", "description": "Group names separated by commas, for example files,web"}}, "required": ["groups"]}
+        }})
+    }
+
+    fn load(&self, args: &str) -> Output {
+        let args: Value = serde_json::from_str(args).unwrap_or_default();
+        let available = self.available_groups();
+        let asked: Vec<&str> = args["groups"].as_str().unwrap_or_default().split([',', ' ', '，']).map(str::trim).filter(|g| !g.is_empty()).collect();
+        let (good, bad): (Vec<&str>, Vec<&str>) = asked.into_iter().partition(|g| available.contains(g));
+        if good.is_empty() {
+            return Output::err(format!("no such group. Groups: {}.", available.join(", ")));
+        }
+        if let Some(Ok(mut loaded)) = self.loaded.as_ref().map(|l| l.lock()) {
+            for g in &good {
+                if let Some(g) = available.iter().find(|a| *a == g) {
+                    if !loaded.contains(g) {
+                        loaded.push(g);
+                    }
+                }
+            }
+        }
+        let mut names: Vec<String> = self.offered().iter().filter(|s| group_of(s.name).is_some_and(|g| good.contains(&g))).map(|s| s.name.to_string()).collect();
+        if good.contains(&"mcp") {
+            names.extend(self.mcp.iter().map(|t| t.name.clone()));
+        }
+        let skipped = if bad.is_empty() { String::new() } else { format!(" Not found: {}.", bad.join(", ")) };
+        Output::ok(format!("Loaded: {}. You can call them now.{skipped}", names.join(", ")))
     }
 
     /// 子代理的工具表：只留只读的（列目录、读文件、抓网页）。
@@ -241,7 +354,7 @@ impl<'a, A: Approver> Tools<'a, A> {
              {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper.{extra} \
              You cannot send messages, email or make calls, no payments or orders, and nothing in the physical world. \
              Never say you will do or have done something you have no tool for: say plainly that you cannot. This is about real tasks and errands only; how you express closeness in conversation is up to your character. \
-             But a picture, a file, a search result or a saved memory exists only if you called the tool for it in this very reply: describing it, or writing it as a gesture in parentheses, does not make it happen. \
+             But a picture, a file, a search result or a saved memory exists only if you called the tool for it in this very reply: describing it, or writing it as a gesture in parentheses or a narration line, does not make it happen. \
              When the user asks for a picture or photo of anything, including of you or of the two of you, call generate_image; never answer as if it were already drawn. This list is only so you know your limits: do not bring up tasks or offer help unless the user asks for something.)"
         )
     }
@@ -283,20 +396,19 @@ impl<'a, A: Approver> Tools<'a, A> {
         out.extend([
             Spec {
                 name: "memory_read",
-                description: "Open one of your long-term memory files about the user. The files are listed under \"Your long-term memory\".",
-                parameters: json!({"type": "object", "properties": {"name": {"type": "string", "description": "The file's name as listed, for example pets."}}, "required": ["name"]}),
+                description: "Open a long-term memory file about the user (listed under \"Your long-term memory\").",
+                parameters: json!({"type": "object", "properties": {"name": {"type": "string", "description": "The file's name as listed."}}, "required": ["name"]}),
                 risk: Risk::Read,
                 timeout: short,
             },
             Spec {
                 name: "memory_write",
-                description: "Save something lasting about the user to your long-term memory, so you still know it in later conversations: who they are, \
-                              the people and pets in their life, their preferences, their plans, anything they ask you to remember. One topic per file. \
-                              Writing to an existing name replaces that file, so include what was already there if it still holds.",
+                description: "Save something lasting about the user to long-term memory: who they are, people and pets in their life, preferences, plans, anything they ask you to remember. \
+                              One topic per file; writing an existing name replaces it, so keep what still holds.",
                 parameters: json!({"type": "object", "properties": {
-                    "name": {"type": "string", "description": "Short topic name: lowercase letters, digits and hyphens, for example pets or food-preferences."},
-                    "description": {"type": "string", "description": "One line saying what this file is about, in English. It is shown in your memory list."},
-                    "content": {"type": "string", "description": "The facts themselves, as short plain sentences in the user's language."}
+                    "name": {"type": "string", "description": "Topic: lowercase letters, digits, hyphens, e.g. pets."},
+                    "description": {"type": "string", "description": "One line in English for your memory list."},
+                    "content": {"type": "string", "description": "The facts, short plain sentences in the user's language."}
                 }, "required": ["name", "description", "content"]}),
                 risk: Risk::Read,
                 timeout: short,
@@ -338,11 +450,11 @@ impl<'a, A: Approver> Tools<'a, A> {
         out.extend([
             Spec {
                 name: "schedule_add",
-                description: "Set something for later: a reminder for the user, or something you should do or say at a given time. When the time comes you will be prompted and can speak to the user first. Works only while the app is open; anything missed fires when it is opened again.",
+                description: "Set something for later: a reminder for the user, or something you should do or say then; you are prompted when it comes due. Only while the app is open; missed items fire when it opens.",
                 parameters: json!({"type": "object", "properties": {
-                    "when": {"type": "string", "description": "Local time in the form YYYY-MM-DD HH:MM, for example 2026-12-05 09:30. Work it out from the current time you are given."},
-                    "text": {"type": "string", "description": "What to remind the user of, or what you should do then, written so it makes sense on its own later."},
-                    "repeat": {"type": "string", "description": "Optional. hourly, daily or weekly. Leave out for a one-off."}
+                    "when": {"type": "string", "description": "Local time YYYY-MM-DD HH:MM, worked out from the current time."},
+                    "text": {"type": "string", "description": "What to remind or do, clear on its own later."},
+                    "repeat": {"type": "string", "description": "Optional: hourly, daily or weekly."}
                 }, "required": ["when", "text"]}),
                 risk: Risk::Read,
                 timeout: short,
@@ -470,16 +582,15 @@ impl<'a, A: Approver> Tools<'a, A> {
         let w = image::prompt_words(&self.cfg.image.model);
         out.push(Spec {
             name: "generate_image",
-            description: "Draw a picture with the image model. The user is shown your prompt first and may edit it or cancel. Call this whenever the user asks for a picture, photo or image of anything, including of you or of the moment you are sharing: saying it is drawn without calling this produces nothing. It is drawn in the background and shown to the user when ready; you will be told when it is done.",
+            description: "Draw a picture. The user sees your prompt first and may edit or cancel. Call it whenever they ask for a picture of anything, including you or the moment you share; saying it is drawn without calling it produces nothing. Drawn in the background; you are told when it is done.",
             parameters: json!({"type": "object", "properties": {
-                "prompt": {"type": "string", "description": format!("What to draw, in English, about {}–{} words ({} at least, {} at most). Write it in this order: \
-1) who or what is in the picture and the features that make them recognisable (face, hair colour and style, eyes, build, distinctive accessories), stated exactly; \
-2) pose, expression and what they are doing; 3) clothing and materials; 4) setting and background; 5) light, time of day and colour; \
-6) camera: shot size, angle, composition; 7) a concrete art style (medium, line, rendering), not just an artist's or studio's name. \
-Concrete visual detail only: no story, and no feelings the picture cannot show. When reference pictures are given, describe what to make of them (pose, angle, scene, changes) and refer to the person or thing as \"the character in the reference image\" instead of describing their looks again from memory.", w.recommended.0, w.recommended.1, w.min, w.max)},
-                "prompt_zh": {"type": "string", "description": "The same prompt in Chinese, sentence for sentence, so the user can read what will be drawn. Nothing added or left out."},
-                "use_attached": {"type": "boolean", "description": "true when the user sent a picture in this conversation and wants it used: drawn after it, changed, or the same person or thing shown differently. That picture is then the only reference given to the image model, and it wins over anything you remember about how things look."},
-                "with_me": {"type": "boolean", "description": "true when you yourself appear in the picture. Your own reference pictures are then given to the image model, unless the user's picture is used."}
+                "prompt": {"type": "string", "description": format!("What to draw, in English, about {}–{} words ({}–{} allowed). In this order: \
+1) who or what, with the features that make them recognisable (face, hair, eyes, build, accessories); 2) pose, expression, action; 3) clothing, materials; \
+4) setting; 5) light, time of day, colour; 6) shot size, angle, composition; 7) a concrete art style (medium, line, rendering). \
+Visual detail only. With reference pictures, say what to make of them and call the subject \"the character in the reference image\" instead of describing their looks again.", w.recommended.0, w.recommended.1, w.min, w.max)},
+                "prompt_zh": {"type": "string", "description": "The same prompt in Chinese, sentence for sentence."},
+                "use_attached": {"type": "boolean", "description": "true when the user sent a picture in this conversation and wants it used (drawn after, changed, or shown differently). It becomes the only reference."},
+                "with_me": {"type": "boolean", "description": "true when you appear in the picture; your own reference pictures are then used."}
             }, "required": ["prompt", "prompt_zh"]}),
             // 每次都把提示词给用户看，可以改
             risk: Risk::External,
@@ -489,16 +600,28 @@ Concrete visual detail only: no story, and no feelings the picture cannot show. 
         out
     }
 
-    /// OpenAI 接口要的工具定义
+    /// OpenAI 接口要的工具定义。懒加载时只有核心工具、已加载的分组，和还有分组没加载时的 load_tools
     pub fn definitions(&self) -> Vec<Value> {
+        let loaded: Option<Vec<&str>> = self.loaded.as_ref().map(|l| l.lock().map(|g| g.clone()).unwrap_or_default());
+        let shown = |name: &str| match (&loaded, group_of(name)) {
+            (Some(loaded), Some(g)) => loaded.contains(&g),
+            _ => true,
+        };
         let mut out: Vec<Value> = self
             .offered()
             .iter()
+            .filter(|s| shown(s.name))
             .map(|s| json!({"type": "function", "function": {"name": s.name, "description": s.description, "parameters": s.parameters}}))
             .collect();
         // 外面接进来的工具不给子代理：它没人可问，而这些工具做什么我们并不清楚
         if !self.sub {
-            out.extend(self.mcp.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})));
+            out.extend(self.mcp.iter().filter(|t| shown(&t.name)).map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})));
+        }
+        if let Some(loaded) = &loaded {
+            let missing: Vec<&str> = self.available_groups().into_iter().filter(|g| !loaded.contains(g)).collect();
+            if !missing.is_empty() {
+                out.push(self.load_tools_spec(&missing));
+            }
         }
         out
     }
@@ -547,6 +670,9 @@ Concrete visual detail only: no story, and no feelings the picture cannot show. 
 
     /// 执行一个工具。任何失败都变成一段给模型看的报错，不向上抛。
     pub async fn run(&self, name: &str, args: &str) -> Output {
+        if name == "load_tools" && self.loaded.is_some() {
+            return self.load(args);
+        }
         if let Some(tool) = self.mcp.iter().find(|t| t.name == name).filter(|_| !self.sub) {
             return self.run_mcp(tool, args).await;
         }
@@ -1150,6 +1276,34 @@ mod tests {
         assert!(tools.abilities().contains("read the user's Feishu chats"));
         assert!(block_on(tools.run("feishu_search", r#"{"query":"x"}"#)).text.contains("could not run the Feishu command line tool"));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn lazy_tools_load_groups_on_demand() {
+        use crate::mcp;
+        let (d, mut cfg, images) = setup("lazy");
+        cfg.mcp = vec![mcp::Server { name: "docs".into(), url: "http://127.0.0.1:9/mcp".into(), ..Default::default() }];
+        let catalog = [mcp::Tool { name: "mcp_docs_search".into(), server: "docs".into(), remote: "search".into(), description: "x".into(), schema: json!({"type": "object"}), read_only: true }];
+        let names = |t: &Tools<NoApprover>| -> Vec<String> { t.definitions().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect() };
+        let tools = Tools::new(&cfg, &images, &NoApprover, &d).with_mcp(&catalog).lazy(&[]);
+        // 开头：核心工具 + load_tools，分组里的都不给
+        let first = names(&tools);
+        assert!(first.contains(&"memory_write".into()) && first.contains(&"generate_image".into()) && first.contains(&"load_tools".into()), "{first:?}");
+        assert!(!first.contains(&"read_file".into()) && !first.contains(&"mcp_docs_search".into()) && !first.contains(&"plan".into()), "{first:?}");
+        // 加载之后出现；全加载完就不再给 load_tools
+        assert!(block_on(tools.run("load_tools", r#"{"groups":"files, mcp"}"#)).text.contains("read_file"));
+        let after = names(&tools);
+        assert!(after.contains(&"read_file".into()) && after.contains(&"mcp_docs_search".into()) && after.contains(&"load_tools".into()));
+        assert!(block_on(tools.run("load_tools", r#"{"groups":"nope"}"#)).text.contains("no such group"));
+        // 没加载的工具照样能调（按完整的工具表校验）
+        assert!(block_on(tools.run("plan", r#"{"steps":"[ ] a"}"#)).ok);
+        // 最近用过的分组：工具名和 load_tools 的参数都算
+        let rec = |name: &str, args: &str| crate::db::ToolRecord { name: name.into(), args: args.into(), result: String::new(), status: "ok".into(), image: None, confirmed: false };
+        assert_eq!(recent_groups(&[rec("read_file", "{}"), rec("load_tools", r#"{"groups":"web,bogus"}"#), rec("memory_write", "{}")]), ["files", "web"]);
+        assert!(names(&Tools::new(&cfg, &images, &NoApprover, &d).lazy(&["web".into()])).contains(&"fetch_url".into()));
+        // 不懒加载时一次全给，也没有 load_tools
+        let all = names(&Tools::new(&cfg, &images, &NoApprover, &d));
+        assert!(all.contains(&"read_file".into()) && !all.contains(&"load_tools".into()));
     }
 
     #[test]

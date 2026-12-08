@@ -53,8 +53,6 @@ export type Decision = "approve" | "always" | "deny";
 export interface Judged {
   /** 哪条回复 */
   id: number;
-  /** 被越过的底线的原文；非空时这条回复已经不再发给模型 */
-  violated: string[];
   mood: "calm" | "pleased" | "annoyed";
 }
 
@@ -149,6 +147,7 @@ export interface ConfigPatch {
   image_size?: string;
   image_resolution?: string;
   image_api_key?: string;
+  image_api_url?: string;
   agent_model?: string;
   agent_allowed_dirs?: string[];
   agent_trusted_dirs?: string[];
