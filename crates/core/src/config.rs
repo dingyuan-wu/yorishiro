@@ -60,7 +60,7 @@ models:
 # 本地生图服务（仓库里的 mflux-server）。不写这一节就用默认值。
 # image:
 #   url: http://127.0.0.1:8188
-#   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
+#   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --unload-after, --port, "8188"]
 #   autostart: true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
 #   size: 1024x1024        # 默认规格：1024x1024 / 832x1216 / 768x1344 / 1216x832 / 1344x768，画图卡片上可以临时换
 #   model: z-image-turbo   # 本地：z-image-turbo / flux3-klein / qwen-image-edit，后两个能用参考图，服务一次只放一个模型

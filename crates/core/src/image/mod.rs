@@ -100,6 +100,8 @@ impl Default for ImageConfig {
                 "--project".into(),
                 dir.display().to_string(),
                 dir.join("server.py").display().to_string(),
+                // 画完立即卸载：本机聊天模型和生图模型抢内存，常驻会让聊天报 400。重新加载只要几秒
+                "--unload-after".into(),
                 "--port".into(),
                 "8188".into(),
             ],
@@ -339,6 +341,9 @@ async fn health(cfg: &ImageConfig) -> Option<bool> {
     (v["status"] == "ok").then(|| v["model_loaded"].as_bool().unwrap_or(false))
 }
 
+/// 本机正在生图时上锁。本机聊天模型发请求前等它放开，免得两个模型同时占内存、聊天被 oMLX 拒掉。
+pub static LOCAL_BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 生图。服务没在跑且 `autostart` 时先拉起。生成一张约 20–30 秒（首次还要加载模型）。
 /// 图存进数据目录的 `images/<role>/`，每个角色各一个目录；`role` 为空时存在 `images/` 下（编辑器、设置里试画的）。
 pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageRequest, role: &str) -> Result<Vec<Image>> {
@@ -357,6 +362,7 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
         server.wait_ready(cfg, Duration::from_secs(60)).await?;
     }
 
+    let _busy = LOCAL_BUSY.lock().await;
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/')))
         .timeout(Duration::from_secs(600))

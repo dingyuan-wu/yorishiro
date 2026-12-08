@@ -174,7 +174,14 @@ pub async fn stream_pieces(
     }
     let mut cancel = pin!(cancel);
     let mut reply = Reply::default();
-    let send = pin!(request(cfg, body)?.send());
+    let req = request(cfg, body)?;
+    let local = ["127.0.0.1", "localhost"].iter().any(|h| cfg.base_url.contains(h));
+    let send = pin!(async {
+        if local {
+            drop(crate::image::LOCAL_BUSY.lock().await); // 本机正在生图就等它画完
+        }
+        req.send().await
+    });
     // 等首个响应的这段（本地模型可能要加载好一会儿）也要能取消
     let resp = match select(send, cancel.as_mut()).await {
         Either::Left((resp, _)) => check(resp?).await?,

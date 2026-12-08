@@ -125,11 +125,12 @@ class Engine:
     所以加载、生成、卸载全部交给同一个工作线程执行，顺带实现了串行生成。
     """
 
-    def __init__(self, models_dir: Path, default_model: str, output_dir: Path, idle_unload: int):
+    def __init__(self, models_dir: Path, default_model: str, output_dir: Path, idle_unload: int, unload_after: bool = False):
         self.models_dir = models_dir
         self.default_model = default_model
         self.output_dir = output_dir
         self.idle_unload = idle_unload
+        self.unload_after = unload_after
         self._model = None
         self._name = None  # 已加载的是哪个
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
@@ -209,6 +210,9 @@ class Engine:
                 item["b64_json"] = base64.b64encode(buf.getvalue()).decode()
             out.append(item)
         self._last_used = time.monotonic()
+        if self.unload_after:  # 卸载完再返回，调用方拿到结果时内存已经还回去了
+            del model, img  # 局部变量还引用着模型，不先放掉就回收不了
+            self._unload()
         return out
 
 
@@ -268,11 +272,12 @@ def main():
     home = Path(os.environ.get("YORISHIRO_HOME", "~/.yorishiro")).expanduser()
     ap.add_argument("--output-dir", type=Path, default=home / "images")
     ap.add_argument("--idle-unload", type=int, default=600, help="空闲多少秒后卸载模型，0 表示不卸载")
+    ap.add_argument("--unload-after", action="store_true", help="每次生成完立即卸载模型，给同机的其他模型腾内存")
     ap.add_argument("--preload", action="store_true", help="启动时立即加载模型，而不是等第一次请求")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    engine = Engine(args.models_dir.expanduser(), args.model, args.output_dir.expanduser(), args.idle_unload)
+    engine = Engine(args.models_dir.expanduser(), args.model, args.output_dir.expanduser(), args.idle_unload, args.unload_after)
     if not engine.available():
         raise SystemExit(f"{args.models_dir} 下一个模型都没有，需要 {', '.join(d for d, *_ in MODELS.values())} 之一")
     if args.preload:
