@@ -1,4 +1,4 @@
-import { ClipboardEvent, CSSProperties, FormEvent, Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ClipboardEvent, CSSProperties, FormEvent, Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 import { Reply } from "./Rich";
@@ -674,7 +674,7 @@ export default function App() {
                 {m.sender === "user" ? (
                   <>
                     {m.images.length > 0 && (
-                      <div id={`m${m.id}`} className="sent-imgs">{m.images.map((p) => <ToolImage key={p} path={p} onZoom={setZoom} />)}</div>
+                      <div id={`m${m.id}`} className="sent-imgs">{m.images.map((p) => <ToolImage key={p} path={p} onZoom={setZoom} fold={prefs.foldImages} />)}</div>
                     )}
                     {m.content && <div className="msg me">{m.content}</div>}
                   </>
@@ -682,7 +682,7 @@ export default function App() {
                   <div className={m.id === lastReply ? "turn last" : "turn"}>
                     {m.thinking && <Thought text={m.thinking} />}
                     <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
-                    <Tools tools={m.tools} onZoom={setZoom} />
+                    <Tools tools={m.tools} onZoom={setZoom} fold={prefs.foldImages} />
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
                       {m.in_context
                         ? `这句不像${current?.name ?? "她"}`
@@ -698,7 +698,7 @@ export default function App() {
             {live && !activity && !confirms.some((c) => !c.decision) && (
               <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
             )}
-            {live && liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
+            {live && liveImages.map((b64, i) => <Fold key={i} on={prefs.foldImages}><span className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span></Fold>)}
             {/* 答过的卡片收起来，不然连着几条命令会把正在输出的内容顶出屏幕 */}
             {live && confirms.filter((c) => !c.decision).map(({ id, card, decision, edit }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
@@ -937,11 +937,11 @@ function Thought({ text, live }: { text: string; live?: boolean }) {
 }
 
 /** 一条回复下面：生成的图片，和默认收起的工具调用记录。 */
-function Tools({ tools, onZoom }: { tools: ToolRecord[]; onZoom: (path: string) => void }) {
+function Tools({ tools, onZoom, fold }: { tools: ToolRecord[]; onZoom: (path: string) => void; fold?: boolean }) {
   if (!tools.length) return null;
   return (
     <>
-      {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} onZoom={onZoom} />)}
+      {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} onZoom={onZoom} fold={fold} />)}
       <details className="tools">
         <summary>调用了 {tools.length} 次工具</summary>
         <ul>
@@ -958,12 +958,21 @@ function Tools({ tools, onZoom }: { tools: ToolRecord[]; onZoom: (path: string) 
   );
 }
 
-function ToolImage({ path, onZoom }: { path: string; onZoom: (path: string) => void }) {
+function ToolImage({ path, onZoom, fold }: { path: string; onZoom: (path: string) => void; fold?: boolean }) {
   const url = useImage(path);
   // 图片被删了或挪走了就不显示，调用记录里还看得到
   return url ? (
-    <button className="msg-img" aria-label="放大图片" onClick={() => onZoom(path)}><img src={url} alt="生成的图片" /></button>
+    <Fold on={fold}>
+      <button className="msg-img" aria-label="放大图片" onClick={() => onZoom(path)}><img src={url} alt="生成的图片" /></button>
+    </Fold>
   ) : null;
+}
+
+/** 设置里开了折叠时，图片先只显示一条占位，点开才显示这一张。 */
+function Fold({ on, children }: { on?: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  if (!on || open) return <>{children}</>;
+  return <button className="msg-img folded" onClick={() => setOpen(true)}>图片已折叠 · 点开看</button>;
 }
 
 /** 放大看一张图，点任意位置或按 Esc 关掉。 */

@@ -100,8 +100,6 @@ impl Default for ImageConfig {
                 "--project".into(),
                 dir.display().to_string(),
                 dir.join("server.py").display().to_string(),
-                // 画完立即卸载：本机聊天模型和生图模型抢内存，常驻会让聊天报 400。重新加载只要几秒
-                "--unload-after".into(),
                 "--port".into(),
                 "8188".into(),
             ],

@@ -43,7 +43,6 @@ uv run python test_server.py     # 请求解析自检，不需要模型
 | `--model` | `z-image-turbo` | 请求里没写 `model` 时用的模型 |
 | `--output-dir` | `~/.yorishiro/images` | 图片保存目录 |
 | `--idle-unload` | `600` | 空闲多少秒后卸载模型，`0` 表示不卸载 |
-| `--unload-after` | 关 | 每次生成完立即卸载模型（应用拉起时开着，给本机聊天模型腾内存） |
 | `--preload` | 关 | 启动时立即加载模型 |
 
 ## 接口
