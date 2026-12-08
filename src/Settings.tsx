@@ -126,7 +126,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
               <Row title="被戳时有反应" note="点一下立绘，会换个表情">
                 <Switch on={prefs.poke} label="被戳时有反应" onChange={(poke) => setPrefs({ ...prefs, poke })} />
               </Row>
-              <Row title="折叠对话里的图片" note="图片只显示一条占位，点一下才展开那一张">
+              <Row title="折叠对话里的图片" note="打开后图片默认折叠。对话里每张图都能单独点开、收起">
                 <Switch on={!!prefs.foldImages} label="折叠对话里的图片" onChange={(foldImages) => setPrefs({ ...prefs, foldImages })} />
               </Row>
               <Row title="强调色" note="只用在主按钮、指示灯和眼睛上">

@@ -968,11 +968,17 @@ function ToolImage({ path, onZoom, fold }: { path: string; onZoom: (path: string
   ) : null;
 }
 
-/** 设置里开了折叠时，图片先只显示一条占位，点开才显示这一张。 */
+/** 图片可以在对话里单独展开、收起。`on` 是设置里的默认值：开着就先折叠，改了设置所有图跟着回到默认。 */
 function Fold({ on, children }: { on?: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  if (!on || open) return <>{children}</>;
-  return <button className="msg-img folded" onClick={() => setOpen(true)}>图片已折叠 · 点开看</button>;
+  const [open, setOpen] = useState(!on);
+  useEffect(() => setOpen(!on), [on]);
+  if (!open) return <button className="msg-img folded" onClick={() => setOpen(true)}>图片已折叠 · 点开看</button>;
+  return (
+    <span className="fold">
+      {children}
+      <button className="unfold" onClick={() => setOpen(false)}>收起</button>
+    </span>
+  );
 }
 
 /** 放大看一张图，点任意位置或按 Esc 关掉。 */
