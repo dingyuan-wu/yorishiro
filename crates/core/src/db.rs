@@ -193,6 +193,29 @@ impl Db {
         Ok(())
     }
 
+    /// 哪些角色的记录里用到了这张图（她画的或用户发的）。
+    pub fn image_roles(&self, path: &str) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT DISTINCT t.role FROM thread t JOIN message m ON m.thread_id = t.id
+             WHERE instr(char(10) || m.images || char(10), char(10) || ?1 || char(10)) > 0
+                OR EXISTS (SELECT 1 FROM tool_call c WHERE c.message_id = m.id AND c.image = ?1)
+             ORDER BY t.role",
+        )?;
+        let rows = stmt.query_map([path], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 把一个角色记录里的图片路径从 `from` 换成 `to`。
+    pub fn rename_image(&self, role: &str, from: &str, to: &str) -> Result<()> {
+        let mine = "SELECT m.id FROM message m JOIN thread t ON t.id = m.thread_id WHERE t.role = ?1";
+        self.0.execute(&format!("UPDATE tool_call SET image = ?3 WHERE image = ?2 AND message_id IN ({mine})"), params![role, from, to])?;
+        self.0.execute(
+            &format!("UPDATE message SET images = trim(replace(char(10) || images || char(10), char(10) || ?2 || char(10), char(10) || ?3 || char(10)), char(10)) WHERE id IN ({mine})"),
+            params![role, from, to],
+        )?;
+        Ok(())
+    }
+
     /// 一条对话线里最后一条消息：（谁发的，内容，时间）。会话列表的预览用。
     pub fn last_message(&self, thread: i64) -> Result<Option<(String, String, i64)>> {
         let mut stmt = self.0.prepare("SELECT sender, content, created_at FROM message WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1")?;

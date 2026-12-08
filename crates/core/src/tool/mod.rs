@@ -755,7 +755,7 @@ Concrete visual detail only: no story, and no feelings the picture cannot show. 
             return Output::ok(STARTED.into());
         }
         let req = ImageRequest { prompt: prompt.into(), size: Some(size.into()), seed: None, refs, resolution };
-        match image::generate(self.images, &self.cfg.image, &req).await {
+        match image::generate(self.images, &self.cfg.image, &req, self.role).await {
             Ok(images) => match images.into_iter().next() {
                 Some(img) => Output {
                     text: "The image was generated and is already shown to the user in the chat. Do not mention a file path or where it was saved.".into(),

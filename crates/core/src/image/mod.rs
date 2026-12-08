@@ -340,12 +340,14 @@ async fn health(cfg: &ImageConfig) -> Option<bool> {
 }
 
 /// 生图。服务没在跑且 `autostart` 时先拉起。生成一张约 20–30 秒（首次还要加载模型）。
-pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageRequest) -> Result<Vec<Image>> {
+/// 图存进数据目录的 `images/<role>/`，每个角色各一个目录；`role` 为空时存在 `images/` 下（编辑器、设置里试画的）。
+pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageRequest, role: &str) -> Result<Vec<Image>> {
     if req.prompt.trim().is_empty() {
         return Err(Error::Msg("提示词不能为空".into()));
     }
+    let dir = server.images_dir.join(role);
     if is_api(&cfg.model) {
-        return apimart::generate(&server.images_dir, cfg, req).await.map(|img| vec![img]);
+        return apimart::generate(&dir, cfg, req).await.map(|img| vec![img]);
     }
     if health(cfg).await.is_none() {
         if !cfg.autostart {
@@ -367,7 +369,24 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
         let msg = v["error"]["message"].as_str().unwrap_or("未知错误");
         return Err(Error::Msg(format!("生图失败（{status}）：{msg}")));
     }
-    Ok(serde_json::from_value(v["data"].clone())?)
+    let mut images: Vec<Image> = serde_json::from_value(v["data"].clone())?;
+    for img in &mut images {
+        move_into(img, &dir)?;
+    }
+    Ok(images)
+}
+
+/// 本地服务把图存在它自己的输出目录（`images/`）里，挪进这个角色的目录。
+fn move_into(img: &mut Image, dir: &Path) -> Result<()> {
+    let from = PathBuf::from(&img.path);
+    let Some(name) = from.file_name() else { return Ok(()) };
+    let to = dir.join(name);
+    if from != to {
+        std::fs::create_dir_all(dir)?;
+        std::fs::rename(&from, &to).or_else(|_| std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from)))?;
+        img.path = to.display().to_string();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -397,6 +416,18 @@ mod tests {
     }
 
     #[test]
+    fn moves_the_picture_into_the_role_dir() {
+        let home = std::env::temp_dir().join(format!("yorishiro-image-move-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("a.png"), "x").unwrap();
+        let mut img = Image { path: home.join("a.png").display().to_string(), seed: 0, b64: String::new() };
+        move_into(&mut img, &home.join("claude")).unwrap();
+        assert_eq!(img.path, home.join("claude/a.png").display().to_string());
+        assert!(Path::new(&img.path).exists() && !home.join("a.png").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn stopped_when_nothing_listens() {
         let dir = std::env::temp_dir().join(format!("yorishiro-image-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -422,7 +453,7 @@ mod tests {
 
         let server = ImageServer::new(&dir);
         let req = ImageRequest { prompt: "a red apple on a table".into(), size: Some("512x512".into()), seed: Some(1), refs: vec![], resolution: None };
-        let imgs = rt.block_on(generate(&server, &cfg, &req)).unwrap(); // autostart 拉起
+        let imgs = rt.block_on(generate(&server, &cfg, &req, "")).unwrap(); // autostart 拉起
         assert_eq!(imgs.len(), 1);
         assert!(Path::new(&imgs[0].path).exists() && imgs[0].b64.starts_with("iVBOR"));
         assert_eq!(rt.block_on(server.status(&cfg)), Status::Running { model_loaded: true, managed: true });

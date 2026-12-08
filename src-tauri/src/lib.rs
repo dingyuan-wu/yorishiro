@@ -530,7 +530,7 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
     let (result, image) = match job {
         Job::Image { prompt, size, refs, resolution, .. } => {
             let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone(), resolution: resolution.clone() };
-            match image::generate(&app.images, &cfg.image, &req).await.map(|v| v.into_iter().next()) {
+            match image::generate(&app.images, &cfg.image, &req, slug).await.map(|v| v.into_iter().next()) {
                 Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
                 Ok(None) => (Err("the image service returned no image.".to_string()), None),
                 Err(e) => (Err(e.to_string()), None),
@@ -719,7 +719,7 @@ async fn send(
         if images.len() > library::MAX_UPLOADS {
             return Err(format!("一次最多发 {} 张图片", library::MAX_UPLOADS));
         }
-        let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&app.dir, data, n)).collect::<yorishiro_core::Result<Vec<_>>>().map_err(err)?;
+        let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&app.dir, &role.slug, data, n)).collect::<yorishiro_core::Result<Vec<_>>>().map_err(err)?;
         let sent = db.append(thread, "user", &text).map_err(err)?;
         if !paths.is_empty() {
             db.set_images(sent.id, &paths).map_err(err)?;
@@ -845,7 +845,7 @@ fn image_stop(app: State<App>) {
 #[tauri::command]
 async fn generate_image(app: State<'_, App>, req: ImageRequest) -> Result<Vec<Image>, String> {
     let cfg = config::load(&app.dir).map_err(err)?;
-    image::generate(&app.images, &cfg.image, &req).await.map_err(err)
+    image::generate(&app.images, &cfg.image, &req, "").await.map_err(err)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -923,6 +923,8 @@ pub fn run() {
             if let Ok(db) = app.state::<App>().db.lock() {
                 let saved = |slug: &String| db.main_thread(slug).and_then(|t| db.tool_calls(t)).map(|calls| library::saved_names(&calls)).unwrap_or_default();
                 library::migrate(home, &slugs.iter().map(|s| (s.clone(), saved(s))).collect::<Vec<_>>());
+                // 图片也是：谁的记录里用到归谁
+                library::migrate_images(home, &db);
             }
             // 启动时先把外面接进来的工具问一遍，第一句话就不用等
             let dir = app.state::<App>().dir.clone();

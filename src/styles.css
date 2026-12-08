@@ -174,8 +174,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .roster header { gap: 6px; }
 .roster header .gear { width: 36px; height: 36px; }
 .roster ul { flex: 1; min-height: 0; margin: 0; padding: 0; list-style: none; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; gap: 2px; }
-.roster li button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px; border: 0; border-radius: 18px; background: none; text-align: left; transition: background .2s; }
+.roster li button { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px; border: 0; border-radius: 18px; background: none; text-align: left; transition: background .2s; }
 .roster li button:hover { background: rgba(13,13,13,.05); }
+.roster .unread { position: absolute; top: 9px; left: 44px; width: 10px; height: 10px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 2px var(--lit); }
 .roster li button[aria-current] { background: var(--white); box-shadow: inset 0 0 0 1px var(--line), 0 10px 24px -18px rgba(0,0,0,.5); }
 .roster li button:focus-visible { outline: 2px solid var(--red); outline-offset: -2px; }
 .roster .av { display: grid; place-items: center; flex: none; width: 44px; height: 44px; overflow: hidden; border-radius: 50%; background: var(--slab); color: var(--lit); font: 800 18px var(--dot); }

@@ -64,6 +64,32 @@ pub fn migrate(home: &Path, owners: &[(String, Vec<String>)]) {
     }
 }
 
+/// 图片原来所有角色共用 `images/`，改成每个角色一个子目录之后，把旧图分下去：
+/// 谁的对话记录里用到就挪给谁（几个角色都用到就各抄一份），记录里的路径跟着改。没人用到的挪到 `backups/images-shared/`。
+/// `images/` 下没有散放的图时什么都不做，所以每次启动都可以调。
+pub fn migrate_images(home: &Path, db: &crate::db::Db) {
+    let old: Vec<_> = std::fs::read_dir(home.join("images")).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file()).collect();
+    for path in old {
+        let (Some(name), from) = (path.file_name().map(|n| n.to_string_lossy().to_string()), path.display().to_string()) else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let roles = db.image_roles(&from).unwrap_or_default();
+        let mut placed = true;
+        for role in &roles {
+            let dir = home.join("images").join(role);
+            let to = dir.join(&name);
+            placed &= std::fs::create_dir_all(&dir).is_ok() && (to.exists() || std::fs::copy(&path, &to).is_ok()) && db.rename_image(role, &from, &to.display().to_string()).is_ok();
+        }
+        // 有一处没弄好就先留在原地，下次启动再试；已经抄过的不会重复抄
+        if placed {
+            let backup = home.join("backups").join("images-shared");
+            let _ = std::fs::create_dir_all(&backup);
+            let _ = std::fs::rename(&path, backup.join(&name));
+        }
+    }
+}
+
 /// 文档的文件名：只要最后一段，去掉会出问题的字符。没有扩展名的补上 `.md`。
 fn document_name(name: &str) -> Result<String, String> {
     let base = name.trim().rsplit(['/', '\\']).next().unwrap_or_default();
@@ -102,8 +128,8 @@ pub fn save_document(home: &Path, role: &str, name: &str, content: &str) -> Resu
 pub const MAX_UPLOADS: usize = 4;
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
-/// 把界面传来的图片（`data:image/png;base64,...`）存进数据目录的 `images/`，返回路径。
-pub fn save_upload(home: &Path, data_url: &str, n: usize) -> crate::Result<String> {
+/// 把界面传来的图片（`data:image/png;base64,...`）存进数据目录的 `images/<角色>/`，返回路径。
+pub fn save_upload(home: &Path, role: &str, data_url: &str, n: usize) -> crate::Result<String> {
     use base64::Engine;
     let bad = || crate::Error::Msg("不是能识别的图片".into());
     let (head, data) = data_url.strip_prefix("data:image/").and_then(|r| r.split_once(";base64,")).ok_or_else(bad)?;
@@ -117,7 +143,7 @@ pub fn save_upload(home: &Path, data_url: &str, n: usize) -> crate::Result<Strin
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err(crate::Error::Msg(format!("图片太大（上限 {} MB）", MAX_UPLOAD_BYTES / 1024 / 1024)));
     }
-    let dir = home.join("images");
+    let dir = home.join("images").join(role);
     std::fs::create_dir_all(&dir)?;
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let path = dir.join(format!("paste-{millis}-{n}.{ext}"));
@@ -211,9 +237,9 @@ mod tests {
         );
 
         // 用户发来的图片也算，和别的按时间排在一起
-        let path = save_upload(&home, "data:image/jpeg;base64,YWJj", 0).unwrap();
-        assert!(path.ends_with("-0.jpg") && std::fs::read(&path).unwrap() == b"abc");
-        assert!(save_upload(&home, "data:image/gif;base64,YWJj", 0).is_err() && save_upload(&home, "data:text/plain;base64,YWJj", 0).is_err());
+        let path = save_upload(&home, "yori", "data:image/jpeg;base64,YWJj", 0).unwrap();
+        assert!(path.starts_with(&home.join("images/yori").display().to_string()) && path.ends_with("-0.jpg") && std::fs::read(&path).unwrap() == b"abc");
+        assert!(save_upload(&home, "yori", "data:image/gif;base64,YWJj", 0).is_err() && save_upload(&home, "yori", "data:text/plain;base64,YWJj", 0).is_err());
         let sent = Message { id: 9, sender: "user".into(), content: String::new(), in_context: true, created_at: 25, tools: vec![], images: vec![path.clone()], thinking: String::new() };
         let got: Vec<_> = items(&calls, &[sent], &home, "yori").into_iter().map(|i| (i.title, i.message_id)).collect();
         assert_eq!(got[..3], [("周报.md".to_string(), 4), ("雨里的 黑猫".to_string(), 3), ("你发的图片".to_string(), 9)]);
@@ -247,6 +273,29 @@ mod tests {
         assert!(home.join("files/yori/a.md").exists() && !home.join("files/rin/a.md").exists());
         assert!(home.join("files/yori/stray.md").exists() && home.join("files/rin/stray.md").exists());
         assert!(!home.join("files/a.md").exists() && home.join("backups/files-shared/stray.md").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn migrate_images_moves_pictures_to_their_role_and_fixes_paths() {
+        let home = std::env::temp_dir().join(format!("yori-migrate-img-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("images")).unwrap();
+        let p = |n: &str| home.join("images").join(n).display().to_string();
+        for n in ["drawn.png", "sent.png", "lost.png"] {
+            std::fs::write(home.join("images").join(n), n).unwrap();
+        }
+        let db = crate::db::Db::memory().unwrap();
+        let (yori, rin) = (db.main_thread("yori").unwrap(), db.main_thread("rin").unwrap());
+        let reply = db.append(yori, "assistant", "画好了").unwrap();
+        db.add_tool_calls(reply.id, &[call("generate_image", "{}", "ok", Some(&p("drawn.png")))]).unwrap();
+        let sent = db.append(rin, "user", "看").unwrap();
+        db.set_images(sent.id, &[p("x.png"), p("sent.png")]).unwrap();
+
+        migrate_images(&home, &db);
+        assert_eq!(db.tool_calls(yori).unwrap()[0].2.image.as_deref(), Some(p("yori/drawn.png").as_str()));
+        assert_eq!(db.history(rin).unwrap()[0].images, [p("x.png"), p("rin/sent.png")], "只换这一张，别的路径不动");
+        assert!(home.join("images/yori/drawn.png").exists() && home.join("images/rin/sent.png").exists());
+        assert!(home.join("backups/images-shared/lost.png").exists() && !home.join("images/lost.png").exists(), "没人用的挪去备份");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

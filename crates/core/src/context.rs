@@ -269,7 +269,7 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     if !x.voice.is_empty() {
         let lines: Vec<_> = x.voice.iter().map(|l| format!("「{l}」")).collect();
         note.push(format!(
-            "(Things you have said at other times, to other people, about other matters: {}. \
+            "(Things you have said at other times: {}. \
              They are here only so you keep the sound of your own voice. Never quote them, never reuse their wording, \
              and never bring up what they are about unless the user does. Match only their length and tone.)",
             lines.join(" ")

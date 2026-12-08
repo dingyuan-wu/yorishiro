@@ -49,6 +49,10 @@ export default function App() {
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
+  /** 正在回复的是哪个角色。回复绑在发出时的角色上：换去看别的角色时，它的流式内容、卡片都不显示在这边 */
+  const [replying, setReplying] = useState<string>();
+  /** 回复完了、但当时没在看的角色，侧栏上标个点 */
+  const [unread, setUnread] = useState<string[]>([]);
   const [error, setError] = useState<string>();
   /** 正在执行的工具；生成中刚画出来的图 */
   const [activity, setActivity] = useState<string>();
@@ -122,6 +126,8 @@ export default function App() {
   const timers = useRef<Record<string, number>>({});
   const pokes = useRef(0);
   const busy = streaming !== null;
+  /** 正在看的就是在回复的那个角色：这时才显示流式内容、确认卡片、进度 */
+  const live = busy && replying === slug;
   // 当前模型的思考能不能开关：不能的话不管之前选过什么都不发
   const canThink = models.some((m) => m.name === model && m.thinking);
   busyRef.current = busy;
@@ -207,7 +213,10 @@ export default function App() {
     reloadRoles().catch((e) => setError(String(e)));
   }, []);
   useEffect(() => {
-    if (slug) api.history(slug).then(setMessages).catch((e) => setError(String(e)));
+    if (!slug) return;
+    setUnread((u) => u.filter((r) => r !== slug));
+    // 连着点了几个角色时，晚回来的旧请求不能盖掉现在这个角色的消息
+    api.history(slug).then((m) => slugRef.current === slug && setMessages(m)).catch((e) => setError(String(e)));
   }, [slug]);
   // 上下文的组成：换角色、消息有变化（包括标记「不像她」）、设置关掉之后都重新算。生成中不算
   useEffect(() => {
@@ -290,9 +299,9 @@ export default function App() {
     return () => void off.then((f) => f());
   }, []);
 
-  // 生成中不切换角色，否则回复会显示到别的角色下面
+  // 生成中也可以换去看别的角色：回复绑在发出它的角色上，回复完会提示
   function nextRole() {
-    if (busy || roles.length < 2) return;
+    if (roles.length < 2) return;
     const i = roles.findIndex((r) => r.slug === slug);
     setSlug(roles[(i + 1) % roles.length].slug);
   }
@@ -390,6 +399,11 @@ export default function App() {
     const text = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
     const images = kept.map((p) => p.src);
     if ((!text && !images.length) || !slug || busy) return;
+    // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
+    const target = slug;
+    const here = () => slugRef.current === target;
+    const name = current?.name ?? target;
+    setReplying(target);
     stick.current = true;
     setDraft("");
     setPasted([]);
@@ -408,7 +422,7 @@ export default function App() {
     try {
       await api.send(slug, text, model, images, canThink ? think : undefined, (ev) => {
         if (ev.type === "delta") {
-          if (!talking) setMood("talk");
+          if (!talking && here()) setMood("talk");
           talking = true;
           setStreaming((s) => (s ?? "") + ev.text);
         } else if (ev.type === "thinking") {
@@ -416,27 +430,35 @@ export default function App() {
         } else if (ev.type === "tool") {
           // 办事的时候她在想，不在说
           setActivity(ev.status === "start" ? ev.name : undefined);
-          // 任务清单更新了，直接显示新的
-          if (ev.args) {
+          // 任务清单更新了，直接显示新的（清单是按角色的，没在看她就等换回来时再读）
+          if (ev.args && here()) {
             try {
               setPlan(String(JSON.parse(ev.args).steps ?? "").split("\n").map((l) => l.trim().replace(/^- /, "")).filter((l) => /^\[[ xX]\]/.test(l)));
             } catch {
               // 参数不是合法的 JSON 时后端已经报错给模型了，这里不用管
             }
           }
-          if (ev.status === "start") setMood("think");
+          if (ev.status === "start" && here()) setMood("think");
         } else if (ev.type === "image") setLiveImages((l) => [...l, ev.b64]);
-        else if (ev.type === "confirm") setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
-        else setMessages((m) => [...m, ev.message]);
+        else if (ev.type === "confirm") {
+          setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
+          if (!here()) flash(`${name}在等你确认，切回去看看`);
+        } else if (here()) setMessages((m) => [...m, ev.message]);
+        else {
+          // 没在看她：不往当前对话里接，只提示一声、侧栏标个点。换回去时从后端重新读
+          setUnread((u) => (u.includes(target) ? u : [...u, target]));
+          flash(`${name}回复了`);
+        }
       });
       // 一个字都没收到就被停止时，直接回到平静
-      if (talking) setMood("pleased", 1400);
-      else setMood("idle");
+      if (here()) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
     } catch (e) {
-      setError(String(e));
+      if (here()) setError(String(e));
+      else flash(`${name}没回复成：${e}`);
       setMood("idle");
     } finally {
       setStreaming(null);
+      setReplying(undefined);
       setActivity(undefined);
       setLiveImages([]);
       setLiveThinking("");
@@ -494,11 +516,12 @@ export default function App() {
               const on = r.slug === slug;
               // 当前角色用界面上的消息，比后端的预览新
               const last = on && messages.length ? messages[messages.length - 1] : previews[r.slug];
-              const text = on && busy ? "正在输入…" : last ? (last.content.replace(/\s+/g, " ").trim() || "[图片]") : r.description;
+              const text = busy && r.slug === replying ? "正在输入…" : last ? (last.content.replace(/\s+/g, " ").trim() || "[图片]") : r.description;
               return (
                 <li key={r.slug}>
                   <button aria-current={on ? "true" : undefined} title={rail ? r.name : undefined} onClick={() => setSlug(r.slug)}>
                     <span className="av">{avatars[r.slug] ? <img src={avatars[r.slug]} alt="" /> : r.name.slice(0, 1)}</span>
+                    {unread.includes(r.slug) && <i className="unread" aria-label="有新回复" />}
                     <span className="who">
                       <b>{r.name}</b>
                       {last && <time>{stamp(last.created_at)}</time>}
@@ -678,15 +701,15 @@ export default function App() {
                 )}
               </Fragment>
             ))}
-            {liveThinking && <Thought text={liveThinking} live />}
-            {streaming && <div className="msg her"><Rich text={streaming} /></div>}
+            {live && liveThinking && <Thought text={liveThinking} live />}
+            {live && streaming && <div className="msg her"><Rich text={streaming} /></div>}
             {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行 */}
-            {busy && !activity && !confirms.some((c) => !c.decision) && (
+            {live && !activity && !confirms.some((c) => !c.decision) && (
               <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
             )}
-            {liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
+            {live && liveImages.map((b64, i) => <span key={i} className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span>)}
             {/* 答过的卡片收起来，不然连着几条命令会把正在输出的内容顶出屏幕 */}
-            {confirms.filter((c) => !c.decision).map(({ id, card, decision, edit }) => (
+            {live && confirms.filter((c) => !c.decision).map(({ id, card, decision, edit }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
                 <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
                 <strong>{card.title}</strong>
@@ -746,7 +769,7 @@ export default function App() {
                 })}
               </ol>
             )}
-            {activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
+            {live && activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {error && <div className="err-line">{error}</div>}
             </div>
           </div>
