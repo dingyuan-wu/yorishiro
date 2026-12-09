@@ -21,8 +21,12 @@ struct App {
     dir: PathBuf,
     db: Mutex<Db>,
     images: ImageServer,
-    /// 正在回复的角色，和停止它那次生成的信号。每个角色同一时间只有一次生成，不同角色可以同时进行
+    /// 正在回复的角色，和停止它那次生成的信号
     running: Mutex<HashMap<String, Arc<Cancel>>>,
+    /// 一次只生成一轮：所有角色、所有窗口的回复和她主动说的话，按到达的先后排队（tokio 的锁先到先得）。
+    /// 本机模型同时跑两轮只会互相拖慢、抢内存，同一个角色两轮交错还会把顺序弄乱
+    // ponytail: 全局一把锁，云端模型也跟着排队；要让云端并行，按模型的 base_url 分锁
+    turn: tauri::async_runtime::Mutex<()>,
     /// 多开的对话窗口的编号
     windows: AtomicU64,
     /// 等用户在确认卡片上回应的工具调用
@@ -553,6 +557,7 @@ async fn run_job(handle: &AppHandle, slug: &str, model: Option<&str>, job: &Job)
 /// `with_tools` 为真时她可以先用工具（只读的那些；要确认的会被直接拒绝，因为这时没人在看）。
 async fn speak(handle: &AppHandle, slug: &str, cfg: &Config, notice: &str, mut records: Vec<yorishiro_core::db::ToolRecord>, fallback: &str, with_tools: bool) -> Result<Message, String> {
     let app = handle.state::<App>();
+    let _turn = app.turn.lock().await;
     let persona = role::persona(&app.dir, slug).map_err(err)?;
     let (thread, mut messages) = {
         let db = app.db.lock().map_err(err)?;
@@ -590,6 +595,14 @@ fn notify(title: &str, body: &str) {
     let _ = std::process::Command::new("/usr/bin/osascript").args(script).arg(body).arg(title).spawn();
 }
 
+/// 后台出的错记到 `~/.yorishiro/error.log`，没人看着的时候失败了也查得到
+fn log_error(dir: &std::path::Path, msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("error.log")) {
+        let _ = writeln!(f, "{} {msg}", context::now_local());
+    }
+}
+
 /// 一条定时任务到点了：让那个角色开口，并发系统通知。
 async fn fire(handle: &AppHandle, entry: &schedule::Entry) -> Result<(), String> {
     let app = handle.state::<App>();
@@ -610,26 +623,38 @@ async fn fire(handle: &AppHandle, entry: &schedule::Entry) -> Result<(), String>
     Ok(())
 }
 
-/// 下一次主动问候等多久：四十分钟到两个小时之间，不固定。
-// ponytail: 拿当前时间的纳秒当随机数，够用；要可测就换成传进来的随机源
-fn greet_gap() -> i64 {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as i64);
-    (40 + nanos % 80) * 60
+/// 用户停下来之后等多久再主动开口：四十分钟到两个小时之间，按那条消息的编号定。
+/// 同一条消息每次算出来都一样，应用重启了也不会重新计时
+fn greet_gap(id: i64) -> i64 {
+    (40 + (id * 37).rem_euclid(80)) * 60
 }
 
-/// 隔了一阵没说话，让用户最近在聊的那个角色自己开口说一句。条件不满足就什么都不做。
-/// `last` 记着上次问候时用户最新的那条消息：用户没回之前不再问第二次。
-async fn greet(handle: &AppHandle, now: i64, last: &mut i64) -> Result<(), String> {
+/// 隔了一阵没说话，让用户最近在聊的那个角色自己开口说一句。条件不满足就什么都不做，每二十秒看一次。
+/// 到点之后那条对话线里有人说过话（她已经主动开过口、到点的提醒），就不再说：用户没回之前只说一次。
+/// `tried` 记着这次启动里已经试过的那条用户消息，没说成也不反复重试
+async fn greet(handle: &AppHandle, now: i64, tried: &mut i64) -> Result<(), String> {
     let app = handle.state::<App>();
     let cfg = config::load(&app.dir).map_err(err)?;
-    // 只在白天和晚上开口，夜里不打扰
-    let hour: u32 = schedule::format_local(now).get(11..13).and_then(|h| h.parse().ok()).unwrap_or(0);
-    let Some((slug, id, at)) = app.db.lock().map_err(err)?.last_user_message().map_err(err)? else { return Ok(()) };
-    let busy = app.running.lock().map_err(err)?.contains_key(&slug);
-    if !cfg.greet || !(9..23).contains(&hour) || now - at < 1800 || id == *last || busy {
+    if !cfg.greet {
         return Ok(());
     }
-    *last = id;
+    // 只在白天和晚上开口，夜里不打扰；夜里到的点，第二天早上再说
+    let hour: u32 = schedule::format_local(now).get(11..13).and_then(|h| h.parse().ok()).unwrap_or(0);
+    let Some((slug, id, at)) = app.db.lock().map_err(err)?.last_user_message().map_err(err)? else { return Ok(()) };
+    let due = at + greet_gap(id);
+    // 太久以前的对话（隔了一天才打开应用）不接着搭话
+    if !(9..23).contains(&hour) || now < due || now - at > 14 * 3600 || id == *tried {
+        return Ok(());
+    }
+    let spoken = {
+        let db = app.db.lock().map_err(err)?;
+        let thread = db.main_thread(&slug).map_err(err)?;
+        db.last_message(thread).map_err(err)?.is_some_and(|(_, _, t)| t >= due)
+    };
+    if spoken || app.running.lock().map_err(err)?.contains_key(&slug) {
+        return Ok(());
+    }
+    *tried = id;
     let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
     let cfg = cfg.with_thinking(switchable.then_some(false));
     let notice = format!(
@@ -696,15 +721,10 @@ async fn send(
 ) -> Result<(), String> {
     let persona = role::persona(&app.dir, &role).map_err(err)?;
     let role = &persona.role;
-    // 同一个角色只有一条主线对话：另一个窗口正在等她回复时，这边先不发，免得两轮交错
+    // 排到了才开始：用户这句话也是排到了才存，免得插到前一轮的回复前面
+    let _turn = app.turn.lock().await;
     let cancel = Arc::new(Cancel::default());
-    {
-        let mut running = app.running.lock().map_err(err)?;
-        if running.contains_key(&role.slug) {
-            return Err(format!("{}正在另一个窗口里回复，等她说完", role.name));
-        }
-        running.insert(role.slug.clone(), cancel.clone());
-    }
+    app.running.lock().map_err(err)?.insert(role.slug.clone(), cancel.clone());
     let _running = Running(&app, role.slug.clone());
     let cfg = config::load(&app.dir).and_then(|c| c.with_model(model.as_deref())).map_err(err)?;
     // 模型没标可以开关思考，就一个字都不多发
@@ -861,6 +881,7 @@ pub fn run() {
             db: Mutex::new(db),
             images,
             running: Mutex::default(),
+            turn: Default::default(),
             windows: AtomicU64::new(0),
             pending: Pending::default(),
             consolidating: AtomicBool::new(false),
@@ -934,19 +955,16 @@ pub fn run() {
             });
             // 定时任务：每二十秒看一次有没有到点的。刚启动时先看一次，把应用关着时错过的补上
             let handle = app.handle().clone();
-            let (mut next_greet, mut greeted) = (0i64, 0i64);
+            let mut greeted = 0i64;
             std::thread::spawn(move || loop {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                // 主动问候：时间不固定，刚启动时不问
-                if next_greet == 0 {
-                    next_greet = now + greet_gap();
-                } else if now >= next_greet {
-                    next_greet = now + greet_gap();
-                    let _ = tauri::async_runtime::block_on(greet(&handle, now, &mut greeted));
+                if let Err(e) = tauri::async_runtime::block_on(greet(&handle, now, &mut greeted)) {
+                    log_error(&handle.state::<App>().dir, &format!("主动开口失败：{e}"));
                 }
                 for entry in schedule::take_due(&handle.state::<App>().dir, now) {
                     // 一条失败（模型不通等）不影响下一条；失败的那条已经从清单里拿掉了，至少发个通知
-                    if tauri::async_runtime::block_on(fire(&handle, &entry)).is_err() {
+                    if let Err(e) = tauri::async_runtime::block_on(fire(&handle, &entry)) {
+                        log_error(&handle.state::<App>().dir, &format!("定时任务失败（{}）：{e}", entry.text));
                         notify("Yorishiro", &entry.text);
                     }
                 }

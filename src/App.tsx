@@ -17,6 +17,8 @@ const TOOL_NAMES: Record<string, string> = {
 const toolName = (name: string) => TOOL_NAMES[name] ?? name.replace(/^mcp_([^_]+)_(.+)$/, "用 $1 · $2");
 /** 一句话最多带几张图，和后端的上限一致 */
 const MAX_PASTED = 4;
+/** 排着队、还没发出去的一句话。模型和思考开关按发出时的算 */
+type Queued = { key: number; role: string; text: string; images: string[]; model?: string; think?: boolean };
 const imageTag = (n: number) => `[图片 #${n}]`;
 const jobLabel = (j: { kind: string }) => (j.kind === "image" ? "后台画图" : "帮手");
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
@@ -46,7 +48,24 @@ export default function App() {
   /** 粘贴进来、等着随下一句发出去的图片（data URL） */
   const [pasted, setPasted] = useState<{ n: number; src: string }[]>([]);
   const pasteNo = useRef(0);
+  /** 每个角色各留一份没发出去的草稿（连同粘贴的图）：换角色时存下这边的，取出那边的 */
+  const drafts = useRef<Record<string, { draft: string; pasted: { n: number; src: string }[] }>>({});
+  const shown = useRef(slug);
+  useLayoutEffect(() => {
+    const prev = shown.current;
+    shown.current = slug;
+    if (prev === slug) return;
+    // 这里的 draft、pasted 还是换角色之前那一次渲染的，正好是上一个角色的
+    if (prev) drafts.current[prev] = { draft, pasted };
+    const next = (slug && drafts.current[slug]) || { draft: "", pasted: [] };
+    setDraft(next.draft);
+    setPasted(next.pasted);
+    pasteNo.current = Math.max(0, ...next.pasted.map((p) => p.n));
+    recall.current = undefined;
+  }, [slug]);
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
+  /** 发出了、还没轮到的话，按发出的先后。一次只跑一轮（后端也排队），跑完一轮取下一条 */
+  const [queue, setQueue] = useState<Queued[]>([]);
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
   /** 正在回复的是哪个角色。回复绑在发出时的角色上：换去看别的角色时，它的流式内容、卡片都不显示在这边 */
@@ -388,17 +407,13 @@ export default function App() {
     }
   }
 
-  async function send(e: FormEvent) {
+  /** 发出去：先进队列。她正在回复（不管是谁）时就排着，轮到了再发 */
+  function send(e: FormEvent) {
     e.preventDefault();
     const kept = pasted.filter((p) => draft.includes(imageTag(p.n)));
     const text = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
     const images = kept.map((p) => p.src);
-    if ((!text && !images.length) || !slug || busy) return;
-    // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
-    const target = slug;
-    const here = () => slugRef.current === target;
-    const name = current?.name ?? target;
-    setReplying(target);
+    if ((!text && !images.length) || !slug) return;
     stick.current = true;
     setDraft("");
     setPasted([]);
@@ -406,16 +421,35 @@ export default function App() {
     setSuggestion(undefined);
     recall.current = undefined;
     setError(undefined);
+    // 模型和思考开关按发出时的算
+    setQueue((q) => [...q, { key: Date.now() + Math.random(), role: slug, text, images, model, think: canThink ? think : undefined }]);
+  }
+
+  // 空闲了就取队首的那条去跑。取出和标成忙在同一次渲染里，不会取两次
+  useEffect(() => {
+    if (busy || !queue.length) return;
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    void run(next);
+  }, [busy, queue]);
+
+  async function run({ role: target, text, images, model, think }: Queued) {
+    // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
+    const here = () => slugRef.current === target;
+    const name = roles.find((r) => r.slug === target)?.name ?? target;
+    setReplying(target);
     setStreaming("");
     setLiveThinking("");
-    setMood("think");
-    setMessages((m) => [
-      ...m,
-      { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "" },
-    ]);
+    if (here()) {
+      setMood("think");
+      setMessages((m) => [
+        ...m,
+        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "" },
+      ]);
+    }
     let talking = false;
     try {
-      await api.send(slug, text, model, images, canThink ? think : undefined, (ev) => {
+      await api.send(target, text, model, images, think, (ev) => {
         if (ev.type === "delta") {
           if (!talking && here()) setMood("talk");
           talking = true;
@@ -509,7 +543,7 @@ export default function App() {
               const on = r.slug === slug;
               // 当前角色用界面上的消息，比后端的预览新
               const last = on && messages.length ? messages[messages.length - 1] : previews[r.slug];
-              const text = busy && r.slug === replying ? "正在输入…" : last ? (last.content.replace(/旁白\s*[:：]\s*/g, "").replace(/\s+/g, " ").trim() || "[图片]") : r.description;
+              const text = busy && r.slug === replying ? "正在输入…" : queue.some((q) => q.role === r.slug) ? "排队中…" : last ? (last.content.replace(/旁白\s*[:：]\s*/g, "").replace(/\s+/g, " ").trim() || "[图片]") : r.description;
               return (
                 <li key={r.slug}>
                   <button aria-current={on ? "true" : undefined} title={rail ? r.name : undefined} onClick={() => setSlug(r.slug)}>
@@ -609,7 +643,7 @@ export default function App() {
             {models.length > 0 && (
               // 模型和它的思考开关是一个控件：开关只在当前模型标了「可以开关思考」时出现
               <span className="model-group">
-                <select className="model-pick" aria-label="主模型" title="这次对话用的主模型" value={model ?? ""} disabled={busy} onChange={(e) => setModel(e.target.value)}>
+                <select className="model-pick" aria-label="主模型" title="这次对话用的主模型" value={model ?? ""} onChange={(e) => setModel(e.target.value)}>
                   {models.map((m) => <option key={m.name}>{m.name}</option>)}
                 </select>
                 {canThink && (
@@ -617,7 +651,6 @@ export default function App() {
                     className="think"
                     role="switch"
                     aria-checked={think}
-                    disabled={busy}
                     title={think ? "思考开着：先推理再回复，慢一些" : "思考关着：直接回复"}
                     onClick={() => setThink(!think)}
                   >
@@ -752,6 +785,15 @@ export default function App() {
                 </div>
               </section>
             ))}
+            {queue.filter((q) => q.role === slug).map((q) => (
+              <div className="queued" key={q.key}>
+                <div className="msg me">{q.text}{q.images.length > 0 && `${q.text ? " " : ""}[图片×${q.images.length}]`}</div>
+                <small>
+                  {busy && replying !== slug ? `排队中，等${roles.find((r) => r.slug === replying)?.name ?? "别人"}说完` : "排队中"}
+                  <button type="button" onClick={() => setQueue((l) => l.filter((x) => x.key !== q.key))}>撤回</button>
+                </small>
+              </div>
+            ))}
             {plan.length > 0 && (
               <ol className="plan" aria-label="任务清单">
                 {plan.map((line, i) => {
@@ -845,8 +887,8 @@ export default function App() {
                 later("typing", 1300, () => moodRef.current === "listen" && setMood("idle"));
               }}
             />
-            {busy ? (
-              <button type="button" className="stop" aria-label="停止生成" onClick={() => slug && api.cancel(slug)}>
+            {live && !draft.trim() ? (
+              <button type="button" className="stop" aria-label="停止生成" onClick={() => replying && api.cancel(replying)}>
                 <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect width="14" height="14" rx="3" fill="currentColor" /></svg>
               </button>
             ) : (
