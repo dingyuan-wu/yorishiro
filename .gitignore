@@ -5,3 +5,12 @@ src-tauri/gen/schemas/
 .DS_Store
 .venv/
 __pycache__/
+.playwright/
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+.env.development
+.env.test
+.env.production

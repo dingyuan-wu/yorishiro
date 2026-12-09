@@ -1,13 +1,24 @@
 import { Fragment, ReactNode } from "react";
+import katex from "katex";
+import "katex/dist/katex.min.css";
 
 // ponytail: 只认回复里常见的几样（段落、列表、标题、代码、加粗、表格），不是完整的 Markdown。
 // 出现链接这些认不出的写法时原样显示；要完整支持时换成一个 Markdown 库。
 
+// $…$ 行内公式、$$…$$ 独占一块的公式用 KaTeX 排。开头 $ 后不跟空白、结尾 $ 前不跟空白且后面不跟数字，
+// 这样「$5 和 $10」这种钱数不会被当成公式；写错的公式 KaTeX 会标红显示，不会报错
+const math = (src: string, display: boolean, key: number) => (
+  <span key={key} className={display ? "math display" : "math"}
+    dangerouslySetInnerHTML={{ __html: katex.renderToString(src, { displayMode: display, throwOnError: false }) }} />
+);
+
 // 全角括号里是一整句（以。！？…结尾）的，是角色没说出口的内心活动，显示成灰色；「（含鞋跟）」这种注释不算
 function inline(s: string): ReactNode[] {
-  return s.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|（[^（）\n]*[。！？…]）)/).map((p, i) =>
-    p.length > 2 && p.startsWith("`") ? <code key={i}>{p.slice(1, -1)}</code>
-    : p.length > 4 && p.startsWith("**") ? <strong key={i}>{p.slice(2, -2)}</strong>
+  return s.split(/(\$\$[^$\n]+\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$(?!\d)|`[^`\n]+`|\*\*[^*\n]+\*\*|（[^（）\n]*[。！？…]）)/).map((p, i) =>
+    p.length > 4 && p.startsWith("$$") && p.endsWith("$$") ? math(p.slice(2, -2), true, i)
+    : p.length > 2 && p.startsWith("$") && p.endsWith("$") ? math(p.slice(1, -1), false, i)
+    : p.length > 2 && p.startsWith("`") ? <code key={i}>{p.slice(1, -1)}</code>
+    : p.length > 4 && p.startsWith("**") ? <strong key={i}>{inline(p.slice(2, -2))}</strong>
     : p.startsWith("（") && p.endsWith("）") ? <span key={i} className="thought">{p}</span>
     : p,
   );
