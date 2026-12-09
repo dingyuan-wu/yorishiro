@@ -109,6 +109,10 @@ pub struct Config {
     /// 默认的主模型，`models` 里的一个名字
     #[serde(default)]
     pub default_model: String,
+    /// 后台的事（摘要、猜下一句、情绪、整理记忆、写她的一天）用的模型，`models` 里的一个名字。
+    /// 为空就跟以前一样：有办事模型用办事模型，没有用主模型
+    #[serde(default)]
+    pub background_model: String,
     #[serde(default = "default_history_budget")]
     pub history_budget: usize,
     /// 一次发给模型的全部内容的上限（估算 token）
@@ -220,6 +224,15 @@ impl Config {
     }
 
     /// 配了单独的办事模型、而且它不是当前的主模型时，返回指向它的配置。
+    /// 后台模型（配了且和主模型不是同一个时），没配退回办事模型。
+    pub fn background(&self) -> Option<Config> {
+        let mut cfg = self.clone();
+        if cfg.select(&self.background_model) {
+            return ((cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str())).then_some(cfg);
+        }
+        self.worker()
+    }
+
     pub fn worker(&self) -> Option<Config> {
         let mut cfg = self.clone();
         (cfg.select(&self.agent.model) && (cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str()))
@@ -304,6 +317,7 @@ pub struct Patch {
     /// 整个模型列表。给了就整体替换
     pub models: Option<Vec<Model>>,
     pub default_model: Option<String>,
+    pub background_model: Option<String>,
     pub history_budget: Option<usize>,
     pub context_limit: Option<usize>,
     pub judge: Option<bool>,
@@ -354,6 +368,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     }
     t.insert("models".into(), toml::Value::try_from(&models).map_err(|e| Error::Msg(e.to_string()))?);
     t.insert("default_model".into(), patch.default_model.clone().unwrap_or(current.default_model).into());
+    if let Some(name) = &patch.background_model {
+        t.insert("background_model".into(), name.clone().into());
+    }
     if let Some(n) = patch.history_budget {
         t.insert("history_budget".into(), (n as i64).into());
     }

@@ -111,6 +111,8 @@ pub struct Extras<'a> {
     pub abilities: &'a str,
     /// 还没做完的任务清单
     pub plan: &'a str,
+    /// 她自己今天的日子、心情、惦记的事（`life::note`）。空串表示没有
+    pub life: &'a str,
 }
 
 /// 最近几条回复里用工具做过的事，给下一轮参考。工具的结果本身不进历史，
@@ -266,6 +268,9 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     if !x.now.is_empty() {
         note.push(format!("(Current local time: {})", x.now));
     }
+    if !x.life.is_empty() {
+        note.push(x.life.to_string());
+    }
     if !x.voice.is_empty() {
         let lines: Vec<_> = x.voice.iter().map(|l| format!("「{l}」")).collect();
         note.push(format!(
@@ -309,6 +314,7 @@ mod tests {
             tools: vec![],
             images: vec![],
             thinking: String::new(),
+            model: String::new(),
         }
     }
 

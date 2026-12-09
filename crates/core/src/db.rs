@@ -57,6 +57,15 @@ ALTER TABLE message ADD COLUMN thinking TEXT NOT NULL DEFAULT '';
 ", "
 -- 这次调用执行前问过用户、用户点了确认
 ALTER TABLE tool_call ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;
+", "
+-- 说这条回复的模型（配置里的名字）。用户的消息和加这一列之前的回复为空
+ALTER TABLE message ADD COLUMN model TEXT NOT NULL DEFAULT '';
+", "
+-- 整理进长期记忆整理到了哪条消息（见 life::digest）
+CREATE TABLE digest(
+  thread_id INTEGER PRIMARY KEY REFERENCES thread(id),
+  upto      INTEGER NOT NULL
+);
 "];
 
 /// 一次工具调用的记录
@@ -85,6 +94,8 @@ pub struct Message {
     pub images: Vec<String>,
     /// 这条回复的思考过程。只给人看，不发给模型
     pub thinking: String,
+    /// 说这条回复的模型（配置里的名字），没记的为空
+    pub model: String,
 }
 
 pub struct Db(Connection);
@@ -121,13 +132,14 @@ impl Db {
     pub fn clear(&self, thread: i64) -> Result<usize> {
         self.0.execute("DELETE FROM tool_call WHERE message_id IN (SELECT id FROM message WHERE thread_id = ?1)", [thread])?;
         self.0.execute("DELETE FROM summary WHERE thread_id = ?1", [thread])?;
+        self.0.execute("DELETE FROM digest WHERE thread_id = ?1", [thread])?;
         Ok(self.0.execute("DELETE FROM message WHERE thread_id = ?1", [thread])?)
     }
 
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
         Ok(self.0.query_row(
             "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
-             RETURNING id, sender, content, in_context, created_at, images, thinking",
+             RETURNING id, sender, content, in_context, created_at, images, thinking, model",
             params![thread, sender, content],
             row,
         )?)
@@ -144,7 +156,7 @@ impl Db {
 
     pub fn history(&self, thread: i64) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, sender, content, in_context, created_at, images, thinking
+            "SELECT id, sender, content, in_context, created_at, images, thinking, model
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
@@ -184,6 +196,22 @@ impl Db {
     /// 记下一条回复的思考过程。
     pub fn set_thinking(&self, id: i64, thinking: &str) -> Result<()> {
         self.0.execute("UPDATE message SET thinking = ?2 WHERE id = ?1", params![id, thinking])?;
+        Ok(())
+    }
+
+    /// 整理进长期记忆整理到了哪条消息，没整理过是 0。
+    pub fn digested(&self, thread: i64) -> Result<i64> {
+        Ok(rusqlite::OptionalExtension::optional(self.0.query_row("SELECT upto FROM digest WHERE thread_id = ?1", [thread], |r| r.get(0)))?.unwrap_or(0))
+    }
+
+    pub fn set_digested(&self, thread: i64, upto: i64) -> Result<()> {
+        self.0.execute("INSERT INTO digest(thread_id, upto) VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET upto = ?2", params![thread, upto])?;
+        Ok(())
+    }
+
+    /// 记下这条回复是哪个模型说的。
+    pub fn set_model(&self, id: i64, model: &str) -> Result<()> {
+        self.0.execute("UPDATE message SET model = ?2 WHERE id = ?1", params![id, model])?;
         Ok(())
     }
 
@@ -269,6 +297,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         tools: vec![],
         images: r.get::<_, String>(5)?.lines().map(Into::into).collect(),
         thinking: r.get(6)?,
+        model: r.get(7)?,
     })
 }
 

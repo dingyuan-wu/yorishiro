@@ -68,6 +68,8 @@ export interface Message {
   images: string[];
   /** 这条回复的思考过程，没有就是空串 */
   thinking: string;
+  /** 说这条回复的模型（配置里的名字），没记的为空 */
+  model: string;
 }
 
 /** 一个外部的工具服务（MCP）。url 和 command 二选一 */
@@ -104,6 +106,8 @@ export interface Config {
   models: Model[];
   /** 默认的主模型，models 里的一个名字 */
   default_model: string;
+  /** 后台的事（摘要、猜下一句、情绪、整理记忆、写她的一天）用的模型。为空跟随办事模型或主模型 */
+  background_model: string;
   /** 接进来的外部工具服务 */
   mcp?: McpServer[];
   history_budget: number;
@@ -134,6 +138,7 @@ export interface ConfigPatch {
   /** 整个模型列表，给了就整体替换 */
   models?: Model[];
   default_model?: string;
+  background_model?: string;
   history_budget?: number;
   context_limit?: number;
   judge?: boolean;

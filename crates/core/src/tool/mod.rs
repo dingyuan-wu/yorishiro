@@ -902,6 +902,21 @@ const STARTED: &str = "Started in the background. It is NOT done yet and you hav
     Answer the user naturally, in your own voice, as the conversation goes: you can mention in passing that you are on it, but that need not be the whole reply. \
     Do not reuse a sentence you already said earlier in this conversation.";
 
+/// 日历里某一天（YYYY-MM-DD）有具体时间的日程：（开始时间的时间戳，标题）。全天的不算。
+/// 第一次用时系统会弹授权框；没权限、帮手编译不了都返回错误
+pub async fn calendar_day(home: &Path, date: &str) -> Result<Vec<(i64, String)>, String> {
+    let text = desktop::calendar(home, &["events", date, date]).await?;
+    Ok(text
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split(" | ");
+            let when = parts.next()?;
+            let start = crate::schedule::parse_local(when.split(" ~ ").next()?.trim())?;
+            Some((start, parts.next().unwrap_or_default().trim().to_string()))
+        })
+        .collect())
+}
+
 /// 任务清单的文件。每个角色一份
 pub fn plan_file(home: &Path, role: &str) -> PathBuf {
     home.join("plans").join(format!("{}.md", if role.is_empty() { "default" } else { role }))

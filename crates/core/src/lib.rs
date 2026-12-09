@@ -8,6 +8,7 @@ pub mod db;
 pub mod image;
 pub mod judge;
 pub mod library;
+pub mod life;
 pub mod llm;
 pub mod mcp;
 pub mod memory;

@@ -360,15 +360,23 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
       <Row title="猜你下一句" note="每句回复之后猜你接下来想说什么，显示在输入框里，按 Tab 填进去。每轮多一次模型调用">
         <Switch on={cfg.suggest} label="猜你下一句" onChange={(on) => save({ suggest: on })} />
       </Row>
-      <Row title="主动开口" note="你半个多小时没说话时，最近在聊的那个角色会自己找个时间说一句，间隔四十分钟到两个小时不等。夜里十一点到早上九点不开口，你没回之前不说第二次。应用开着才有">
+      <Row title="主动开口" note="最近在聊的那个角色会自己找你说话：每天你还没开口时先打个招呼；日历里有日程的话开始前十分钟提醒；你停下来四十分钟到两个小时后说一句，每天头一回还会发一张她在做什么的图。夜里十一点到早上九点不开口，每个角色一天最多十次。应用开着才有">
         <Switch on={cfg.greet} label="主动开口" onChange={(on) => save({ greet: on })} />
+      </Row>
+      <Row title="后台模型" note="对话之外的事交给它：摘要、猜你下一句、判断情绪、把聊过的话整理进记忆、写她每天的日子。会读对话原文。不通或者被拒了，退回主模型做；用本机模型时这些事和对话排一个队">
+        <div className="seg wrap">
+          <button aria-pressed={!cfg.background_model} onClick={() => save({ background_model: "" })}>跟随主模型</button>
+          {cfg.models.map((m) => (
+            <button key={m.name} aria-pressed={cfg.background_model === m.name} onClick={() => save({ background_model: m.name })}>{m.name}</button>
+          ))}
+        </div>
       </Row>
 
       <header style={{ marginTop: 26 }}>
         <h2 className="h">TOOLS</h2>
         <p>角色办事时用哪个模型、能碰哪些地方。</p>
       </header>
-      <Row title="办事模型" note="单独指定后，由它不带人设地调用工具，再由主模型用角色的口吻转述。底线判定也交给它">
+      <Row title="办事模型" note="单独指定后，每一轮对话都先由它不带人设地决定要不要调用工具，再由主模型用角色的口吻转述。对话内容每轮都会发给它">
         <div className="seg wrap">
           <button aria-pressed={!cfg.agent.model} onClick={() => save({ agent_model: "" })}>跟随主模型</button>
           {cfg.models.map((m) => (

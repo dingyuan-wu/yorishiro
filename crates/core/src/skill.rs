@@ -95,7 +95,7 @@ mod tests {
     use super::*;
 
     fn msg(id: i64, sender: &str, content: &str) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![], thinking: String::new() }
+        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new() }
     }
 
     #[test]

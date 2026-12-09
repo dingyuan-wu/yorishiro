@@ -444,7 +444,7 @@ export default function App() {
       setMood("think");
       setMessages((m) => [
         ...m,
-        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "" },
+        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "", model: "" },
       ]);
     }
     let talking = false;
@@ -712,7 +712,7 @@ export default function App() {
                     {m.content && <div className="msg me">{m.content}</div>}
                   </>
                 ) : (
-                  <div className={m.id === lastReply ? "turn last" : "turn"}>
+                  <div className={m.id === lastReply ? "turn last" : "turn"} title={m.model ? `模型：${m.model}` : undefined}>
                     {m.thinking && <Thought text={m.thinking} />}
                     <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
                     <Tools tools={m.tools} onZoom={setZoom} fold={prefs.foldImages} />
