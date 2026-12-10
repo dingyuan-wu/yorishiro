@@ -18,10 +18,23 @@ pub(super) fn file_dirs(cfg: &Config) -> Vec<String> {
     [&cfg.agent.allowed_dirs[..], &cfg.agent.trusted_dirs[..]].concat()
 }
 
-/// 这个路径（可以还不存在，看它所在的目录）是不是在用户完全放手的目录里。
+/// 这个路径（可以还不存在，看它往上最近一层存在的目录）是不是在用户完全放手的目录里。
+/// 不存在的那一截里不许有 `..`，免得 `新目录/../../..` 绕出去
 pub(super) fn trusted(cfg: &Config, path: &str) -> bool {
     let p = expand(path.trim());
-    let Some(real) = p.canonicalize().ok().or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?))) else { return false };
+    let mut base = p.as_path();
+    let mut rest = vec![];
+    let real = loop {
+        if let Ok(real) = base.canonicalize() {
+            break real;
+        }
+        let (Some(parent), Some(name)) = (base.parent(), base.file_name()) else { return false };
+        rest.push(name);
+        base = parent;
+    };
+    if p.components().any(|c| c == std::path::Component::ParentDir) && !rest.is_empty() {
+        return false;
+    }
     cfg.agent.trusted_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).any(|d| real.starts_with(d))
 }
 

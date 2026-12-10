@@ -318,7 +318,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
         </Row>
       )}
 
-      <Row title="上下文上限" note="一次发给模型的全部内容的上限，按模型能装下多少来选。快到上限时自动少带历史、丢掉较早的工具结果">
+      <Row title="上下文上限" note="一次发给模型的全部内容的上限，包括人设、记忆、工具说明和对话原文，按模型能装下多少来选。快到上限时自动少带对话原文">
         <div className="seg">
           {[16000, 32000, 64000, 128000].map((n) => (
             <button key={n} type="button" aria-pressed={cfg.context_limit === n} onClick={() => save({ context_limit: n })}>{n / 1000}K</button>
@@ -327,8 +327,8 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
       </Row>
       <div className="row" style={{ display: "block" }}>
         <div className="budget-head">
-          <div><b>历史预算</b><small>每次发给模型的历史原文上限。</small></div>
-          <div className="budget-num"><b>{budget}</b><span className="mono">TOKENS</span></div>
+          <div><b>对话原文上限</b><small>每轮带给模型的最近对话，只算你和她说的话。更早的会概括进摘要。调大她记得的原话更多，但本机模型更慢、人设更容易漂</small></div>
+          <div className="budget-num"><b>{budget}</b><span className="mono">TOKENS · 约 {budget >= 10000 ? `${+(budget / 10000).toFixed(1)} 万` : budget} 字</span></div>
         </div>
         <div className="meter" style={{ "--f": frac(budget), "--d": frac(BUDGET.def) } as CSSProperties}>
           <div className="meter-dots" /><div className="meter-fill" /><i className="meter-def" />
@@ -338,7 +338,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             max={BUDGET.max}
             step={BUDGET.step}
             value={budget}
-            aria-label="历史预算"
+            aria-label="对话原文上限"
             onChange={(e) => setBudget(+e.target.value)}
             // 松手或按完键才保存，拖动过程中不写盘
             onPointerUp={() => commitBudget()}
@@ -360,29 +360,25 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
       <Row title="猜你下一句" note="每句回复之后猜你接下来想说什么，显示在输入框里，按 Tab 填进去。每轮多一次模型调用">
         <Switch on={cfg.suggest} label="猜你下一句" onChange={(on) => save({ suggest: on })} />
       </Row>
-      <Row title="主动开口" note="最近在聊的那个角色会自己找你说话：每天你还没开口时先打个招呼；日历里有日程的话开始前十分钟提醒；你停下来四十分钟到两个小时后说一句，每天头一回还会发一张她在做什么的图。夜里十一点到早上九点不开口，每个角色一天最多十次。应用开着才有">
+      <Row title="主动开口" note="最近在聊的角色会主动找你：早上打招呼、日程开始前提醒、你停下一阵后说一句。夜里不打扰，每个角色一天最多十次。应用开着才有">
         <Switch on={cfg.greet} label="主动开口" onChange={(on) => save({ greet: on })} />
       </Row>
-      <Row title="后台模型" note="对话之外的事交给它：摘要、猜你下一句、判断情绪、把聊过的话整理进记忆、写她每天的日子。会读对话原文。不通或者被拒了，退回主模型做；用本机模型时这些事和对话排一个队">
-        <div className="seg wrap">
-          <button aria-pressed={!cfg.background_model} onClick={() => save({ background_model: "" })}>跟随主模型</button>
-          {cfg.models.map((m) => (
-            <button key={m.name} aria-pressed={cfg.background_model === m.name} onClick={() => save({ background_model: m.name })}>{m.name}</button>
-          ))}
-        </div>
+      <Row title="后台模型" note="摘要、整理记忆、写她的日子这些对话之外的事交给它，会读对话原文。出错时退回主模型">
+        <select className="model-pick" value={cfg.background_model} aria-label="后台模型" onChange={(e) => save({ background_model: e.target.value })}>
+          <option value="">跟随主模型</option>
+          {cfg.models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+        </select>
       </Row>
 
       <header style={{ marginTop: 26 }}>
         <h2 className="h">TOOLS</h2>
         <p>角色办事时用哪个模型、能碰哪些地方。</p>
       </header>
-      <Row title="办事模型" note="单独指定后，每一轮对话都先由它不带人设地决定要不要调用工具，再由主模型用角色的口吻转述。对话内容每轮都会发给它">
-        <div className="seg wrap">
-          <button aria-pressed={!cfg.agent.model} onClick={() => save({ agent_model: "" })}>跟随主模型</button>
-          {cfg.models.map((m) => (
-            <button key={m.name} aria-pressed={cfg.agent.model === m.name} onClick={() => save({ agent_model: m.name })}>{m.name}</button>
-          ))}
-        </div>
+      <Row title="办事模型" note="指定后，每轮对话先由它决定要不要调工具，再由主模型用角色的口吻转述。对话内容每轮都会发给它">
+        <select className="model-pick" value={cfg.agent.model} aria-label="办事模型" onChange={(e) => save({ agent_model: e.target.value })}>
+          <option value="">跟随主模型</option>
+          {cfg.models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+        </select>
       </Row>
       <Row title="执行命令" note="默认关闭。打开后角色可以提出要执行的命令，只读的命令（ls、cat、grep 这类）直接执行，但碰到家目录之外、点开头的文件或 Library 时照样问；其他的每一条都会先给你看原文，由你确认">
         <Switch on={cfg.agent.shell} label="允许角色提出要执行的命令" onChange={(on) => save({ agent_shell: on })} />
@@ -421,7 +417,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             rows={3}
             spellCheck={false}
             defaultValue={cfg.agent.trusted_dirs.join("\n")}
-            placeholder={"在这些目录里读写文件、执行以 cd 进去开头的命令，都不再问\n~/code/some-project"}
+            placeholder={"在这些目录里写文件不再问；cd 进去跑的命令，用到的路径都在这些目录里、不提权不联网，也不再问\n~/code/some-project"}
             onBlur={(e) => {
               const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
               if (dirs.join("\n") !== cfg.agent.trusted_dirs.join("\n")) save({ agent_trusted_dirs: dirs });
@@ -702,7 +698,7 @@ function DataPane({ fail, role, busy, onReset, toast }: { fail: (e: unknown) => 
             </Row>
           )}
 
-          <Row title={`${who}的长期记忆`} note={`${who}记得的关于你的事，每个角色各有各的。由她自己读写；这些是普通的 md 文件，你也可以直接改或者删`}>
+          <Row title={`${who}的长期记忆`} note={`${who}记得的关于你的事，每个角色各有各的。后台会把聊过的话整理进来，她自己也会写；这些是普通的 md 文件，你也可以直接改或者删`}>
             <button className="btn" onClick={() => api.openDataDir("memory").catch(fail)}>打开文件夹</button>
           </Row>
           {data.memories.length === 0 ? <p className="data-empty">{who}还没有记忆。聊到关于你的事时她会自己记下来</p> : (

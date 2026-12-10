@@ -169,25 +169,6 @@ pub fn window_start(history: &[Message], budget: usize) -> usize {
     start
 }
 
-/// 用户档案最多多少个字：每轮都整份发给模型，不能太长
-pub const MAX_USER_PROFILE_CHARS: usize = 4000;
-
-fn user_file(home: &std::path::Path) -> std::path::PathBuf {
-    home.join("user.md")
-}
-
-/// 用户档案：数据目录下的 `user.md`，用户自己写的关于自己的事，所有角色共用。没有就是空串。
-pub fn user_profile(home: &std::path::Path) -> String {
-    std::fs::read_to_string(user_file(home)).unwrap_or_default().trim().to_string()
-}
-
-pub fn save_user_profile(home: &std::path::Path, text: &str) -> crate::Result<()> {
-    if text.chars().count() > MAX_USER_PROFILE_CHARS {
-        return Err(crate::Error::Msg(format!("太长了，上限 {MAX_USER_PROFILE_CHARS} 个字")));
-    }
-    Ok(std::fs::write(user_file(home), text.trim())?)
-}
-
 /// 把用户档案接在人设后面，作为每轮都带的固定内容。档案是空的就原样返回人设。
 pub fn with_user(persona: &str, profile: &str) -> String {
     if profile.trim().is_empty() {
@@ -323,13 +304,6 @@ mod tests {
         assert_eq!(with_user("p", " \n"), "p", "没有档案就不提");
         let p = with_user("p\n", "男，工程师");
         assert!(p.starts_with("p\n\n## About the user\n") && p.ends_with("男，工程师"));
-        let home = std::env::temp_dir().join(format!("yori-user-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        assert_eq!(user_profile(&home), "");
-        save_user_profile(&home, "  男  ").unwrap();
-        assert_eq!(user_profile(&home), "男");
-        assert!(save_user_profile(&home, &"字".repeat(MAX_USER_PROFILE_CHARS + 1)).is_err());
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

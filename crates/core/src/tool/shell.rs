@@ -4,12 +4,107 @@ use super::files::{expand, resolve, trusted};
 use crate::config::Config;
 use std::path::{Path, PathBuf};
 
-/// 以 `cd <完全放手的目录> &&` 开头的命令。
-// ponytail: 只看命令从哪个目录起跑，不管它后面碰了哪里（cd 进去再 rm 别处也会放行）。
-// 这是用户对这个目录说了「都不用问」的含义；要收紧就得给命令套沙箱。
+/// 以 `cd <完全放手的目录> &&` 开头、而且整条命令都留在完全放手的目录里的命令：不用问。
+/// 「都留在里面」是说：命令里写出来的每个路径（参数、`=` 后面的值、重定向的文件、再 cd 去的地方）
+/// 都在完全放手的目录里；不提权、不起新的 shell、不联网收发、不跑写在命令行里的代码。拿不准的一律去问。
+// ponytail: 跑的程序自己会做什么（make、go test、npm install 里的脚本）不在检查范围内，
+// 这正是用户对这个目录说「都不用问」的意思；要连这些也管住，得给命令套沙箱。
 pub(super) fn shell_in_trusted(cfg: &Config, command: &str) -> bool {
     let Some((dir, rest)) = command.trim_start().strip_prefix("cd ").and_then(|c| c.trim_start().split_once(char::is_whitespace)) else { return false };
-    rest.trim_start().starts_with("&&") && Path::new(&expand(dir)).is_dir() && trusted(cfg, dir)
+    let Ok(start) = expand(dir).canonicalize() else { return false };
+    if !rest.trim_start().starts_with("&&") || !start.is_dir() || !trusted(cfg, dir) {
+        return false;
+    }
+    let Some(tokens) = tokens(command, true) else { return false };
+    let mut cwd = start;
+    let (mut words, mut redirect) = (vec![], false);
+    for tok in &tokens {
+        match tok {
+            Tok::Op(">" | ">>" | "<") if !words.is_empty() && !redirect => redirect = true,
+            Tok::Op(op) if !redirect => {
+                if !trusted_segment(cfg, &words, &mut cwd, Some(op)) {
+                    return false;
+                }
+                words.clear();
+            }
+            Tok::Op(_) => return false,
+            // 重定向到的文件也得在里面
+            Tok::Word { text, glob } if redirect => {
+                if *glob || !trusted(cfg, &at(&cwd, text).display().to_string()) {
+                    return false;
+                }
+                redirect = false;
+            }
+            Tok::Word { text, glob } => words.push((text.as_str(), *glob)),
+        }
+    }
+    !redirect && trusted_segment(cfg, &words, &mut cwd, None)
+}
+
+/// 相对 `cwd` 的路径；`/` 和 `~` 开头的照原样
+fn at(cwd: &Path, v: &str) -> PathBuf {
+    if v.starts_with(['/', '~']) { expand(v) } else { cwd.join(v) }
+}
+
+/// 完全放手的目录里的一段命令（两个连接符之间）是不是留在里面。`cd` 会改 `cwd`，`next` 是这一段后面的连接符
+fn trusted_segment(cfg: &Config, words: &[(&str, bool)], cwd: &mut PathBuf, next: Option<&str>) -> bool {
+    // 提权、起新的 shell 或解释器去跑一段字符串、联网收发、动别的进程和系统
+    const DENY: &[&str] = &[
+        "sudo", "su", "doas", "sh", "bash", "zsh", "fish", "dash", "ksh", "eval", "exec", "source", ".", "xargs", "env", "nohup", "command", "builtin",
+        "osascript", "open", "curl", "wget", "nc", "ncat", "telnet", "ssh", "scp", "sftp", "rsync", "ftp", "launchctl", "crontab", "kill", "pkill", "killall",
+        "shutdown", "reboot", "defaults", "security", "chown",
+    ];
+    // 这些解释器带上 -c / -e 就是在跑命令行里现写的代码
+    const INLINE: &[&str] = &["python", "python3", "node", "perl", "ruby", "deno", "bun", "php", "lua"];
+    let inside = |cwd: &Path, v: &str| trusted(cfg, &at(cwd, v).display().to_string());
+    let Some((&(cmd, false), args)) = words.split_first() else { return false };
+    if cmd == "cd" {
+        // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑
+        let [(dir, false)] = args else { return false };
+        let target = at(cwd, dir);
+        return match target.canonicalize() {
+            Ok(real) if real.is_dir() && next == Some("&&") && inside(cwd, dir) => {
+                *cwd = real;
+                true
+            }
+            _ => false,
+        };
+    }
+    // 带路径的程序（./build.sh、/bin/rm）本身也得在里面
+    if DENY.contains(&cmd) || (cmd.contains('/') && !inside(cwd, cmd)) {
+        return false;
+    }
+    if INLINE.contains(&cmd.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) && args.iter().any(|(a, _)| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print") || a.starts_with("-c") || a.starts_with("-e")) {
+        return false;
+    }
+    for &(arg, glob) in args {
+        let value = match arg.split_once('=') {
+            Some((_, v)) => v,
+            // -f/etc/passwd 这种贴在一起的写法分不清，去问
+            None if arg.starts_with('-') => {
+                if arg.contains('/') {
+                    return false;
+                }
+                continue;
+            }
+            None => arg,
+        };
+        // 不像路径的词（go test 的 test）就算是文件，也在当前目录里，而当前目录在里面
+        let path_like = value.starts_with(['/', '~', '.']) || value.contains('/');
+        if !path_like {
+            continue;
+        }
+        // 通配符展开出来的东西都在它前面那一层目录底下，只要中间没有 ..
+        let checked = match glob.then(|| value.find(['*', '?', '['])).flatten() {
+            Some(_) if value.contains("..") => return false,
+            Some(n) => value[..n].rfind('/').map_or(".", |slash| &value[..=slash]),
+            None => value,
+        };
+        if !inside(cwd, checked) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) async fn run_shell(command: &str) -> Result<String, String> {
@@ -42,6 +137,11 @@ pub(super) enum Tok {
 /// 把命令行切成词和连接符。只认引号、通配符、`|`、`&&`、`||`、`;`，
 /// 遇到变量、命令替换、反斜杠、重定向这些说不准的写法就返回 None。
 pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
+    tokens(command, false)
+}
+
+/// `redirects` 为真时还认 `>`、`>>`、`<`，各算一个连接符，后面跟的词是文件
+fn tokens(command: &str, redirects: bool) -> Option<Vec<Tok>> {
     // 丢掉报错信息不改变命令做什么
     let src = command.replace("2>/dev/null", "").replace("2>&1", "");
     let mut out = vec![];
@@ -87,6 +187,14 @@ pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
                     ('&', true) => "&&",
                     (';', false) => ";",
                     _ => return None,
+                }));
+            }
+            '>' | '<' if redirects => {
+                flush(&mut cur, &mut out);
+                out.push(Tok::Op(match (c, chars.next_if_eq(&'>').is_some()) {
+                    ('>', false) => ">",
+                    ('>', true) => ">>",
+                    _ => "<",
                 }));
             }
             '*' | '?' | '[' | ']' => {

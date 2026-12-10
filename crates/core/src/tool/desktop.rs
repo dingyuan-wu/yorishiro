@@ -71,3 +71,18 @@ pub(super) async fn calendar(home: &Path, args: &[&str]) -> Result<String, Strin
         None => Ok(text),
     }
 }
+
+/// 日历里某一天（YYYY-MM-DD）有具体时间的日程：（开始时间的时间戳，标题）。全天的不算。
+/// 第一次用时系统会弹授权框；没权限、帮手编译不了都返回错误
+pub async fn calendar_day(home: &Path, date: &str) -> Result<Vec<(i64, String)>, String> {
+    let text = calendar(home, &["events", date, date]).await?;
+    Ok(text
+        .lines()
+        .filter_map(|l| {
+            let mut parts = l.split(" | ");
+            let when = parts.next()?;
+            let start = crate::schedule::parse_local(when.split(" ~ ").next()?.trim())?;
+            Some((start, parts.next().unwrap_or_default().trim().to_string()))
+        })
+        .collect())
+}

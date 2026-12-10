@@ -15,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, mcp, memory, role, skill, suggest};
+use yorishiro_core::{config, context, judge, mcp, memory, profile, role, skill, suggest};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -151,7 +151,7 @@ fn main() {
             let preload = yorishiro_core::tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools));
             let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools).lazy(&preload);
             let messages = context::assemble(
-                &context::with_user(&persona.role.prompt, &context::user_profile(&home)),
+                &context::with_user(&persona.role.prompt, &profile::load(&home)),
                 &history,
                 cfg.history_budget,
                 &context::Extras {

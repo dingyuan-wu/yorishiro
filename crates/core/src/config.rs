@@ -44,7 +44,7 @@ models:
 #   feishu_cli: /完整路径/lark-cli    # 填了才有飞书的工具（只读：看会话、看消息、搜消息）
 #   allowed_dirs:                   # 角色能读写的目录，不写就不能读写文件
 #     - ~/Documents/notes
-#   trusted_dirs:                   # 完全放手的目录：在里面读写文件、执行命令都不再问
+#   trusted_dirs:                   # 完全放手的目录：在里面写文件不再问；cd 进去跑、用到的路径都在里面、不提权不联网的命令也不再问
 #     - ~/code/some-project
 
 # 接入外部的工具服务（MCP）。每个服务以「- name:」开头，url 和 command 二选一。也可以在设置的“外部工具”里加。
@@ -156,7 +156,7 @@ pub struct AgentConfig {
     pub model: String,
     /// 文件类工具能访问的目录。为空就没有文件工具
     pub allowed_dirs: Vec<String>,
-    /// 完全放手的目录：在里面读写文件、执行命令都不再问。也算在能访问的目录里
+    /// 完全放手的目录：在里面写文件不再问；以 cd 进去开头、整条命令都留在这些目录里的命令也不再问（见 `tool::shell`）。也算在能访问的目录里
     pub trusted_dirs: Vec<String>,
     /// 用户选过「以后不再问」的工具。只对改本机东西的那一级有效
     pub auto_approve: Vec<String>,

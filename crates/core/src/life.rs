@@ -16,6 +16,8 @@ const STATE_FILE: &str = "state.json";
 pub const DIGEST_BATCH: usize = 60;
 /// 每条消息最多带这么多字进整理
 const MAX_MESSAGE_CHARS: usize = 600;
+/// 每个工具结果最多带这么多字进整理
+const TOOL_RESULT_CHARS: usize = 300;
 const MAX_ON_MIND: usize = 5;
 
 pub fn dir(home: &Path, role: &str) -> PathBuf {
@@ -114,13 +116,24 @@ fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &
     p.push_str(&format!("\n## Her state now\n{}\n\n## New stretch of the chat\n", serde_json::to_string(state).unwrap_or_default()));
     for m in messages.iter().filter(|m| m.in_context) {
         let text: String = m.content.chars().take(MAX_MESSAGE_CHARS).collect();
-        p.push_str(&format!("[{}] {}: {}\n", crate::schedule::format_local(m.created_at), if m.sender == "user" { "User" } else { name }, text));
+        p.push_str(&format!("[{}] {}: {}\n", crate::schedule::format_local(m.created_at), if m.sender == "user" { "USER" } else { name }, text));
+        // 工具真正返回了什么：她说「查过了」时，有没有这一行是能不能信的依据
+        for t in &m.tools {
+            let result: String = t.result.chars().take(TOOL_RESULT_CHARS).collect();
+            p.push_str(&format!("    [tool {} ({}) returned: {}]\n", t.name, t.status, result.replace('\n', " ")));
+        }
     }
     p.push_str(&format!(
         "\n## Task\nUpdate the memory and the state from the new stretch. Output one JSON object and nothing else:\n\
 {{\"memories\": [{{\"name\": \"topic-name\", \"description\": \"one English line saying what the file is about\", \"content\": \"the whole new content of the file\"}}],\n \
 \"mood\": \"her mood now and why, one short sentence\",\n \"on_mind\": [\"things still unresolved that she would follow up on\"],\n \
 \"dates\": [{{\"date\": \"MM-DD\", \"what\": \"what the day is\"}}]}}\n\n\
+Sources — this matters most:\n\
+- Record as fact only what the USER said, or what a [tool …] line shows was actually returned.\n\
+- What {name} says is not evidence. She can be wrong, and she sometimes claims to have checked something without any tool line to show for it. \
+Never record her claims about the user, the user's machine or the world, and never write her words or opinions as the user's.\n\
+- Her narration and role-play (lines starting with 旁白, text in parentheses, what she says she is doing, drawing or feeling) is fiction. \
+It is not an event: do not record it as something that happened, unless a tool line shows it (a picture she really generated).\n\
 Memory rules:\n\
 - Keep only lasting things worth knowing weeks later: facts about the user (work, people, places, health, pets), preferences and dislikes, how the user wants to be treated, \
 nicknames between them, promises and plans, things they did together that matter to the relationship. Skip small talk and anything only about this moment.\n\
@@ -130,7 +143,7 @@ Use an existing file's name to update it. Names: lowercase letters, digits and h
 State rules:\n\
 - mood: how {name} feels now after this stretch, in English.\n\
 - on_mind: the full new list, at most {MAX_ON_MIND}, in English. Keep open items from before unless the chat resolved them; add things the user said are coming up \
-(an interview, a trip, being unwell) that she would ask about later.\n\
+(an interview, a trip, being unwell) that she would ask about later, and tasks the user gave her that are not done. Only real things from the chat, nothing from her narration.\n\
 - dates: only yearly dates newly learned (birthdays, anniversaries); an empty list otherwise."
     ));
     p
@@ -168,42 +181,64 @@ fn apply_digest(home: &Path, role: &str, answer: &str) -> Result<usize> {
 
 /// 把 `messages`（还没整理过的一段对话）整理进记忆和状态。返回写了几个记忆文件
 pub async fn digest(cfg: &Config, home: &Path, role: &str, name: &str, messages: &[Message]) -> Result<usize> {
-    let prompt = digest_prompt(name, &crate::context::user_profile(home), &memory::list(&memory::dir(home, role)), &state(home, role), messages);
+    let prompt = digest_prompt(name, &crate::profile::load(home), &memory::list(&memory::dir(home, role)), &state(home, role), messages);
     let answer = ask(cfg, "You keep a character's long-term memory. You output only JSON.", prompt).await?;
     apply_digest(home, role, &answer)
 }
 
-/// 资料不多的时候，告诉模型她是谁只要这一段：人设开头若干字
-const PERSONA_CHARS: usize = 6000;
+/// 写她的一天时，人物资料最多带这么多字
+const WHO_CHARS: usize = 14000;
+/// 写今天时参考前几天，免得天天一个样
+const PAST_DAYS: usize = 3;
 
-/// 写她 `date`（YYYY-MM-DD）这一天的日子，顺带让心情回到平常一些（睡了一觉）。`now` 是带星期的当前时间
-#[allow(clippy::too_many_arguments)]
-pub async fn plan_day(cfg: &Config, home: &Path, role: &str, name: &str, persona: &str, profile: &str, summary: &str, date: &str, now: &str) -> Result<String> {
-    let prev = std::fs::read_dir(dir(home, role))
+/// 她是谁：角色卡（出身、性格、外貌、小习惯）比提示词更能说明她平时怎么过；没有角色卡就用提示词
+pub fn who(home: &Path, role: &str, prompt: &str) -> String {
+    let bible = std::fs::read_to_string(home.join("roles").join(role).join("character_bible.md")).unwrap_or_default();
+    let text = if bible.trim().is_empty() { prompt } else { &bible };
+    text.chars().take(WHO_CHARS).collect()
+}
+
+/// `date` 之前最近几天写过的日子，旧的在前
+fn past_days(home: &Path, role: &str, date: &str) -> Vec<(String, String)> {
+    let mut days: Vec<String> = std::fs::read_dir(dir(home, role))
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|f| f.ends_with(".md") && f.as_str() < format!("{date}.md").as_str())
-        .max()
-        .map(|f| day(home, role, f.trim_end_matches(".md")))
-        .unwrap_or_default();
+        .map(|e| e.file_name().to_string_lossy().trim_end_matches(".md").to_string())
+        .filter(|d| d.len() == 10 && d.as_str() < date)
+        .collect();
+    days.sort();
+    days.into_iter().rev().take(PAST_DAYS).rev().map(|d| {
+        let text = day(home, role, &d);
+        (d, text)
+    }).collect()
+}
+
+/// 写她 `date`（YYYY-MM-DD）这一天的日子，顺带让心情回到平常一些（睡了一觉）。
+/// `who` 是她的人物资料（见 `who`），`now` 是带星期的当前时间
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_day(cfg: &Config, home: &Path, role: &str, name: &str, who: &str, profile: &str, summary: &str, date: &str, now: &str) -> Result<String> {
     let s = state(home, role);
-    let persona: String = persona.chars().take(PERSONA_CHARS).collect();
+    let past = past_days(home, role, date);
+    let past = if past.is_empty() { "(none yet)".to_string() } else { past.iter().map(|(d, t)| format!("{d}:\n{t}")).collect::<Vec<_>>().join("\n\n") };
     let prompt = format!(
-        "## Who {name} is\n{persona}\n\n## The user\n{profile}\n\n## Their recent conversations, summarised\n{}\n\n## Her state\nmood: {}\non her mind: {}\nspecial today: {}\n\n## Her previous day\n{}\n\n\
-## Task\nIt is {now}. Write {name}'s own day today. She lives an ordinary life in the same modern world as the user, with her own personality: \
-reading, cooking, going out, errands, hobbies that suit her, waiting for the user to finish work. Nothing from her original story's world, no plot, no other characters from it. \
-Keep it consistent with her previous day and with what is going on between them; small things, not dramatic events. Fit it around the user's routine.\n\
-Output one JSON object and nothing else:\n{{\"day\": \"3 to 5 lines, one per part of the day, like `上午：…`, in Chinese, ending with one line `惦记着：…` about what she is thinking about today\", \
+        "## Who {name} is\n{who}\n\n## The user\n{profile}\n\n## Their recent conversations, summarised\n{}\n\n## Her state\nmood: {}\non her mind: {}\nspecial today: {}\n\n## Her last few days\n{past}\n\n\
+## Task\nIt is {now}. Write {name}'s own day today.\n\
+She lives in the same modern world as the user. Carry who she is into that life: what she does with her days, her work or main pursuit, her skills, interests, habits and \
+the way she spends time alone all come from her origin, traits, values and small details above, in a modern form. Someone who knows her should recognise her in every line; \
+the same day must not fit any other character. Leave out the names, places, plot and other characters of her original story.\n\
+Do not fall back on a generic day (reading a book, cooking noodles, tidying up, watering plants, a walk, waiting for the user at home) unless it is truly hers, and then make it specific to her. \
+Do not repeat what she did on her last few days. Concrete, small and plausible things, not dramatic events. The user can appear in at most one line; this is her day, not a day spent waiting.\n\
+Nothing in her day is done for the user or reaches the user: no tasks for them, no downloads, files, pictures or research for them, no messages sent to them. \
+Those only happen through her tools in the chat; writing them here would make her claim things that never happened. Unfinished tasks in \"on her mind\" stay unfinished.\n\
+Output one JSON object and nothing else:\n{{\"day\": \"3 to 5 lines, one per part of the day, like `上午：…`, in Chinese, then always a last line `惦记着：…` about what she is thinking about today\", \
 \"mood\": \"her mood this morning after a night's sleep, one short English sentence\"}}",
         if summary.trim().is_empty() { "(nothing yet)" } else { summary.trim() },
         if s.mood.is_empty() { "(normal)" } else { &s.mood },
         if s.on_mind.is_empty() { "(nothing)".to_string() } else { s.on_mind.join("; ") },
         { let d = dates_on(&s, date); if d.is_empty() { "(nothing)".to_string() } else { d.join("; ") } },
-        if prev.is_empty() { "(not written)" } else { &prev },
     );
-    let v = json_in(&ask(cfg, "You write a character's daily life. You output only JSON.", prompt).await?)?;
+    let v = json_in(&ask(cfg, "You write a character's daily life, true to who she is. You output only JSON.", prompt).await?)?;
     let today = v["day"].as_str().map(str::trim).filter(|d| !d.is_empty()).ok_or_else(|| Error::Msg("没写出今天".into()))?.to_string();
     let d = dir(home, role);
     std::fs::create_dir_all(&d)?;
