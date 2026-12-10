@@ -178,6 +178,11 @@ pub struct Tools<'a, A> {
     /// 这一轮里读过本机的数据。之后的联网请求要确认，
     /// 否则网页里的一段文字可以诱导模型先读文件、再把内容拼进网址发出去
     read_local: AtomicBool,
+    /// 这一轮（或最近几轮）读过网页、外部服务的输出。这些内容可能藏着给模型的指令，
+    /// 之后要长期留下东西的操作（记忆、定时任务）先问
+    read_web: AtomicBool,
+    /// 没人看着的时候（她主动开口、到点的提醒）：「以后不再问」和完全放手的目录都不算数
+    unattended: bool,
     /// 哪个角色在用。任务清单按角色分开存
     role: &'a str,
     /// 能把耗时的事放到后台的一方。没有就当场做完
@@ -217,6 +222,17 @@ pub fn group_of(name: &str) -> Option<&'static str> {
     })
 }
 
+/// 这些工具调用里有没有读过本机数据、读过网页或外部服务（见 `Tools::tainted`）
+pub fn taint<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -> (bool, bool) {
+    records.into_iter().filter(|r| r.status == "ok").fold((false, false), |(local, web), r| {
+        let n = r.name.as_str();
+        (
+            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search"),
+            web || matches!(n, "fetch_url" | "web_search" | "delegate") || n.starts_with("mcp_"),
+        )
+    })
+}
+
 /// 最近用过的分组，下一轮预先加载，连着办事不用每轮再 load_tools。包括 load_tools 本身加载过的
 pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -239,7 +255,7 @@ pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRe
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), read_web: AtomicBool::new(false), unattended: false, role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None }
     }
 
     /// 懒加载：开头只给核心工具、`preload` 里的分组和 load_tools，别的分组等模型自己加载。
@@ -307,6 +323,20 @@ impl<'a, A: Approver> Tools<'a, A> {
         }
         let skipped = if bad.is_empty() { String::new() } else { format!(" Not found: {}.", bad.join(", ")) };
         Output::ok(format!("Loaded: {}. You can call them now.{skipped}", names.join(", ")))
+    }
+
+    /// 最近几轮里读过本机数据、网页的话，这一轮从一开始就按读过算：读到的东西还在上下文里
+    pub fn tainted(self, local: bool, web: bool) -> Self {
+        self.read_local.store(local, Ordering::SeqCst);
+        self.read_web.store(web, Ordering::SeqCst);
+        self
+    }
+
+    /// 没人看着的时候用：要确认的只能靠这一次的确认方（见 engine 的 `Allow`），
+    /// 选过「以后不再问」的工具和完全放手的目录都不再免问
+    pub fn unattended(mut self) -> Self {
+        self.unattended = true;
+        self
     }
 
     /// 子代理的工具表：只留只读的（列目录、读文件、抓网页）。
@@ -405,7 +435,9 @@ impl<'a, A: Approver> Tools<'a, A> {
         // 服务声明只读的直接调；别的都当作会改东西，先问，可以选以后不再问。
         // 读过本机数据之后，往外发的任何调用都要问（参数里可能带着本机的内容）
         let risk = if self.read_local.load(Ordering::SeqCst) { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
-        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.contains(&tool.name);
+        let skip = risk == Risk::Write && !self.unattended && self.cfg.agent.auto_approve.contains(&tool.name);
+        // 外部服务的输出和网页一样，可能藏着给模型的指令
+        self.read_web.store(true, Ordering::SeqCst);
         if risk != Risk::Read && !skip {
             let shown: String = args.to_string().chars().take(400).collect();
             let mut lines = vec![("服务".to_string(), tool.server.clone()), ("工具".to_string(), tool.remote.clone()), ("参数".to_string(), shown)];
@@ -458,17 +490,22 @@ impl<'a, A: Approver> Tools<'a, A> {
         let s = |k: &str| args[k].as_str().unwrap_or_default();
 
         // 要不要先问用户。等用户的时间不算进工具的超时
-        // 读过本机的数据之后，往外发的两条路（网址、搜索词）都要先问
-        let risk = if matches!(name, "fetch_url" | "web_search") && self.read_local.load(Ordering::SeqCst) {
+        let read_only_shell = name == "run_shell" && shell_read_only(self.cfg, s("command"));
+        // 完全放手的目录里的命令不问，但放进沙箱跑；模型说要出沙箱（联网、写别处）就照常问
+        let sandboxed = name == "run_shell" && !read_only_shell && !self.unattended && !args["outside_sandbox"].as_bool().unwrap_or(false) && shell_in_trusted(self.cfg, s("command"));
+        let risk = if self.read_local.load(Ordering::SeqCst) && (matches!(name, "fetch_url" | "web_search" | "delegate") || (name == "open" && is_url(s("target")))) {
+            // 读过本机的数据之后，往外发的路都要先问：网址、搜索词、交给帮手的任务、用浏览器打开的网址
             Risk::External
-        } else if (name == "run_shell" && (shell_read_only(self.cfg, s("command")) || shell_in_trusted(self.cfg, s("command"))))
-            || (name == "write_file" && trusted(self.cfg, s("path")))
-        {
+        } else if (self.read_web.load(Ordering::SeqCst) || self.unattended) && matches!(name, "memory_write" | "schedule_add") || (self.unattended && matches!(name, "schedule_cancel" | "delegate")) {
+            // 读过网页之后，长期留下来的东西先问：记忆每轮都带，定时任务到点会自己去做。
+            // 没人看着的时候这些都不做（没人能确认），免得到点的任务再给自己续上
+            Risk::Write
+        } else if read_only_shell || sandboxed || (name == "write_file" && !self.unattended && trusted(self.cfg, s("path"))) {
             Risk::Read
         } else {
             spec.risk
         };
-        let skip = risk == Risk::Write && self.cfg.agent.auto_approve.iter().any(|n| n == name);
+        let skip = risk == Risk::Write && !self.unattended && self.cfg.agent.auto_approve.iter().any(|n| n == name);
         if risk != Risk::Read && !skip {
             // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
             let card = match self.card(name, &args, risk) {
@@ -507,6 +544,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "read_file" => read_file(self.cfg, s("path")),
                 "write_file" => write_file(self.cfg, s("path"), s("content")),
                 "open" => open(s("target")).await,
+                "run_shell" if sandboxed => run_shell_sandboxed(self.cfg, s("command")).await,
                 "run_shell" => run_shell(s("command")).await,
                 "fetch_url" => fetch_url(s("url")).await,
                 "web_search" => web_search(&self.cfg.agent.search_url, &self.cfg.agent.search_key, s("query")).await,
@@ -549,6 +587,9 @@ impl<'a, A: Approver> Tools<'a, A> {
         // 记忆里是用户的私事，读过它也算读过本机数据
         if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
             self.read_local.store(true, Ordering::SeqCst);
+        }
+        if out.ok && matches!(name, "fetch_url" | "web_search" | "delegate") {
+            self.read_web.store(true, Ordering::SeqCst);
         }
         // 技能的说明要完整给到模型，不受输出长度的限制
         if name != "skill" {

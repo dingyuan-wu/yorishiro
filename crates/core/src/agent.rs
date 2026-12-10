@@ -42,6 +42,10 @@ impl Cancel {
         self.notify.notify_waiters();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
     /// 新的一轮开始前清掉上一次的取消。
     pub fn reset(&self) {
         self.flag.store(false, Ordering::SeqCst);

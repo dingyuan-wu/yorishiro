@@ -54,6 +54,9 @@ impl<A: Approver> Tools<'_, A> {
             "calendar_add" => ("加到日历", vec![line("标题", s("title")), line("开始", s("start")), line("结束", s("end"))]),
             "todo_add" => ("加到提醒事项", vec![line("内容", s("title")), line("到期", if s("due").is_empty() { "没有设".into() } else { s("due") })]),
             "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
+            "delegate" => ("交给帮手去查", vec![line("任务", s("task")), line("为什么问", "这一轮里已经读过本机的数据，帮手会联网，任务里可能带着这些内容".into())]),
+            "memory_write" => ("写进记忆", vec![line("名字", s("name")), line("说明", s("description")), line("内容", s("content")), line("为什么问", "这一轮里读过网页或外部服务，记忆以后每轮都会带上".into())]),
+            "schedule_add" => ("定时任务", vec![line("时间", s("when")), line("重复", if s("repeat").is_empty() { "不重复".into() } else { s("repeat") }), line("要做的事", s("text")), line("为什么问", "这一轮里读过网页或外部服务，到点后她会自己去做这件事".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
         let image = name == "generate_image";

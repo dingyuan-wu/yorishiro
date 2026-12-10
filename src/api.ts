@@ -271,7 +271,8 @@ export const api = {
   saveRoleFiles: (slug: string, files: RoleFile[]) => invoke<void>("save_role_files", { slug, files }),
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
-  cancel: (role: string) => invoke<void>("cancel", { role }),
+  /** 停止界面编号是 key 的那一轮，排在后端队里的也停 */
+  cancel: (key: string) => invoke<void>("cancel", { key }),
   /** 再开一个对话窗口，打开就是这个角色 */
   newWindow: (role: string) => invoke<void>("new_window", { role }),
   /** 订阅回复之后的检查结果；返回取消订阅的函数 */
@@ -308,10 +309,10 @@ export const api = {
   /** 每个角色的最后一条消息（内容截到 80 个字），会话列表用。没说过话的角色不在里面 */
   previews: () => invoke<{ role: string; sender: "user" | "assistant"; content: string; created_at: number }[]>("previews"),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
-  /** thinking：思考开关的状态。只对标了可以开关思考的模型传，别的模型不传 */
-  send(role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {
+  /** thinking：思考开关的状态。只对标了可以开关思考的模型传，别的模型不传。key 是这一轮的编号，停止时用 */
+  send(key: string, role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("send", { role, text, model, images, thinking, onEvent: channel });
+    return invoke<void>("send", { key, role, text, model, images, thinking, onEvent: channel });
   },
 };

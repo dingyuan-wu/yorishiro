@@ -328,11 +328,13 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
                 placeholder="比如：凛"
                 onChange={(e) => {
                   setNewName(e.target.value);
-                  // 名字同步写进 role.json
-                  const json = (files["role.json"] ?? "").replace(
-                    /"name":\s*"[^"]*"/,
-                    `"name": ${JSON.stringify(e.target.value.trim())}`,
-                  );
+                  // 名字同步写进 role.json。按 JSON 改，名字里有引号也不会写坏；文件本身写坏了就不动，让用户自己改
+                  let json = files["role.json"] ?? "";
+                  try {
+                    json = JSON.stringify({ ...JSON.parse(json || "{}"), name: e.target.value.trim() }, null, 2) + "\n";
+                  } catch {
+                    // 保持原样
+                  }
                   setFiles({ ...files, "role.json": json });
                 }}
               />

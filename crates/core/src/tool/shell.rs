@@ -4,115 +4,52 @@ use super::files::{expand, resolve, trusted};
 use crate::config::Config;
 use std::path::{Path, PathBuf};
 
-/// 以 `cd <完全放手的目录> &&` 开头、而且整条命令都留在完全放手的目录里的命令：不用问。
-/// 「都留在里面」是说：命令里写出来的每个路径（参数、`=` 后面的值、重定向的文件、再 cd 去的地方）
-/// 都在完全放手的目录里；不提权、不起新的 shell、不联网收发、不跑写在命令行里的代码。拿不准的一律去问。
-// ponytail: 跑的程序自己会做什么（make、go test、npm install 里的脚本）不在检查范围内，
-// 这正是用户对这个目录说「都不用问」的意思；要连这些也管住，得给命令套沙箱。
+/// 以 `cd <完全放手的目录> &&` 开头的命令：不用问，但放进沙箱跑（见 `run_shell_sandboxed`）。
+/// 「在这个目录里」由沙箱保证，不靠看命令：能夹带执行别的东西的程序太多（awk 的 system、git 的别名、find -exec），
+/// 列名单永远列不全
 pub(super) fn shell_in_trusted(cfg: &Config, command: &str) -> bool {
     let Some((dir, rest)) = command.trim_start().strip_prefix("cd ").and_then(|c| c.trim_start().split_once(char::is_whitespace)) else { return false };
-    let Ok(start) = expand(dir).canonicalize() else { return false };
-    if !rest.trim_start().starts_with("&&") || !start.is_dir() || !trusted(cfg, dir) {
-        return false;
-    }
-    let Some(tokens) = tokens(command, true) else { return false };
-    let mut cwd = start;
-    let (mut words, mut redirect) = (vec![], false);
-    for tok in &tokens {
-        match tok {
-            Tok::Op(">" | ">>" | "<") if !words.is_empty() && !redirect => redirect = true,
-            Tok::Op(op) if !redirect => {
-                if !trusted_segment(cfg, &words, &mut cwd, Some(op)) {
-                    return false;
-                }
-                words.clear();
-            }
-            Tok::Op(_) => return false,
-            // 重定向到的文件也得在里面
-            Tok::Word { text, glob } if redirect => {
-                if *glob || !trusted(cfg, &at(&cwd, text).display().to_string()) {
-                    return false;
-                }
-                redirect = false;
-            }
-            Tok::Word { text, glob } => words.push((text.as_str(), *glob)),
-        }
-    }
-    !redirect && trusted_segment(cfg, &words, &mut cwd, None)
+    rest.trim_start().starts_with("&&") && Path::new(&expand(dir)).is_dir() && trusted(cfg, dir)
 }
 
-/// 相对 `cwd` 的路径；`/` 和 `~` 开头的照原样
-fn at(cwd: &Path, v: &str) -> PathBuf {
-    if v.starts_with(['/', '~']) { expand(v) } else { cwd.join(v) }
+/// 沙箱的规则：别的都照常，只是不能联网，写文件只能写在完全放手的目录、临时目录和缓存目录里。
+/// 读不限制：读到的东西出不去（不能联网），跑过之后这一轮再联网也要问（`read_local`）
+pub(super) fn sandbox_profile(cfg: &Config) -> String {
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = cfg.agent.trusted_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).collect();
+    // 编译、装依赖要写缓存和临时文件，不然几乎什么都跑不了
+    dirs.extend([std::env::temp_dir(), PathBuf::from("/private/tmp"), home.join("Library/Caches"), home.join(".cache")].into_iter().filter_map(|d| d.canonicalize().ok()));
+    // SBPL 的字符串里只有反斜杠和双引号要转义
+    let quote = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let allowed: Vec<String> = dirs.iter().map(|d| format!("(subpath {})", quote(d))).collect();
+    format!(
+        "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* {} (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))",
+        allowed.join(" ")
+    )
 }
 
-/// 完全放手的目录里的一段命令（两个连接符之间）是不是留在里面。`cd` 会改 `cwd`，`next` 是这一段后面的连接符
-fn trusted_segment(cfg: &Config, words: &[(&str, bool)], cwd: &mut PathBuf, next: Option<&str>) -> bool {
-    // 提权、起新的 shell 或解释器去跑一段字符串、联网收发、动别的进程和系统
-    const DENY: &[&str] = &[
-        "sudo", "su", "doas", "sh", "bash", "zsh", "fish", "dash", "ksh", "eval", "exec", "source", ".", "xargs", "env", "nohup", "command", "builtin",
-        "osascript", "open", "curl", "wget", "nc", "ncat", "telnet", "ssh", "scp", "sftp", "rsync", "ftp", "launchctl", "crontab", "kill", "pkill", "killall",
-        "shutdown", "reboot", "defaults", "security", "chown",
-    ];
-    // 这些解释器带上 -c / -e 就是在跑命令行里现写的代码
-    const INLINE: &[&str] = &["python", "python3", "node", "perl", "ruby", "deno", "bun", "php", "lua"];
-    let inside = |cwd: &Path, v: &str| trusted(cfg, &at(cwd, v).display().to_string());
-    let Some((&(cmd, false), args)) = words.split_first() else { return false };
-    if cmd == "cd" {
-        // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑
-        let [(dir, false)] = args else { return false };
-        let target = at(cwd, dir);
-        return match target.canonicalize() {
-            Ok(real) if real.is_dir() && next == Some("&&") && inside(cwd, dir) => {
-                *cwd = real;
-                true
-            }
-            _ => false,
-        };
-    }
-    // 带路径的程序（./build.sh、/bin/rm）本身也得在里面
-    if DENY.contains(&cmd) || (cmd.contains('/') && !inside(cwd, cmd)) {
-        return false;
-    }
-    if INLINE.contains(&cmd.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) && args.iter().any(|(a, _)| matches!(*a, "-c" | "-e" | "--eval" | "-p" | "--print") || a.starts_with("-c") || a.starts_with("-e")) {
-        return false;
-    }
-    for &(arg, glob) in args {
-        let value = match arg.split_once('=') {
-            Some((_, v)) => v,
-            // -f/etc/passwd 这种贴在一起的写法分不清，去问
-            None if arg.starts_with('-') => {
-                if arg.contains('/') {
-                    return false;
-                }
-                continue;
-            }
-            None => arg,
-        };
-        // 不像路径的词（go test 的 test）就算是文件，也在当前目录里，而当前目录在里面
-        let path_like = value.starts_with(['/', '~', '.']) || value.contains('/');
-        if !path_like {
-            continue;
-        }
-        // 通配符展开出来的东西都在它前面那一层目录底下，只要中间没有 ..
-        let checked = match glob.then(|| value.find(['*', '?', '['])).flatten() {
-            Some(_) if value.contains("..") => return false,
-            Some(n) => value[..n].rfind('/').map_or(".", |slash| &value[..=slash]),
-            None => value,
-        };
-        if !inside(cwd, checked) {
-            return false;
-        }
-    }
-    true
+/// 沙箱里出错时附在结果后面的说明：让模型知道是沙箱拦的，需要的话换成要确认的跑法
+const SANDBOX_NOTE: &str = "\n[This ran in the trusted-folder sandbox: no network, and it can write only inside the trusted folders and temp/cache folders. \
+If it failed because of that (\"Operation not permitted\", a network or DNS error), call run_shell again with outside_sandbox set to true; the user will be asked first.]";
+
+pub(super) async fn run_shell_sandboxed(cfg: &Config, command: &str) -> Result<String, String> {
+    let profile = sandbox_profile(cfg);
+    let out = run(tokio::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &profile, "/bin/zsh", "-c", command])).await?;
+    Ok(if out.starts_with("exit code: 0") { out } else { format!("{out}{SANDBOX_NOTE}") })
 }
 
 pub(super) async fn run_shell(command: &str) -> Result<String, String> {
-    let out = tokio::process::Command::new("/bin/zsh")
-        .arg("-c")
-        .arg(command)
+    run(tokio::process::Command::new("/bin/zsh").arg("-c").arg(command)).await
+}
+
+async fn run(cmd: &mut tokio::process::Command) -> Result<String, String> {
+    let out = cmd
         .current_dir(dirs::home_dir().unwrap_or_default())
         .stdin(std::process::Stdio::null())
+        // 只读的 git 不执行仓库自带配置里的程序（core.fsmonitor、diff.external），免得解压来的仓库借 git status 跑东西。
+        // 这和命令行上的 -c 同级，比仓库里的配置优先
+        // textconv 这类按驱动名配的关不掉，由 `runs_programs` 在判断只读时看仓库配置，有就去问
+        .envs([("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "false"), ("GIT_CONFIG_KEY_1", "diff.external"), ("GIT_CONFIG_VALUE_1", "")])
         // 超时或这一轮被停止时，future 被丢弃，进程跟着结束
         .kill_on_drop(true)
         .output()
@@ -137,11 +74,6 @@ pub(super) enum Tok {
 /// 把命令行切成词和连接符。只认引号、通配符、`|`、`&&`、`||`、`;`，
 /// 遇到变量、命令替换、反斜杠、重定向这些说不准的写法就返回 None。
 pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
-    tokens(command, false)
-}
-
-/// `redirects` 为真时还认 `>`、`>>`、`<`，各算一个连接符，后面跟的词是文件
-fn tokens(command: &str, redirects: bool) -> Option<Vec<Tok>> {
     // 丢掉报错信息不改变命令做什么
     let src = command.replace("2>/dev/null", "").replace("2>&1", "");
     let mut out = vec![];
@@ -189,14 +121,6 @@ fn tokens(command: &str, redirects: bool) -> Option<Vec<Tok>> {
                     _ => return None,
                 }));
             }
-            '>' | '<' if redirects => {
-                flush(&mut cur, &mut out);
-                out.push(Tok::Op(match (c, chars.next_if_eq(&'>').is_some()) {
-                    ('>', false) => ">",
-                    ('>', true) => ">>",
-                    _ => "<",
-                }));
-            }
             '*' | '?' | '[' | ']' => {
                 let word = cur.get_or_insert_with(Default::default);
                 word.0.push(c);
@@ -213,6 +137,105 @@ fn tokens(command: &str, redirects: bool) -> Option<Vec<Tok>> {
     Some(out)
 }
 
+/// 只读命令认得的参数：（能合写在一起的短参数字母，要带一个值的短参数字母，长参数 `=` 前面的部分）。
+/// 不在这里的一律去问。有的参数会执行别的程序（sort --compress-program、rg --pre、find -exec），
+/// 有的会写文件（sort -o、--output），有的会跟着符号链接出去（-L），列不全的不能放
+fn known_flags(cmd: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+    Some(match cmd {
+        "ls" => ("lahAR1trSdFGfion", "", &[]),
+        "cat" => ("nbsvet", "", &[]),
+        "head" => ("", "nc", &[]),
+        "tail" => ("r", "nc", &[]),
+        "wc" => ("lwcm", "", &[]),
+        "grep" => ("iInrlLcvwxEFoshHqz", "ABCme", &[
+            "--include", "--exclude", "--exclude-dir", "--color", "--colour", "--line-number", "--ignore-case", "--count", "--files-with-matches",
+            "--recursive", "--max-count", "--context", "--after-context", "--before-context", "--fixed-strings", "--extended-regexp", "--word-regexp",
+            "--invert-match", "--only-matching", "--no-filename", "--with-filename", "--regexp",
+        ]),
+        "rg" => ("inlcvwFsSoHN", "gtTABCme", &[
+            "--glob", "--type", "--type-not", "--ignore-case", "--smart-case", "--line-number", "--count", "--files", "--files-with-matches", "--fixed-strings",
+            "--word-regexp", "--invert-match", "--max-count", "--context", "--after-context", "--before-context", "--only-matching", "--no-heading", "--heading",
+            "--color", "--json", "--regexp", "--max-depth",
+        ]),
+        "stat" => ("xsnq", "ft", &[]),
+        "du" => ("shkcax", "d", &[]),
+        "diff" => ("uqrNwbiyBEcta", "U", &["--brief", "--recursive", "--unified", "--ignore-all-space", "--ignore-case", "--new-file", "--side-by-side", "--color"]),
+        "sort" => ("nrufhbdMVsRmc", "kt", &["--numeric-sort", "--reverse", "--unique", "--ignore-case", "--human-numeric-sort", "--key", "--field-separator", "--stable", "--version-sort"]),
+        "uniq" => ("cdui", "fs", &[]),
+        "cut" => ("sn", "dfcb", &["--delimiter", "--fields", "--characters", "--bytes"]),
+        "basename" | "dirname" => ("a", "s", &[]),
+        "git" => ("pnsuqbzw", "U", &[
+            "--oneline", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--graph", "--all", "--cached", "--staged", "--since", "--until",
+            "--after", "--before", "--author", "--grep", "--format", "--pretty", "--max-count", "--short", "--porcelain", "--branch", "--decorate", "--abbrev-ref",
+            "--show-toplevel", "--abbrev-commit", "--date", "--reverse", "--no-merges", "--merges", "--first-parent", "--follow", "--patch", "--unified",
+            "--word-diff", "--color", "--no-color", "--others", "--modified", "--deleted", "--ignored", "--exclude-standard", "--untracked-files", "--no-ext-diff", "--no-textconv",
+        ]),
+        _ => return None,
+    })
+}
+
+/// find 认得的条件。-exec、-delete、-fprint、-L 这类都不在里面
+const FIND: &[&str] = &[
+    "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-mtime", "-mmin", "-size", "-newer", "-empty", "-print", "-print0", "-not",
+    "-and", "-or", "-o", "-a", "!", "-prune", "-depth", "-regex", "-iregex", "-user", "-group", "-perm", "-links",
+];
+
+/// 这条只读命令的参数是不是都认得
+fn flags_ok(cmd: &str, args: &[&str]) -> bool {
+    if cmd == "find" {
+        return args.iter().all(|a| !a.starts_with('-') && *a != "!" || FIND.contains(a));
+    }
+    let Some((short, valued, long)) = known_flags(cmd) else { return false };
+    let mut args = args;
+    if cmd == "git" {
+        // 子命令前面只认 -C <目录>；-c 能改配置、定义别名去执行东西
+        if let ["-C", _, rest @ ..] = args {
+            args = rest;
+        }
+        args = args.get(1..).unwrap_or_default();
+    }
+    let mut value_next = false;
+    for a in args {
+        if std::mem::take(&mut value_next) || !a.starts_with('-') || *a == "-" || *a == "--" {
+            continue;
+        }
+        // head -20、git log -5
+        if matches!(cmd, "head" | "tail" | "git") && a[1..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(name) = a.strip_prefix("--") {
+            if !long.contains(&format!("--{}", name.split('=').next().unwrap_or_default()).as_str()) {
+                return false;
+            }
+            continue;
+        }
+        for (i, c) in a[1..].char_indices() {
+            if valued.contains(c) {
+                // 值贴在后面（-n20、-d,），或者是下一个词
+                value_next = a[1 + i + c.len_utf8()..].is_empty();
+                break;
+            }
+            if !short.contains(c) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 这个仓库自己的配置里有没有会让只读的 git 也去执行程序的设置。解压来的、别人给的仓库可以带着这样的
+/// `.git/config`：diff 的 textconv、external，core 的 fsmonitor、pager 这类。有就当不是只读，去问。
+/// `.git` 是个文件（工作树、子模块）看不清楚时也去问；根本不是仓库的，git 什么也不会做
+fn runs_programs(dir: &Path) -> bool {
+    let Ok(start) = dir.canonicalize() else { return true };
+    let Some(git) = start.ancestors().map(|d| d.join(".git")).find(|g| g.exists()) else { return false };
+    if !git.is_dir() {
+        return true;
+    }
+    let config = std::fs::read_to_string(git.join("config")).unwrap_or_default().to_lowercase();
+    ["textconv", "fsmonitor", "external", "pager", "sshcommand", "hookspath", "editor", "askpass"].iter().any(|k| config.contains(k))
+}
+
 /// 这条命令是不是只读、而且只碰可以直接读的地方。是的话不用问用户。拿不准的一律去问。
 // ponytail: 只看命令里写出来的路径。递归的命令（grep -r、find）会读到目录里的 .env 这类文件，
 // 加上 -L 还会跟着符号链接出去。要堵就得按命令解析每个参数的含义。
@@ -220,9 +243,6 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
     const INFO: &[&str] = &["pwd", "date", "whoami", "uname", "which", "echo"];
     const READ: &[&str] = &["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "stat", "du", "diff", "git", "sort", "uniq", "cut", "basename", "dirname"];
     const GIT: &[&str] = &["status", "log", "diff", "show", "blame", "ls-files", "rev-parse"];
-    // 会写文件或者执行别的程序的参数
-    const WRITES: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls"];
-    const WRITE_PREFIXES: &[&str] = &["--output", "--pre", "-fprint", "--hostname-bin"];
     let Some(tokens) = shell_tokens(command) else { return false };
     let mut cwd = dirs::home_dir().unwrap_or_default();
     // 能直接读的地方：允许的目录，加上家目录里不带点开头、也不在 Library 底下的部分。
@@ -261,8 +281,7 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
         }
         let texts: Vec<&str> = args.iter().map(|a| a.0).collect();
         if !READ.contains(&cmd)
-            || texts.iter().any(|a| WRITES.contains(a) || WRITE_PREFIXES.iter().any(|p| a.starts_with(p)))
-            || (cmd == "sort" && texts.contains(&"-o"))
+            || !flags_ok(cmd, &texts)
             // uniq 的第二个参数是输出文件
             || (cmd == "uniq" && texts.iter().any(|a| !a.starts_with('-')))
         {
@@ -270,7 +289,8 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
         }
         if cmd == "git" {
             let sub = if let ["-C", _, sub, ..] = texts[..] { Some(sub) } else { texts.first().copied() };
-            if !sub.is_some_and(|s| GIT.contains(&s)) {
+            let repo = if let ["-C", dir, ..] = texts[..] { at(&cwd, dir) } else { cwd.clone() };
+            if !sub.is_some_and(|s| GIT.contains(&s)) || runs_programs(&repo) {
                 return false;
             }
         }

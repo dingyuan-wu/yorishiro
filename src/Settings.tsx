@@ -1,4 +1,4 @@
-import { CSSProperties, ReactNode, useEffect, useState } from "react";
+import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import { api, Config, ConfigPatch, DataOverview, McpServer, GeneratedImage, ImageStatus, Model, Role } from "./api";
 import RoleEditor, { useArmed } from "./RoleEditor";
 
@@ -72,9 +72,13 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
   const [cfg, setCfg] = useState<Config>();
   const fail = (e: unknown) => toast(String(e));
 
-  // 每次打开都重读：配置文件可能在外面被改过
+  // 每次打开都重读：配置文件可能在外面被改过。焦点移进设置里，不然还停在下面的输入框，接着打字回车就发出去了
+  const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (open) api.getConfig().then(setCfg).catch(fail);
+    if (open) {
+      api.getConfig().then(setCfg).catch(fail);
+      dialog.current?.focus();
+    }
   }, [open]);
 
   /** 保存成功返回 true；失败时提示原因并返回 false，调用方据此决定要不要收起表单 */
@@ -95,7 +99,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
   return (
     <div id="settings" hidden={!open}>
       <div className="scrim" onClick={onClose} />
-      <div className="win panel" role="dialog" aria-label="设置">
+      <div className="win panel" role="dialog" aria-modal="true" aria-label="设置" tabIndex={-1} ref={dialog}>
         <nav className="snav" aria-label="设置分类">
           <h2>SET<br />TINGS</h2>
           {PANES.map(([key, label], i) => (
@@ -194,7 +198,10 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
   const [test, setTest] = useState<{ state: "idle" | "busy" | "ok" | "fail"; text: string }>({ state: "idle", text: "还没测过" });
   const [budget, setBudget] = useState(cfg.history_budget);
   const [armed, arm] = useArmed();
-  useEffect(() => setDraft(cfg.models), [cfg]);
+  // 别处保存了设置（同一页的开关、滑块）时，正在编辑的那一行不跟着重置，不然没保存的改动就没了
+  useEffect(() => {
+    if (open === null) setDraft(cfg.models);
+  }, [cfg]);
 
   const frac = (v: number) => Math.min(1, Math.max(0, (v - BUDGET.min) / (BUDGET.max - BUDGET.min)));
   const commitBudget = (v = budget) => v !== cfg.history_budget && save({ history_budget: v });
@@ -211,12 +218,14 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
     const name = draft[i].name.trim();
     const models = draft.map((m, k) => (k === i ? { ...m, name } : m));
     // 改了名字，引用它的地方要跟着改
-    await save({
+    const ok = await save({
       models,
       ...(before === cfg.default_model && { default_model: name }),
       ...(before && before === cfg.agent.model && { agent_model: name }),
+      ...(before && before === cfg.background_model && { background_model: name }),
     });
-    setOpen(null);
+    // 没存成（比如重名）就留着表单，改动还在
+    if (ok) setOpen(null);
   }
   async function runTest(m: Model) {
     setTest({ state: "busy", text: "连接中…" });
@@ -417,7 +426,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             rows={3}
             spellCheck={false}
             defaultValue={cfg.agent.trusted_dirs.join("\n")}
-            placeholder={"在这些目录里写文件不再问；cd 进去跑的命令，用到的路径都在这些目录里、不提权不联网，也不再问\n~/code/some-project"}
+            placeholder={"在这些目录里写文件不再问；cd 进去跑的命令也不问，但放在沙箱里跑：不能联网，只能写这些目录\n~/code/some-project"}
             onBlur={(e) => {
               const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
               if (dirs.join("\n") !== cfg.agent.trusted_dirs.join("\n")) save({ agent_trusted_dirs: dirs });

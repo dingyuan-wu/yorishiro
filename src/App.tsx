@@ -62,10 +62,16 @@ export default function App() {
     setPasted(next.pasted);
     pasteNo.current = Math.max(0, ...next.pasted.map((p) => p.n));
     recall.current = undefined;
+    // 报错是上一个角色的，不带过来
+    setError(undefined);
   }, [slug]);
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
   /** 发出了、还没轮到的话，按发出的先后。一次只跑一轮（后端也排队），跑完一轮取下一条 */
   const [queue, setQueue] = useState<Queued[]>([]);
+  /** 给读屏的：她刚说完的那一句 */
+  const [said, setSaid] = useState("");
+  /** 正在进行的这一轮的编号：停止按钮按它停，不会停到别的窗口的那一轮 */
+  const turnKey = useRef<string>();
   /** 正在生成的回复；null 表示空闲 */
   const [streaming, setStreaming] = useState<string | null>(null);
   /** 正在回复的是哪个角色。回复绑在发出时的角色上：换去看别的角色时，它的流式内容、卡片都不显示在这边 */
@@ -236,10 +242,11 @@ export default function App() {
     // 连着点了几个角色时，晚回来的旧请求不能盖掉现在这个角色的消息
     api.history(slug).then((m) => slugRef.current === slug && setMessages(m)).catch((e) => setError(String(e)));
   }, [slug]);
-  // 上下文的组成：换角色、消息有变化（包括标记「不像她」）、设置关掉之后都重新算。生成中不算
+  // 上下文的组成：换角色、消息有变化（包括标记「不像她」）、设置关掉之后都重新算。这个角色正在生成时不算；
+  // 别的角色在生成时照算，不然换过来看到的还是那个角色的
   useEffect(() => {
-    if (slug && !settings && streaming === null) api.contextUsage(slug).then(setUsage).catch(() => {});
-  }, [slug, messages, settings, streaming === null]);
+    if (slug && !settings && (streaming === null || replying !== slug)) api.contextUsage(slug).then((u) => slugRef.current === slug && setUsage(u)).catch(() => {});
+  }, [slug, messages, settings, streaming === null, replying]);
   // 设置关掉后预算可能变了，CONTEXT 的读数要跟上
   useEffect(() => {
     if (settings) return;
@@ -298,9 +305,9 @@ export default function App() {
     const t = window.setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(t);
   }, [jobs.length]);
-  // 任务清单：换角色、每一轮结束后重新读（做完了的清单后端不再给）
+  // 任务清单：换角色、每一轮开始和结束时重新读（做完了的清单后端不再给）。晚回来的旧请求不盖掉现在这个角色的
   useEffect(() => {
-    if (slug && streaming === null) api.plan(slug).then(setPlan).catch(() => {});
+    if (slug) api.plan(slug).then((p) => slugRef.current === slug && setPlan(p)).catch(() => {});
   }, [slug, streaming === null]);
 
   // 回复之后判断出的情绪反映到立绘上
@@ -401,8 +408,15 @@ export default function App() {
       }
       const n = ++pasteNo.current;
       document.execCommand("insertText", false, imageTag(n));
+      // 先占上位置（还没读完的 src 是空的），读完再填。读完时换了角色，就填进那个角色存着的草稿
+      const owner = slug;
+      setPasted((l) => [...l, { n, src: "" }]);
       const reader = new FileReader();
-      reader.onload = () => setPasted((l) => [...l, { n, src: String(reader.result) }]);
+      reader.onload = () => {
+        const fill = (l: { n: number; src: string }[]) => l.map((p) => (p.n === n && !p.src ? { ...p, src: String(reader.result) } : p));
+        if (slugRef.current === owner) setPasted(fill);
+        else if (owner && drafts.current[owner]) drafts.current[owner] = { ...drafts.current[owner], pasted: fill(drafts.current[owner].pasted) };
+      };
       reader.readAsDataURL(file);
     }
   }
@@ -411,6 +425,10 @@ export default function App() {
   function send(e: FormEvent) {
     e.preventDefault();
     const kept = pasted.filter((p) => draft.includes(imageTag(p.n)));
+    if (kept.some((p) => !p.src)) {
+      flash("图片还在读，稍等一下再发");
+      return;
+    }
     const text = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
     const images = kept.map((p) => p.src);
     if ((!text && !images.length) || !slug) return;
@@ -433,11 +451,12 @@ export default function App() {
     void run(next);
   }, [busy, queue]);
 
-  async function run({ role: target, text, images, model, think }: Queued) {
+  async function run({ key, role: target, text, images, model, think }: Queued) {
     // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
     const here = () => slugRef.current === target;
     const name = roles.find((r) => r.slug === target)?.name ?? target;
     setReplying(target);
+    turnKey.current = String(key);
     setStreaming("");
     setLiveThinking("");
     if (here()) {
@@ -449,7 +468,7 @@ export default function App() {
     }
     let talking = false;
     try {
-      await api.send(target, text, model, images, think, (ev) => {
+      await api.send(String(key), target, text, model, images, think, (ev) => {
         if (ev.type === "delta") {
           if (!talking && here()) setMood("talk");
           talking = true;
@@ -472,7 +491,10 @@ export default function App() {
         else if (ev.type === "confirm") {
           setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
           if (!here()) flash(`${name}在等你确认，切回去看看`);
-        } else if (here()) setMessages((m) => [...m, ev.message]);
+        } else if (here()) {
+          setMessages((m) => [...m, ev.message]);
+          setSaid(`${name}：${ev.message.content}`);
+        }
         else {
           // 没在看她：不往当前对话里接，只提示一声、侧栏标个点。换回去时从后端重新读
           setUnread((u) => (u.includes(target) ? u : [...u, target]));
@@ -486,6 +508,9 @@ export default function App() {
       else flash(`${name}没回复成：${e}`);
       setMood("idle");
     } finally {
+      // 界面上先放的那句话换成库里的：排着队就被停掉的那句没存，也就不再显示
+      if (here()) api.history(target).then((m) => slugRef.current === target && setMessages(m)).catch(() => {});
+      turnKey.current = undefined;
       setStreaming(null);
       setReplying(undefined);
       setActivity(undefined);
@@ -548,7 +573,7 @@ export default function App() {
                 <li key={r.slug}>
                   <button aria-current={on ? "true" : undefined} title={rail ? r.name : undefined} onClick={() => setSlug(r.slug)}>
                     <span className="av">{avatars[r.slug] ? <img src={avatars[r.slug]} alt="" /> : r.name.slice(0, 1)}</span>
-                    {unread.includes(r.slug) && <i className="unread" aria-label="有新回复" />}
+                    {unread.includes(r.slug) && <><i className="unread" aria-hidden /><span className="sr">有新回复</span></>}
                     <span className="who">
                       <b>{r.name}</b>
                       {last && <time>{stamp(last.created_at)}</time>}
@@ -685,10 +710,11 @@ export default function App() {
             </button>
           </div>
 
+          {/* 读屏只在一轮说完时读她这句话，不跟着流式输出一段一段地读 */}
+          <div className="sr" aria-live="polite">{said}</div>
           <div
             id="log"
             ref={log}
-            aria-live="polite"
             onScroll={(e) => {
               const el = e.currentTarget;
               // 到了底部附近就贴住；只有位置真的往上走了才算是在翻旧消息。
@@ -888,7 +914,7 @@ export default function App() {
               }}
             />
             {live && !draft.trim() ? (
-              <button type="button" className="stop" aria-label="停止生成" onClick={() => replying && api.cancel(replying)}>
+              <button type="button" className="stop" aria-label="停止生成" onClick={() => turnKey.current && api.cancel(turnKey.current)}>
                 <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect width="14" height="14" rx="3" fill="currentColor" /></svg>
               </button>
             ) : (

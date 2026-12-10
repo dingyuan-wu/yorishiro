@@ -2,23 +2,67 @@
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::net::IpAddr;
 use std::time::Duration;
 
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
+
+/// 本机、内网、链路本地这类地址。网页可以诱导她去访问路由器的管理页、本机的开发服务，
+/// 有的请求本身就有作用，读到的东西还能再发出去
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // 100.64.0.0/10 是运营商级的内网
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || (a == 100 && b & 0xc0 == 64)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            // fc00::/7 唯一本地，fe80::/10 链路本地；::ffff:10.0.0.1 这种按里面的 IPv4 算
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 || v6.to_ipv4_mapped().is_some_and(|v4| private(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// 网址指到的是不是外面的服务器：先解析出地址，有一个是本机或内网的就不去
+async fn check_public(url: &reqwest::Url) -> Result<(), String> {
+    let port = url.port_or_known_default().unwrap_or(80);
+    let host = url.host_str().ok_or_else(|| format!("`{url}` has no host."))?;
+    // IPv6 的地址在网址里带着方括号
+    let addrs: Vec<IpAddr> = match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => tokio::net::lookup_host((host, port)).await.map_err(|e| format!("could not resolve `{host}`: {e}"))?.map(|a| a.ip()).collect(),
+    };
+    if addrs.is_empty() || addrs.into_iter().any(private) {
+        return Err(format!("`{url}` points to this Mac or the local network, which fetch_url does not reach."));
+    }
+    Ok(())
+}
+
+/// 最多跟几次跳转。每一跳都重新检查地址，免得外面的网页跳回本机
+const MAX_REDIRECTS: usize = 5;
 
 pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("`{url}` is not an http or https URL."));
     }
-    let resp = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("could not fetch `{url}`: {e}"))?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let mut at = reqwest::Url::parse(url).map_err(|e| format!("`{url}` is not a valid URL: {e}"))?;
+    let mut hops = 0;
+    let resp = loop {
+        check_public(&at).await?;
+        let resp = client.get(at.clone()).send().await.map_err(|e| format!("could not fetch `{url}`: {e}"))?;
+        let next = resp.headers().get("location").and_then(|l| l.to_str().ok()).and_then(|l| at.join(l).ok());
+        match next.filter(|_| resp.status().is_redirection()) {
+            Some(next) if hops < MAX_REDIRECTS && matches!(next.scheme(), "http" | "https") => {
+                at = next;
+                hops += 1;
+            }
+            Some(_) => return Err(format!("`{url}` redirected too many times or to a non-web address.")),
+            None => break resp,
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("`{url}` returned HTTP {}.", resp.status()));
     }
@@ -117,4 +161,22 @@ pub(super) fn html_to_text(html: &str) -> String {
         .fold(out, |s, (from, to)| s.replace(from, to));
     // 每行去掉首尾空白，丢掉空行
     out.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    #[test]
+    fn local_and_private_addresses_are_refused() {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1"] {
+            assert!(private(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["93.184.216.34", "8.8.8.8", "2606:4700::1111"] {
+            assert!(!private(ip.parse().unwrap()), "{ip}");
+        }
+        let block_on = crate::llm::tests::block_on;
+        assert!(block_on(fetch_url("http://127.0.0.1:9/x")).unwrap_err().contains("local network"));
+        assert!(block_on(fetch_url("http://localhost:9/x")).unwrap_err().contains("local network"));
+    }
 }

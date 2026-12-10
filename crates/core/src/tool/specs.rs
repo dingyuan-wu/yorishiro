@@ -202,7 +202,10 @@ impl<A: Approver> Tools<'_, A> {
             out.push(Spec {
                 name: "run_shell",
                 description: "Run a shell command on the user's Mac and return its output. Commands that only read run directly, as long as every path is inside the home directory (not a dotfile or dot-directory, not ~/Library) or an allowed directory: ls, cat, head, tail, wc, grep, rg, find, stat, du, diff, git status/log/diff/show, chained with `cd <dir> &&`, `&&`, `;` and pipes into sort/uniq/cut/head/tail/wc/grep; quotes, globs and `2>/dev/null` are fine. Avoid `$`, backslashes and other redirection in them. Anything else the user sees and must confirm.",
-                parameters: json!({"type": "object", "properties": {"command": {"type": "string", "description": "The command line to run with zsh, from the home directory."}}, "required": ["command"]}),
+                parameters: json!({"type": "object", "properties": {
+                    "command": {"type": "string", "description": "The command line to run with zsh, from the home directory."},
+                    "outside_sandbox": {"type": "boolean", "description": "Only for commands starting with `cd <trusted folder> &&`: those run without asking, in a sandbox with no network that can write only inside the trusted folders. Set true when the command needs the network or must write elsewhere; the user is asked first."}
+                }, "required": ["command"]}),
                 risk: Risk::External,
                 timeout: Duration::from_secs(60),
             });

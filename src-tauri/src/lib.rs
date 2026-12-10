@@ -10,7 +10,7 @@ use yorishiro_core::agent;
 use yorishiro_core::background::{Job, Spawn};
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::db::Message;
-use yorishiro_core::engine::{ContextUsage, Engine, Event, Ticker};
+use yorishiro_core::engine::{ContextUsage, Engine, Event, Ticker, Tidy};
 use yorishiro_core::image::{self, Image, ImageRequest, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::tool::{Approver, Card, Decision, Pending};
@@ -178,10 +178,10 @@ fn resolve_confirm(app: State<App>, id: u64, decision: Decision, edit: Option<se
     app.pending.resolve_with(id, decision, edit);
 }
 
-/// 停止这个角色正在进行的生成。没有在生成就什么都不做
+/// 停止界面编号是 `key` 的那一轮，排着队的也停。没有就什么都不做
 #[tauri::command]
-fn cancel(app: State<App>, role: String) {
-    app.engine.cancel(&role);
+fn cancel(app: State<App>, key: String) {
+    app.engine.cancel(&key);
 }
 
 /// 重置和一个角色的对话，见 `Engine::reset_role`。返回删了几条消息
@@ -224,22 +224,38 @@ fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
     Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?, &app.dir, role))
 }
 
+/// 界面传来的角色目录名只能是字母、数字、- 和 _：它会拼进数据目录下的路径，`../` 就出去了
+fn slug(role: &str) -> Result<&str, String> {
+    if !role.is_empty() && role.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Ok(role)
+    } else {
+        Err("角色目录名不对".into())
+    }
+}
+
 /// 这个角色的对话里产出和用到的东西：画的图、写的文件、看过的网页
 #[tauri::command]
 fn library(app: State<App>, role: String) -> Result<Vec<library::Item>, String> {
-    library_of(&app, &role)
+    library_of(&app, slug(&role)?)
 }
 
 /// 用系统默认的方式打开资料库里的一项。只认资料库里有的，界面传别的路径进来打不开
 #[tauri::command]
 fn open_library_item(app: State<App>, role: String, target: String) -> Result<(), String> {
-    if !library_of(&app, &role)?.iter().any(|i| i.target == target) {
+    if !library_of(&app, slug(&role)?)?.iter().any(|i| i.target == target) {
         return Err(format!("资料库里没有 {target}"));
     }
     if !target.starts_with("http") && !Path::new(&target).exists() {
         return Err("这个文件已经不在原来的位置了".into());
     }
-    std::process::Command::new("open").arg(&target).spawn().map(drop).map_err(err)
+    // 网页和常见的文档、图片直接打开；别的（.command、.terminal、.app 这类点开就会执行的）只在访达里选中，由用户自己决定
+    const OPEN: [&str; 23] = ["md", "markdown", "txt", "html", "htm", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "svg", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
+    let ext = Path::new(&target).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut cmd = std::process::Command::new("open");
+    if !target.starts_with("http") && !OPEN.contains(&ext.as_str()) {
+        cmd.arg("-R");
+    }
+    cmd.arg(&target).spawn().map(drop).map_err(err)
 }
 
 /// 在访达里打开数据目录，或者它下面的某一个子目录。
@@ -292,7 +308,10 @@ fn data_overview(app: State<App>, role: Option<String>) -> Result<Overview, Stri
         messages: app.db.lock().map_err(err)?.message_count().map_err(err)?,
         roles: role::list(d).map_err(err)?.len(),
         // 记忆每个角色各一份，这里给的是当前角色的
-        memories: role.map(|r| memory::list(&memory::dir(d, &r))).unwrap_or_default(),
+        memories: match role.as_deref().map(slug).transpose()? {
+            Some(r) => memory::list(&memory::dir(d, r)),
+            None => vec![],
+        },
         skills: skill::list(d),
     })
 }
@@ -439,8 +458,8 @@ fn cancel_schedule(app: State<App>, id: u64) -> Result<(), String> {
 
 /// 还没做完的任务清单，一行一步
 #[tauri::command]
-fn plan(app: State<App>, role: String) -> Vec<String> {
-    yorishiro_core::tool::open_plan(&app.dir, &role).lines().map(Into::into).collect()
+fn plan(app: State<App>, role: String) -> Result<Vec<String>, String> {
+    Ok(yorishiro_core::tool::open_plan(&app.dir, slug(&role)?).lines().map(Into::into).collect())
 }
 
 // 参数是界面传过来的各个字段，Tauri 命令按名字取，拆成结构体反而要界面那边一起改
@@ -449,6 +468,8 @@ fn plan(app: State<App>, role: String) -> Vec<String> {
 async fn send(
     handle: AppHandle,
     app: State<'_, App>,
+    // 界面给这一轮的编号，停止时用
+    key: String,
     role: String,
     text: String,
     // 这一轮用哪个主模型；不给就用默认的
@@ -461,7 +482,7 @@ async fn send(
 ) -> Result<(), String> {
     let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
-    let reply = app.reply(&role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| {
+    let reply = app.reply(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| {
         let _ = match event {
             agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
             agent::Event::Thinking(t) => on_event.send(StreamEvent::Thinking { text: t.into() }),
@@ -478,9 +499,11 @@ async fn send(
     });
     // 一个字都没说就被停止：不发 Done
     let Some((message, after)) = reply.await? else { return Ok(()) };
-    on_event.send(StreamEvent::Done { message }).map_err(err)?;
-    // 回复已经交出去了，概括、猜下一句、判断情绪放到后台，不让用户等
+    // 概括、猜下一句、判断情绪放到后台，不让用户等。先交出去再发 Done：Done 发不出去（窗口关了）也得做完，
+    // 不然概括中的标记一直不复位
+    let handle = handle.clone();
     tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
+    on_event.send(StreamEvent::Done { message }).map_err(err)?;
     Ok(())
 }
 
@@ -584,14 +607,34 @@ pub fn run() {
             });
             let handle = app.handle().clone();
             app.state::<App>().on_event(move |event| forward(&handle, event));
-            // 后台循环：每二十秒看一次到点的定时任务、要不要主动开口、有没有要整理的。
+            // 她主动开口时要画的图交到后台，和对话里交出去的一样记进后台任务、做完再说
+            let handle = app.handle().clone();
+            app.state::<App>().on_job(move |role, job| Spawner { handle: handle.clone(), role: role.to_string(), model: None }.spawn(job));
+            // 后台循环：每二十秒看一次到点的定时任务、要不要主动开口。
             // 刚启动时先看一次，把应用关着时错过的定时任务补上
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let mut ticker = Ticker::default();
                 loop {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                    tauri::async_runtime::block_on(handle.state::<App>().tick(now, &mut ticker));
+                    // 某一次出了没料到的错（panic）也不能让提醒、主动开口从此停掉
+                    let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tick(now, &mut ticker))));
+                    if tick.is_err() {
+                        handle.state::<App>().log_error("后台循环出错（panic），二十秒后接着跑");
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                }
+            });
+            // 整理记忆、写她的一天：一次可能要一两分钟，单独一个循环，不推迟提醒
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut tidy = Tidy::default();
+                loop {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tidy(now, &mut tidy))));
+                    if run.is_err() {
+                        handle.state::<App>().log_error("后台整理出错（panic），二十秒后接着跑");
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(20));
                 }
             });

@@ -15,7 +15,7 @@ toml = { version = "0.8", features = ["preserve_order"] }
 serde-saphyr = "2.2"
 thiserror = "2"
 dirs = "6"
-tokio = { version = "1", features = ["time", "sync", "process", "io-util"] }
+tokio = { version = "1", features = ["time", "sync", "process", "io-util", "net"] }
 libc = "0.2"
 base64 = "0.22"
 

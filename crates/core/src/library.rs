@@ -106,7 +106,13 @@ fn document_name(name: &str) -> Result<String, String> {
              there is no tool to copy another image or binary file into it. Tell the user where the file is instead."
         ));
     }
-    Ok(if clean.contains('.') { clean } else { format!("{clean}.md") })
+    // 只认常见的文字格式：资料库里点开时交给系统默认的程序，.command、.terminal、.py 这类点开就会执行
+    const TEXT: [&str; 17] = ["md", "markdown", "txt", "html", "htm", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "svg", "log", "tex", "rtf", "ics"];
+    match clean.rsplit_once('.').map(|(_, e)| e.to_lowercase()) {
+        None => Ok(format!("{clean}.md")),
+        Some(ext) if TEXT.contains(&ext.as_str()) => Ok(clean),
+        Some(ext) => Err(format!("write_document cannot save a .{ext} file. Use one of: {}.", TEXT.join(", "))),
+    }
 }
 
 /// 把她写的一份文档存进这个角色的资料库（数据目录的 `files/<角色>/`）。同名的直接替换。报错是给模型看的。
@@ -200,6 +206,15 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn documents_are_plain_text_formats_only() {
+        assert_eq!(document_name("周报").unwrap(), "周报.md");
+        assert_eq!(document_name("../../riemann.html").unwrap(), "riemann.html");
+        for bad in ["run.command", "x.terminal", "a.py", "evil.inetloc", "p.png"] {
+            assert!(document_name(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     fn call(name: &str, args: &str, status: &str, image: Option<&str>) -> ToolRecord {

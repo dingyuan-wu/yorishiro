@@ -92,8 +92,10 @@ pub fn note(home: &Path, role: &str, date: &str) -> String {
 
 /// 模型的回答里第一个 `{` 到最后一个 `}`：有的模型会在 JSON 外面包一层 ``` 或者加几句话
 fn json_in(answer: &str) -> Result<Value> {
-    let (Some(a), Some(b)) = (answer.find('{'), answer.rfind('}')) else { return Err(Error::Msg(format!("没有 JSON：{}", answer.chars().take(200).collect::<String>()))) };
-    Ok(serde_json::from_str(&answer[a..=b])?)
+    match (answer.find('{'), answer.rfind('}')) {
+        (Some(a), Some(b)) if a < b => Ok(serde_json::from_str(&answer[a..=b])?),
+        _ => Err(Error::Msg(format!("没有 JSON：{}", answer.chars().take(200).collect::<String>()))),
+    }
 }
 
 async fn ask(cfg: &Config, system: &str, prompt: String) -> Result<String> {
@@ -270,6 +272,7 @@ mod tests {
         assert_eq!(dates_on(&s, "2027-06-01"), ["示例纪念日"]);
         assert!(note(&home, "2b", "2027-06-01").contains("special day"));
         assert!(apply_digest(&home, "2b", "不是 JSON").is_err());
+        assert!(apply_digest(&home, "2b", "} 好的 {").is_err(), "右括号在前面不能崩");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
