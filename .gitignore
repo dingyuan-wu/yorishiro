@@ -6,6 +6,7 @@ src-tauri/gen/schemas/
 .venv/
 __pycache__/
 .playwright/
+.playwright-mcp/
 .env
 .env.local
 .env.development.local

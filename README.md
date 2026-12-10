@@ -23,7 +23,7 @@ macOS 桌面应用，Tauri 2 + Rust 内核 + React 前端，数据都留在本�
 
 还没做：快捷面板与全局快捷键、应用关着时也能触发的定时任务。
 
-进度和设计见 [docs/](docs/)：[界面](docs/ui-design.md)、[内核](docs/rust-architecture.md)、[工具调用的计划](docs/agent-plan.md)和[任务](docs/agent-tasks.md)、[角色待办](docs/roles-todo.md)。
+进度和设计见 [docs/](docs/)：[界面](docs/ui-design.md)、[内核](docs/rust-architecture.md)、[工具调用的计划](docs/agent-plan.md)和[任务](docs/agent-tasks.md)、[角色待办](docs/roles-todo.md)、[代码与架构审查](docs/code-review.md)。
 
 ## 运行
 
