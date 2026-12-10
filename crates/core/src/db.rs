@@ -199,6 +199,19 @@ impl Db {
         Ok(())
     }
 
+    /// 后台任务做完了：把这条对话线里最近一条还写着「已在后台开始」的同名工具记录补上结局。
+    /// 不补的话，历史里那条记录永远是「还没做完」，她会以为还有一张图在画
+    pub fn settle_started(&self, thread: i64, tool: &str, outcome: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE tool_call SET result = result || ?3 WHERE id = (
+               SELECT t.id FROM tool_call t JOIN message m ON m.id = t.message_id
+               WHERE m.thread_id = ?1 AND t.name = ?2 AND t.result LIKE 'Started in the background%' AND t.result NOT LIKE '%[Finished later:%'
+               ORDER BY t.id DESC LIMIT 1)",
+            params![thread, tool, format!("\n[Finished later: {outcome}]")],
+        )?;
+        Ok(())
+    }
+
     /// 整理进长期记忆整理到了哪条消息，没整理过是 0。
     pub fn digested(&self, thread: i64) -> Result<i64> {
         Ok(rusqlite::OptionalExtension::optional(self.0.query_row("SELECT upto FROM digest WHERE thread_id = ?1", [thread], |r| r.get(0)))?.unwrap_or(0))

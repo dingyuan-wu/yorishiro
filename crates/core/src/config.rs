@@ -224,6 +224,12 @@ impl Config {
     }
 
     /// 配了单独的办事模型、而且它不是当前的主模型时，返回指向它的配置。
+    /// 当前模型关掉思考（它能开关的话）。后台的事、判断要不要做事、她主动开口都用不着推理，关了快很多
+    pub fn quick(&self) -> Config {
+        let switchable = self.models.iter().any(|m| m.thinking && m.model == self.model && m.base_url == self.base_url);
+        self.clone().with_thinking(switchable.then_some(false))
+    }
+
     /// 后台模型（配了且和主模型不是同一个时），没配退回办事模型。
     pub fn background(&self) -> Option<Config> {
         let mut cfg = self.clone();

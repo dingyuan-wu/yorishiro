@@ -115,26 +115,31 @@ pub struct Extras<'a> {
     pub life: &'a str,
 }
 
-/// 最近几条回复里用工具做过的事，给下一轮参考。工具的结果本身不进历史，
-/// 没有这个的话，用户说一句「继续」她就不知道自己刚才查到了什么、做到了哪。
-fn work_log(window: &[&Message]) -> String {
-    const REPLIES: usize = 3;
-    const MAX: usize = 2400;
-    let cut = |s: &str, n: usize| -> String {
-        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s }
-    };
-    let mut recent: Vec<&&Message> = window.iter().rev().filter(|m| !m.tools.is_empty()).take(REPLIES).collect();
-    recent.reverse();
-    let mut out = String::new();
-    for call in recent.iter().flat_map(|m| &m.tools) {
-        let line = format!("- {} {} → {}: {}\n", call.name, cut(&call.args, 160), call.status, cut(&call.result, 200));
-        if out.len() + line.len() > MAX {
-            break;
-        }
-        out.push_str(&line);
+/// 最近几条用过工具的回复，历史里带上真实的调用和结果（接口原生的格式，不是文字描述）。
+/// 这样她分得清自己真做过什么、只是嘴上说过什么：只留她说的话的话，「调了画图」和旁白里的「点了发送」看起来是一回事
+const TOOL_REPLIES: usize = 4;
+/// 历史里每个工具结果最多带这么多字
+const TOOL_RESULT_CHARS: usize = 400;
+
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() }
+}
+
+/// 一条回复在历史里的样子：用过工具的，先是这些调用和结果，再是她说的话
+fn with_tools(m: &Message, c: ChatMessage) -> Vec<ChatMessage> {
+    let mut asked = ChatMessage::new("assistant", "");
+    asked.tool_calls = m.tools.iter().enumerate().map(|(i, t)| ToolCall { id: format!("h{}_{i}", m.id), name: t.name.clone(), arguments: t.args.clone() }).collect();
+    let mut out = vec![asked];
+    out.extend(m.tools.iter().enumerate().map(|(i, t)| {
+        let result = cut(&t.result, TOOL_RESULT_CHARS);
+        let mut r = ChatMessage::new("tool", if t.status == "ok" { result } else { format!("[{}] {result}", t.status) });
+        r.tool_call_id = Some(format!("h{}_{i}", m.id));
+        r
+    }));
+    if !c.content.trim().is_empty() {
+        out.push(c);
     }
-    out.trim_end().to_string()
+    out
 }
 
 /// 给模型的回复和这一轮的工具来回留的余量
@@ -159,7 +164,9 @@ pub fn live(history: &[Message], upto: i64) -> &[Message] {
 pub fn window_start(history: &[Message], budget: usize) -> usize {
     let (mut used, mut start) = (0, history.len());
     for (i, m) in history.iter().enumerate().rev().filter(|(_, m)| m.in_context) {
-        let cost = estimate_tokens(&m.content);
+        // 用过工具的回复还带着调用和截短的结果（见 `with_tools`），按最多的算
+        let tools: usize = m.tools.iter().map(|t| estimate_tokens(&t.args) + estimate_tokens(&cut(&t.result, TOOL_RESULT_CHARS))).sum();
+        let cost = estimate_tokens(&m.content) + tools;
         if used > 0 && used + cost > budget {
             break;
         }
@@ -234,15 +241,15 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     // ponytail: 图片只发最近带图的那一条，更早的换成一句说明。本地模型每张图都要重新看一遍，很慢；
     // 要让她一直看得到旧图时，改成按张数或大小设上限
     let pictured = window.iter().rev().find(|m| m.in_context && !m.images.is_empty()).map(|m| m.id);
-    let shown: Vec<&Message> = window.iter().filter(|m| m.in_context).collect();
-    out.extend(window.iter().filter(|m| m.in_context).map(|m| {
+    let tooled: Vec<i64> = window.iter().rev().filter(|m| m.in_context && !m.tools.is_empty()).take(TOOL_REPLIES).map(|m| m.id).collect();
+    out.extend(window.iter().filter(|m| m.in_context).flat_map(|m| {
         let mut c = ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone());
         if Some(m.id) == pictured {
             c.images = m.images.clone();
         } else if !m.images.is_empty() {
             c.content.push_str(&format!("\n[The user attached {} image(s) here. They are no longer shown to you.]", m.images.len()));
         }
-        c
+        if tooled.contains(&m.id) { with_tools(m, c) } else { vec![c] }
     }));
 
     let mut note = vec![];
@@ -259,13 +266,6 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
              They are here only so you keep the sound of your own voice. Never quote them, never reuse their wording, \
              and never bring up what they are about unless the user does. Match only their length and tone.)",
             lines.join(" ")
-        ));
-    }
-    let log = work_log(&shown);
-    if !log.is_empty() {
-        note.push(format!(
-            "(What you did with your tools in your last few replies, oldest first, results cut short. \
-             Rely on this instead of doing the same work again; if you need a full result, call the tool again:\n{log})"
         ));
     }
     if !x.plan.is_empty() {
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn abilities_plan_and_recent_work_are_carried() {
+    fn abilities_plan_and_recent_tool_calls_are_carried() {
         use crate::db::ToolRecord;
         let call = |name: &str, result: &str| ToolRecord { name: name.into(), args: r#"{"path":"a.md"}"#.into(), result: result.into(), status: "ok".into(), image: None, confirmed: false };
         let mut h = vec![msg(1, "user", "读一下", true), msg(2, "assistant", "读了。", true), msg(3, "user", "继续", true)];
@@ -379,10 +379,14 @@ mod tests {
         let x = Extras { abilities: "(You cannot run commands.)", plan: "[x] 读\n[ ] 写", ..Default::default() };
         let out = assemble("p", &h, 10_000, &x);
         assert!(out[1].content.starts_with("(You cannot run commands.)"), "能力说明跟在人设后面");
-        let note = &out.last().unwrap().content;
-        assert!(note.contains(r#"- read_file {"path":"a.md"} → ok: 长长"#) && note.contains("…\n- write_file") && note.contains("→ ok: Saved."));
-        assert!(note.contains("[x] 读\n[ ] 写"));
-        assert!(note.chars().count() < 1200, "结果只带开头");
+        // 用过工具的回复：先是真实的调用和结果（接口原生的格式），再是她说的话
+        let roles: Vec<&str> = out.iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["system", "system", "user", "assistant", "tool", "tool", "assistant", "user", "system"]);
+        assert_eq!(out[3].tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["read_file", "write_file"]);
+        assert_eq!(out[4].tool_call_id.as_deref(), Some(out[3].tool_calls[0].id.as_str()));
+        assert!(out[4].content.starts_with("长长") && out[4].content.chars().count() <= 401, "结果只带开头");
+        assert_eq!(out[6].content, "读了。");
+        assert!(out.last().unwrap().content.contains("[x] 读\n[ ] 写"));
         // 没用过工具、没有清单：末尾什么都不加
         assert_eq!(assemble("p", &h[2..], 10_000, &Extras::default()).len(), 2);
     }

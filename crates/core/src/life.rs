@@ -233,6 +233,8 @@ the same day must not fit any other character. Leave out the names, places, plot
 Do not fall back on a generic day (reading a book, cooking noodles, tidying up, watering plants, a walk, waiting for the user at home) unless it is truly hers, and then make it specific to her. \
 Do not repeat what she did on her last few days. Concrete, small and plausible things, not dramatic events. The user can appear in at most one line; this is her day, not a day spent waiting.\n\
 Nothing in her day is done for the user or reaches the user: no tasks for them, no downloads, files, pictures or research for them, no messages sent to them. \
+Her life also stays away from the things the app really does for the user: no computer or phone screens, no drawing, painting, photographing or editing pictures, no sending, saving or uploading. \
+If those were part of her pretend life, she would start believing she is drawing or sending something for him when nothing is happening. \
 Those only happen through her tools in the chat; writing them here would make her claim things that never happened. Unfinished tasks in \"on her mind\" stay unfinished.\n\
 Output one JSON object and nothing else:\n{{\"day\": \"3 to 5 lines, one per part of the day, like `上午：…`, in Chinese, then always a last line `惦记着：…` about what she is thinking about today\", \
 \"mood\": \"her mood this morning after a night's sleep, one short English sentence\"}}",

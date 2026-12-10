@@ -383,7 +383,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
         <h2 className="h">TOOLS</h2>
         <p>角色办事时用哪个模型、能碰哪些地方。</p>
       </header>
-      <Row title="办事模型" note="指定后，每轮对话先由它决定要不要调工具，再由主模型用角色的口吻转述。对话内容每轮都会发给它">
+      <Row title="办事模型" note="真正调用工具、把事办掉的模型。要不要做事由主模型在本机判断，它只拿到一段任务说明，看不到对话。不指定就用后台模型，再没有就用主模型">
         <select className="model-pick" value={cfg.agent.model} aria-label="办事模型" onChange={(e) => save({ agent_model: e.target.value })}>
           <option value="">跟随主模型</option>
           {cfg.models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}

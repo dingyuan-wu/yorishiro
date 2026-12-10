@@ -63,10 +63,8 @@ impl Spawn for Deferred<'_> {
     }
 }
 
-/// 主模型关掉思考（它能开关的话）。后台的事、她主动开口都用不着推理，关了快很多
 fn quick(cfg: &Config) -> Config {
-    let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
-    cfg.clone().with_thinking(switchable.then_some(false))
+    cfg.quick()
 }
 
 /// 后台的事依次试哪些模型：配了后台模型（或办事模型）先用它，不通、被拒了退回主模型。
@@ -600,8 +598,24 @@ impl Engine {
             }
         };
         let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
-        // 这一句只是转述，不给工具
-        self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, None, None).await?;
+        // 当初那条「已在后台开始」的记录补上结局，历史里才不会一直像是还在做
+        let tool = if matches!(job, Job::Image { .. }) { "generate_image" } else { "delegate" };
+        let outcome = match &result {
+            Ok(_) => "done".to_string(),
+            Err(e) => format!("failed: {}", e.chars().take(200).collect::<String>()),
+        };
+        if let Ok(db) = self.db.lock() {
+            let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, &outcome));
+        }
+        // 画图失败时，结果回到编排者手里：它可以换个写法再画一次（比如被审核拒了就画得含蓄些）。
+        // 最近已经失败过一次的就不再给机会，免得一直重试下去。别的情况只是转述，不给工具
+        let retry = matches!(job, Job::Image { .. }) && result.is_err() && {
+            let db = self.db.lock().map_err(err)?;
+            let history = db.history(db.main_thread(slug).map_err(err)?).map_err(err)?;
+            !history.iter().rev().take(8).flat_map(|m| &m.tools).any(|t| t.name == "generate_image" && t.status == "error")
+        };
+        let tools: Option<&'static [&'static str]> = if retry { Some(&["generate_image"]) } else { None };
+        self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, tools, None).await?;
         result.map(drop)
     }
 
