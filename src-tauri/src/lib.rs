@@ -248,8 +248,9 @@ fn open_library_item(app: State<App>, role: String, target: String) -> Result<()
     if !target.starts_with("http") && !Path::new(&target).exists() {
         return Err("这个文件已经不在原来的位置了".into());
     }
-    // 网页和常见的文档、图片直接打开；别的（.command、.terminal、.app 这类点开就会执行的）只在访达里选中，由用户自己决定
-    const OPEN: [&str; 23] = ["md", "markdown", "txt", "html", "htm", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "svg", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
+    // 网页和常见的文档、图片直接打开；别的只在访达里选中，由用户自己决定：.command、.terminal 点开就会执行，
+    // 她存的 .html、.svg 会交给浏览器跑里面的脚本（内容可能是网页让她写的）
+    const OPEN: [&str; 20] = ["md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
     let ext = Path::new(&target).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut cmd = std::process::Command::new("open");
     if !target.starts_with("http") && !OPEN.contains(&ext.as_str()) {

@@ -12,30 +12,38 @@ pub(super) fn shell_in_trusted(cfg: &Config, command: &str) -> bool {
     rest.trim_start().starts_with("&&") && Path::new(&expand(dir)).is_dir() && trusted(cfg, dir)
 }
 
-/// 沙箱的规则：别的都照常，只是不能联网，写文件只能写在完全放手的目录、临时目录和缓存目录里。
-/// 读不限制：读到的东西出不去（不能联网），跑过之后这一轮再联网也要问（`read_local`）
-pub(super) fn sandbox_profile(cfg: &Config) -> String {
+/// 沙箱的规则：不能联网；不能借别的进程做事：打开应用和网址（`open` 走 LaunchServices）、给别的应用发 Apple 事件、
+/// 改偏好设置（`defaults write` 经 cfprefsd 写，不受写文件规则管）都会被替它在沙箱外完成。
+/// 写文件：`trusted` 为真时可以写完全放手的目录、临时目录和缓存目录；为假（只读命令）时只能写临时目录。
+/// 读不限制：读到的东西出不去，跑过之后这一轮再联网也要问（`read_local`）
+pub(super) fn sandbox_profile(cfg: &Config, trusted: bool) -> String {
     let home = dirs::home_dir().unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = cfg.agent.trusted_dirs.iter().filter_map(|d| expand(d).canonicalize().ok()).collect();
-    // 编译、装依赖要写缓存和临时文件，不然几乎什么都跑不了
-    dirs.extend([std::env::temp_dir(), PathBuf::from("/private/tmp"), home.join("Library/Caches"), home.join(".cache")].into_iter().filter_map(|d| d.canonicalize().ok()));
+    let mut dirs: Vec<PathBuf> = vec![std::env::temp_dir(), PathBuf::from("/private/tmp")];
+    if trusted {
+        dirs.extend(cfg.agent.trusted_dirs.iter().map(|d| expand(d)));
+        // 编译、装依赖要写缓存，不然几乎什么都跑不了
+        dirs.extend([home.join("Library/Caches"), home.join(".cache")]);
+    }
     // SBPL 的字符串里只有反斜杠和双引号要转义
     let quote = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
-    let allowed: Vec<String> = dirs.iter().map(|d| format!("(subpath {})", quote(d))).collect();
+    let allowed: Vec<String> = dirs.iter().filter_map(|d| d.canonicalize().ok()).map(|d| format!("(subpath {})", quote(&d))).collect();
     format!(
-        "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* {} (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))",
+        "(version 1)(allow default)(deny network*)(deny lsopen)(deny appleevent-send)(deny user-preference-write)\
+         (deny file-write*)(allow file-write* {} (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))",
         allowed.join(" ")
     )
 }
 
 /// 沙箱里出错时附在结果后面的说明：让模型知道是沙箱拦的，需要的话换成要确认的跑法
-const SANDBOX_NOTE: &str = "\n[This ran in the trusted-folder sandbox: no network, and it can write only inside the trusted folders and temp/cache folders. \
+const SANDBOX_NOTE: &str = "\n[This ran in the trusted-folder sandbox: no network, no opening apps or URLs, and it can write only inside the trusted folders and temp/cache folders. \
 If it failed because of that (\"Operation not permitted\", a network or DNS error), call run_shell again with outside_sandbox set to true; the user will be asked first.]";
 
-pub(super) async fn run_shell_sandboxed(cfg: &Config, command: &str) -> Result<String, String> {
-    let profile = sandbox_profile(cfg);
+/// 在沙箱里跑。`trusted` 见 `sandbox_profile`：完全放手目录里的命令为真，不用问的只读命令为假。
+/// 只读命令也进沙箱：参数和路径的检查只是第一道，万一漏了（git 的 `--output`、仓库配置里的 filter），也写不了、发不出去
+pub(super) async fn run_shell_sandboxed(cfg: &Config, command: &str, trusted: bool) -> Result<String, String> {
+    let profile = sandbox_profile(cfg, trusted);
     let out = run(tokio::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &profile, "/bin/zsh", "-c", command])).await?;
-    Ok(if out.starts_with("exit code: 0") { out } else { format!("{out}{SANDBOX_NOTE}") })
+    Ok(if !trusted || out.starts_with("exit code: 0") { out } else { format!("{out}{SANDBOX_NOTE}") })
 }
 
 pub(super) async fn run_shell(command: &str) -> Result<String, String> {
@@ -164,7 +172,7 @@ fn known_flags(cmd: &str) -> Option<(&'static str, &'static str, &'static [&'sta
         "uniq" => ("cdui", "fs", &[]),
         "cut" => ("sn", "dfcb", &["--delimiter", "--fields", "--characters", "--bytes"]),
         "basename" | "dirname" => ("a", "s", &[]),
-        "git" => ("pnsuqbzw", "U", &[
+        "git" => ("pnsuqbzw", "", &[
             "--oneline", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--graph", "--all", "--cached", "--staged", "--since", "--until",
             "--after", "--before", "--author", "--grep", "--format", "--pretty", "--max-count", "--short", "--porcelain", "--branch", "--decorate", "--abbrev-ref",
             "--show-toplevel", "--abbrev-commit", "--date", "--reverse", "--no-merges", "--merges", "--first-parent", "--follow", "--patch", "--unified",
@@ -196,11 +204,19 @@ fn flags_ok(cmd: &str, args: &[&str]) -> bool {
     }
     let mut value_next = false;
     for a in args {
-        if std::mem::take(&mut value_next) || !a.starts_with('-') || *a == "-" || *a == "--" {
+        // 带值参数的值不能像参数（git 的 `-U --output=x`：-U 的值可以省，--output 就被当成了参数）
+        if std::mem::take(&mut value_next) {
+            if a.starts_with('-') {
+                return false;
+            }
             continue;
         }
-        // head -20、git log -5
-        if matches!(cmd, "head" | "tail" | "git") && a[1..].chars().all(|c| c.is_ascii_digit()) {
+        if !a.starts_with('-') || *a == "-" || *a == "--" {
+            continue;
+        }
+        // head -20、git log -5、git diff -U5
+        let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+        if (matches!(cmd, "head" | "tail" | "git") && digits(&a[1..])) || (cmd == "git" && a.strip_prefix("-U").is_some_and(digits)) {
             continue;
         }
         if let Some(name) = a.strip_prefix("--") {
@@ -223,17 +239,35 @@ fn flags_ok(cmd: &str, args: &[&str]) -> bool {
     true
 }
 
-/// 这个仓库自己的配置里有没有会让只读的 git 也去执行程序的设置。解压来的、别人给的仓库可以带着这样的
-/// `.git/config`：diff 的 textconv、external，core 的 fsmonitor、pager 这类。有就当不是只读，去问。
-/// `.git` 是个文件（工作树、子模块）看不清楚时也去问；根本不是仓库的，git 什么也不会做
+/// 这个仓库自己的配置里有没有可能让只读的 git 也去执行程序的设置。解压来的、别人给的仓库可以带着这样的配置：
+/// filter 的 clean、diff 驱动的 command 和 textconv、core.fsmonitor、gpg.program，还能 include 别的文件。
+/// 按白名单看：只认常见的几节，core 里再排除会执行程序的几项；别的节、`config.worktree`、
+/// `.git` 是个文件（工作树、子模块）、裸仓库，都当作会执行程序，去问。根本不是仓库的，git 什么也不会做
 fn runs_programs(dir: &Path) -> bool {
+    const SECTIONS: &[&str] = &["core", "remote", "branch", "user", "init", "color", "advice", "gc", "pack", "fetch", "pull", "push", "http", "submodule", "lfs"];
+    const CORE_RUNS: &[&str] = &["fsmonitor", "pager", "sshcommand", "hookspath", "editor", "askpass", "gitproxy", "attributesfile"];
     let Ok(start) = dir.canonicalize() else { return true };
-    let Some(git) = start.ancestors().map(|d| d.join(".git")).find(|g| g.exists()) else { return false };
-    if !git.is_dir() {
+    // 裸仓库：目录本身有 HEAD、objects、config，git 会把它当仓库
+    let bare = |d: &Path| d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("config").is_file();
+    let Some(git) = start.ancestors().find_map(|d| if d.join(".git").exists() { Some(d.join(".git")) } else if bare(d) { Some(d.to_path_buf()) } else { None }) else {
+        return false;
+    };
+    if !git.is_dir() || git.join("config.worktree").exists() || git.file_name().is_some_and(|n| n != ".git") {
         return true;
     }
     let config = std::fs::read_to_string(git.join("config")).unwrap_or_default().to_lowercase();
-    ["textconv", "fsmonitor", "external", "pager", "sshcommand", "hookspath", "editor", "askpass"].iter().any(|k| config.contains(k))
+    let mut section = String::new();
+    for line in config.lines().map(str::trim) {
+        if let Some(head) = line.strip_prefix('[') {
+            section = head.split([']', ' ', '"', '.']).next().unwrap_or_default().to_string();
+            if !SECTIONS.contains(&section.as_str()) {
+                return true;
+            }
+        } else if section == "core" && CORE_RUNS.iter().any(|k| line.starts_with(k)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 这条命令是不是只读、而且只碰可以直接读的地方。是的话不用问用户。拿不准的一律去问。
@@ -265,8 +299,12 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
         let next = ops.get(i).copied();
         let at = |cwd: &Path, v: &str| if v.starts_with(['/', '~']) { expand(v) } else { cwd.join(v) };
         if cmd == "cd" {
-            // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑
+            // 后面必须是 &&：cd 没成功的话后面的命令不会在原来的目录里跑。前面也只能是开头或 &&：
+            // `ls || cd 别处 && cat x` 里 ls 成功时 cd 根本不跑，cat 读的还是原来的目录
             let [(dir, false)] = args else { return false };
+            if i > 0 && (ops[i - 1] != "&&" || ops[..i].contains(&"||")) {
+                return false;
+            }
             match inside(&at(&cwd, dir)) {
                 Ok(dir) if dir.is_dir() && !piped_in && next == Some("&&") => cwd = dir,
                 _ => return false,
@@ -297,7 +335,9 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
         // 每个指到真实文件的参数都得在允许的目录里
         let mut paths = 0;
         for &(arg, glob) in args {
-            let (flag, value) = match arg.split_once('=') {
+            // 只有参数（--include=*.md）的值在 = 后面；别的词里的 = 就是名字的一部分，
+            // 按 = 拆开会让 `/tmp/a=b/../../etc/hosts` 只检查后半截
+            let (flag, value) = match arg.split_once('=').filter(|_| arg.starts_with('-')) {
                 Some((_, v)) => (false, v),
                 None => (arg.starts_with('-'), arg),
             };
@@ -308,7 +348,23 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
                 }
                 continue;
             }
+            // --include=*.md 这种参数里的通配符是文件名的样式，不是要读的路径
+            if glob && arg.starts_with('-') {
+                continue;
+            }
             let wild = if glob { value.find(['*', '?', '[']) } else { None };
+            // 通配符只检查它前面那一层目录，展开出来的名字不经过检查：`~/.aw[s]`、`~/Librar[y]` 就进去了。
+            // 所以带通配符的路径里不许有点开头的一段，也不许直接在家目录下展开
+            if wild.is_some() {
+                let dotted = value.split('/').any(|c| c.starts_with('.') && c != ".");
+                let parent = match value[..wild.unwrap_or(0)].rfind('/') {
+                    Some(slash) => at(&cwd, &value[..=slash]),
+                    None => cwd.clone(),
+                };
+                if dotted || parent.canonicalize().is_ok_and(|p| p == home) {
+                    return false;
+                }
+            }
             let target = match wild {
                 // 通配符展开出来的东西都在它前面那一层目录底下，只要中间没有 ..
                 Some(_) if value.contains("..") => return false,

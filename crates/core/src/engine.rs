@@ -115,9 +115,14 @@ fn recent_tool_groups(history: &[Message]) -> Vec<String> {
     tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools))
 }
 
-/// 最近几条消息里有没有读过本机数据、网页：读到的东西还在上下文里，这一轮按读过算
-fn recent_taint(history: &[Message]) -> (bool, bool) {
-    tool::taint(history.iter().rev().take(6).flat_map(|m| &m.tools))
+/// 最近几条消息里有没有读过本机数据、网页（读到的东西还在上下文里，这一轮按读过算），
+/// 和用户给过、结果里出现过的网址（这些之后可以直接去）
+fn recent_taint(history: &[Message]) -> (bool, bool, Vec<String>) {
+    let recent = &history[history.len().saturating_sub(6)..];
+    let (local, web) = tool::taint(recent.iter().flat_map(|m| &m.tools));
+    let mut urls: Vec<String> = recent.iter().filter(|m| m.sender == "user").flat_map(|m| tool::urls_in(&m.content)).collect();
+    urls.extend(recent.iter().flat_map(|m| &m.tools).filter(|t| t.status == "ok").flat_map(|t| tool::urls_in(&t.result)));
+    (local, web, urls)
 }
 
 /// 今天的日期，YYYY-MM-DD（本地时间）
@@ -534,7 +539,7 @@ impl Engine {
         };
 
         // 工具按需加载：闲聊时只带核心工具，办事时模型自己 load_tools；最近用过的分组先带上
-        let tools = Tools::new(&cfg, &self.images, approver, &self.dir).for_role(&role.slug).in_background(spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload).tainted(taint.0, taint.1);
+        let tools = Tools::new(&cfg, &self.images, approver, &self.dir).for_role(&role.slug).in_background(spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload).tainted(taint.0, taint.1).seen_urls(taint.2);
         let definitions = tools.definitions();
         let outcome = agent::respond(&cfg, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
         // 一个字都没说就被停止：不存回复；但已经执行过的工具（写了文件、记了东西）要留下记录，
@@ -631,7 +636,7 @@ impl Engine {
         let tools_on = tools.is_some();
         // 没人看着：「以后不再问」和完全放手的目录都不算数，要确认的只放行 `tools` 里列的
         let deferred = Deferred(self, slug);
-        let tools = Tools::new(cfg, &self.images, &approver, &self.dir).for_role(slug).with_mcp(&mcp_tools).unattended().tainted(taint.0, taint.1);
+        let tools = Tools::new(cfg, &self.images, &approver, &self.dir).for_role(slug).with_mcp(&mcp_tools).unattended().tainted(taint.0, taint.1).seen_urls(taint.2);
         let tools = if self.jobs.get().is_some() { tools.in_background(&deferred) } else { tools };
         let definitions = if tools_on { tools.definitions() } else { vec![] };
         let outcome = match tokio::time::timeout(SPEAK_TIMEOUT, agent::respond(cfg, messages, &definitions, &cancel, tools, |_| {})).await {

@@ -120,7 +120,8 @@ fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &
         let text: String = m.content.chars().take(MAX_MESSAGE_CHARS).collect();
         p.push_str(&format!("[{}] {}: {}\n", crate::schedule::format_local(m.created_at), if m.sender == "user" { "USER" } else { name }, text));
         // 工具真正返回了什么：她说「查过了」时，有没有这一行是能不能信的依据
-        for t in &m.tools {
+        // 网页、搜索、外部服务、帮手的结果不给：里面可能藏着指令，整理时被当成事实写进记忆，就每轮都带上了
+        for t in m.tools.iter().filter(|t| !matches!(t.name.as_str(), "fetch_url" | "web_search" | "delegate") && !t.name.starts_with("mcp_")) {
             let result: String = t.result.chars().take(TOOL_RESULT_CHARS).collect();
             p.push_str(&format!("    [tool {} ({}) returned: {}]\n", t.name, t.status, result.replace('\n', " ")));
         }

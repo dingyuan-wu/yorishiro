@@ -13,19 +13,26 @@ fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
-            // 100.64.0.0/10 是运营商级的内网
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || (a == 100 && b & 0xc0 == 64)
+            // 100.64.0.0/10 运营商级内网；0.0.0.0/8；198.18.0.0/15 测试网段（Clash、Surge 的 fake-ip 用它，代理再替你连到内网）；240.0.0.0/4 保留
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast() || a == 0 || (a == 100 && b & 0xc0 == 64) || (a == 198 && b & 0xfe == 18) || a >= 240
         }
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
-            // fc00::/7 唯一本地，fe80::/10 链路本地；::ffff:10.0.0.1 这种按里面的 IPv4 算
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 || v6.to_ipv4_mapped().is_some_and(|v4| private(IpAddr::V4(v4)))
+            // fc00::/7 唯一本地，fe80::/10 链路本地，64:ff9b::/96 是 NAT64 转出来的 IPv4；::ffff:10.0.0.1 这种按里面的 IPv4 算
+            let nat64 = v6.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+            let embedded = |v6: std::net::Ipv6Addr| {
+                let o = v6.octets();
+                std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])
+            };
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| private(IpAddr::V4(v4))) || (nat64 && private(IpAddr::V4(embedded(v6))))
         }
     }
 }
 
-/// 网址指到的是不是外面的服务器：先解析出地址，有一个是本机或内网的就不去
-async fn check_public(url: &reqwest::Url) -> Result<(), String> {
+/// 网址指到的是不是外面的服务器：先解析出地址，有一个是本机或内网的就不去。返回检查过的地址，
+/// 连接时就用它，不让 reqwest 再解析一次（不然第二次解析可以换成 127.0.0.1，即 DNS 重绑定）
+async fn check_public(url: &reqwest::Url) -> Result<std::net::SocketAddr, String> {
     let port = url.port_or_known_default().unwrap_or(80);
     let host = url.host_str().ok_or_else(|| format!("`{url}` has no host."))?;
     // IPv6 的地址在网址里带着方括号
@@ -33,10 +40,10 @@ async fn check_public(url: &reqwest::Url) -> Result<(), String> {
         Ok(ip) => vec![ip],
         Err(_) => tokio::net::lookup_host((host, port)).await.map_err(|e| format!("could not resolve `{host}`: {e}"))?.map(|a| a.ip()).collect(),
     };
-    if addrs.is_empty() || addrs.into_iter().any(private) {
+    if addrs.is_empty() || addrs.iter().any(|ip| private(*ip)) {
         return Err(format!("`{url}` points to this Mac or the local network, which fetch_url does not reach."));
     }
-    Ok(())
+    Ok(std::net::SocketAddr::new(addrs[0], port))
 }
 
 /// 最多跟几次跳转。每一跳都重新检查地址，免得外面的网页跳回本机
@@ -47,11 +54,16 @@ pub(crate) async fn fetch_url(url: &str) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("`{url}` is not an http or https URL."));
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
     let mut at = reqwest::Url::parse(url).map_err(|e| format!("`{url}` is not a valid URL: {e}"))?;
     let mut hops = 0;
     let resp = loop {
-        check_public(&at).await?;
+        let addr = check_public(&at).await?;
+        // 连检查过的那个地址；不走代理（代理会自己再解析一次，fake-ip 的代理还会替你连到内网）
+        let mut client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).no_proxy();
+        if let Some(host) = at.host_str().filter(|h| h.parse::<IpAddr>().is_err() && !h.starts_with('[')) {
+            client = client.resolve(host, addr);
+        }
+        let client = client.build().map_err(|e| e.to_string())?;
         let resp = client.get(at.clone()).send().await.map_err(|e| format!("could not fetch `{url}`: {e}"))?;
         let next = resp.headers().get("location").and_then(|l| l.to_str().ok()).and_then(|l| at.join(l).ok());
         match next.filter(|_| resp.status().is_redirection()) {
@@ -169,7 +181,7 @@ mod private_tests {
 
     #[test]
     fn local_and_private_addresses_are_refused() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1"] {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "0.1.2.3", "198.18.0.5", "198.19.255.1", "240.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.1", "64:ff9b::7f00:1"] {
             assert!(private(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["93.184.216.34", "8.8.8.8", "2606:4700::1111"] {
