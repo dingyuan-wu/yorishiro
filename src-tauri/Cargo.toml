@@ -17,3 +17,4 @@ yorishiro-core = { path = "../crates/core" }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tauri-plugin-window-state = "2"

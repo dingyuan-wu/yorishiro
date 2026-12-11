@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_window_state::StateFlags;
 use yorishiro_core::agent;
 use yorishiro_core::background::{Job, Spawn};
 use yorishiro_core::config::{Config, Patch};
@@ -276,7 +277,7 @@ fn open_data_dir(app: State<App>, sub: Option<String>, role: Option<String>) -> 
     std::process::Command::new("open").arg(dir).spawn().map(drop).map_err(err)
 }
 
-/// 窗口的宽和高（逻辑像素），空格隔开
+/// 旧版只记主窗口宽高的文件（逻辑像素，空格隔开）。现在由 window-state 插件记，第一次启动时搬过去就删
 const WINDOW_FILE: &str = "window";
 
 /// 一个目录或文件占多少字节、里面有多少个文件。
@@ -655,14 +656,23 @@ pub fn run() {
             image_stop,
             generate_image
         ])
-        // 窗口大小记在数据目录的 window 文件里，下次打开照着来
+        // 主窗口的大小、位置、是否最大化由插件记住，下次打开照着来；多开的窗口大小不一，不记
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN)
+                .with_filter(|label| label == "main")
+                .build(),
+        )
         .setup(|app| {
-            let saved = std::fs::read_to_string(app.state::<App>().dir.join(WINDOW_FILE)).ok().and_then(|t| {
+            // 旧版的 window 文件只有宽高：有的话说明插件还没记过，先用它的大小，然后删掉
+            let old = app.state::<App>().dir.join(WINDOW_FILE);
+            let saved = std::fs::read_to_string(&old).ok().and_then(|t| {
                 let (w, h) = t.trim().split_once(' ')?;
                 Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?))
             });
             if let (Some((w, h)), Some(window)) = (saved, app.get_webview_window("main")) {
                 let _ = window.set_size(tauri::LogicalSize::new(w.max(640.0), h.max(420.0)));
+                let _ = std::fs::remove_file(&old);
             }
             // 记忆原来是所有角色共用的，现在每个角色一份：把旧文件分给现有的角色
             let home = &app.state::<App>().dir;
@@ -716,16 +726,6 @@ pub fn run() {
                 }
             });
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Resized(size) = event {
-                // 最小化时有的系统会报 0×0，不记
-                // 只记主窗口的；多开的窗口大小不一，不拿来当下次的默认
-                if size.width > 0 && size.height > 0 && window.label() == "main" {
-                    let logical = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
-                    let _ = std::fs::write(window.state::<App>().dir.join(WINDOW_FILE), format!("{} {}", logical.width, logical.height));
-                }
-            }
         })
         .build(tauri::generate_context!())
         .expect("启动失败")
