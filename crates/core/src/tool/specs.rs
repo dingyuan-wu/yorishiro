@@ -226,7 +226,7 @@ impl<A: Approver> Tools<'_, A> {
             risk: Risk::Read,
             timeout: short,
         });
-        let w = image::prompt_words(&self.cfg.image.model);
+        let w = image::prompt_words(self.cfg.image.active_model());
         out.push(Spec {
             name: "generate_image",
             description: "Draw a picture. The user sees your prompt first and may edit or cancel. Call it whenever they ask for a picture of anything, including you or the moment you share; saying it is drawn without calling it produces nothing. Drawn in the background; you are told when it is done.",

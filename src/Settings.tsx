@@ -478,6 +478,7 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
   const [error, setError] = useState<string>();
   const [showKey, setShowKey] = useState(false);
   const cloud = API_IMAGE_MODELS.find((m) => m[0] === cfg.image.model);
+  const local = IMAGE_MODELS.find((m) => m[0] === cfg.image.local_model);
 
   // 只在这一页开着的时候轮询状态
   useEffect(() => {
@@ -527,11 +528,11 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
         note={
           cloud
             ? `${cloud[2]}。走 APIMart 云端${hasKey ? "" : "，但下面还没填 APIMART KEY，现在画不了"}`
-            : `${IMAGE_MODELS.find((m) => m[0] === cfg.image.model)?.[2] ?? ""}。走本机服务，一次只加载一个，换了之后下一张图会先卸载旧的再加载`
+            : "走本机服务，用下面「本机服务」里选的模型"
         }
       >
         <select className="model-pick" value={cfg.image.model} aria-label="默认生图模型" onChange={(e) => save({ image_model: e.target.value })}>
-          <optgroup label="本机">{IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
+          <option value="local">本机 · {local?.[1] ?? cfg.image.local_model}</option>
           <optgroup label="云端 · APIMart">{API_IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
         </select>
       </Row>
@@ -556,6 +557,11 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
         <button className="btn ink" disabled={acting || external || status?.state === "starting"} onClick={toggle}>
           {running ? "停止" : "启动"}
         </button>
+      </Row>
+      <Row title="模型" note={`${local?.[2] ?? ""}。一次只加载一个，换了之后下一张图会先卸载旧的再加载`}>
+        <select className="model-pick" value={cfg.image.local_model} aria-label="本机生图模型" onChange={(e) => save({ image_local_model: e.target.value })}>
+          {IMAGE_MODELS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
       </Row>
       <Row title="需要时自动启动" note="用本机模型画图时，服务没在跑就先拉起">
         <Switch on={cfg.image.autostart} label="需要时自动启动" onChange={(on) => save({ image_autostart: on })} />

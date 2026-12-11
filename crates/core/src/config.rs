@@ -63,8 +63,8 @@ models:
 #   command: [/opt/homebrew/bin/uv, run, --project, <仓库>/mflux-server, <仓库>/mflux-server/server.py, --port, "8188"]
 #   autostart: true   # 生图时服务没在跑就自动拉起；command 为空则只连接已有服务（如 launchd 托管的）
 #   size: 1024x1024        # 默认规格：1024x1024 / 832x1216 / 768x1344 / 1216x832 / 1344x768，画图卡片上可以临时换
-#   model: z-image-turbo   # 本地：z-image-turbo / flux3-klein / qwen-image-edit，后两个能用参考图，服务一次只放一个模型
-#                          # 云端（APIMart）：gemini-nano-banana-2.1-ext / gpt-image-2-ext / seedream-5-5，都能用参考图
+#   model: local           # 画图走哪条路：local 走本机服务；或云端（APIMart）模型 gemini-nano-banana-2.1-ext / gpt-image-2-ext / seedream-5-5，都能用参考图
+#   local_model: z-image-turbo   # 本机服务用的模型：z-image-turbo / flux3-klein / qwen-image-edit，后两个能用参考图，服务一次只放一个模型
 #   resolution: 2K         # 云端模型的清晰度：1K / 2K / 4K
 #   api_key: sk-...        # 云端模型的 APIMart Key
 #   api_url: https://api.apimart.ai/v1
@@ -192,6 +192,11 @@ impl Config {
         }
         let name = self.default_model.clone();
         self.select(&name);
+        // 旧配置的 image.model 直接写本机模型名，挪到 local_model
+        let img = &mut self.image;
+        if img.model != crate::image::LOCAL && !crate::image::is_api(&img.model) {
+            img.local_model = std::mem::replace(&mut img.model, crate::image::LOCAL.into());
+        }
         self
     }
 
@@ -334,6 +339,7 @@ pub struct Patch {
     pub image_url: Option<String>,
     pub image_autostart: Option<bool>,
     pub image_model: Option<String>,
+    pub image_local_model: Option<String>,
     pub image_size: Option<String>,
     pub image_resolution: Option<String>,
     pub image_api_key: Option<String>,
@@ -411,9 +417,14 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if patch.image_resolution.as_deref().is_some_and(|r| !crate::image::RESOLUTIONS.contains(&r)) {
         return Err(Error::Msg("不是可选的清晰度".into()));
     }
-    let nested: [(&str, &str, Option<toml::Value>); 12] = [
+    if patch.image_model.as_deref().is_some_and(|m| m != crate::image::LOCAL && !crate::image::is_api(m)) {
+        return Err(Error::Msg("不是可选的生图模型".into()));
+    }
+    let nested: [(&str, &str, Option<toml::Value>); 13] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
-        ("image", "model", patch.image_model.clone().map(Into::into)),
+        // 这两项总按迁移后的值写回，免得文件里旧格式的 model 又把 local_model 盖掉
+        ("image", "model", Some(patch.image_model.clone().unwrap_or(current.image.model.clone()).into())),
+        ("image", "local_model", Some(patch.image_local_model.clone().unwrap_or(current.image.local_model.clone()).into())),
         ("image", "size", patch.image_size.clone().map(Into::into)),
         ("image", "resolution", patch.image_resolution.clone().map(Into::into)),
         ("image", "api_key", patch.image_api_key.clone().map(|k| k.trim().to_string().into())),
@@ -465,6 +476,22 @@ mod tests {
         // 顶层的键没有掉进 [[models]] 里
         let raw: toml::Table = serde_saphyr::from_str(TEMPLATE).unwrap();
         assert!(raw.contains_key("history_budget") && raw["models"][0].as_table().unwrap().len() == 4);
+    }
+
+    #[test]
+    fn legacy_local_image_model_moves_to_local_model() {
+        let d = dir("img-legacy", "models:\n  - name: a\n    base_url: http://a/v1\n    model: a\nimage:\n  model: flux3-klein\n");
+        let c = load(&d).unwrap();
+        assert_eq!((c.image.model.as_str(), c.image.active_model()), (crate::image::LOCAL, "flux3-klein"));
+        // 只改本机模型，文件里旧的 model 不能再把它盖回去
+        let c = save(&d, &Patch { image_local_model: Some("qwen-image-edit".into()), ..Default::default() }).unwrap();
+        assert_eq!((c.image.model.as_str(), c.image.local_model.as_str()), (crate::image::LOCAL, "qwen-image-edit"));
+        // 切到云端再切回本机，本机模型还在
+        let c = save(&d, &Patch { image_model: Some("seedream-5-5".into()), ..Default::default() }).unwrap();
+        assert_eq!(c.image.active_model(), "seedream-5-5");
+        let c = save(&d, &Patch { image_model: Some(crate::image::LOCAL.into()), ..Default::default() }).unwrap();
+        assert_eq!(c.image.active_model(), "qwen-image-edit");
+        assert!(save(&d, &Patch { image_model: Some("flux3-klein".into()), ..Default::default() }).is_err());
     }
 
     #[test]

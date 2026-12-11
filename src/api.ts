@@ -119,7 +119,7 @@ export interface Config {
   suggest: boolean;
   /** 隔一阵没说话时角色自己开口 */
   greet: boolean;
-  image: { url: string; command: string[]; autostart: boolean; model: string; size: string; resolution: string; api_key: string; api_url: string };
+  image: { url: string; command: string[]; autostart: boolean; model: string; local_model: string; size: string; resolution: string; api_key: string; api_url: string };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
     model: string;
@@ -149,6 +149,7 @@ export interface ConfigPatch {
   image_url?: string;
   image_autostart?: boolean;
   image_model?: string;
+  image_local_model?: string;
   image_size?: string;
   image_resolution?: string;
   image_api_key?: string;

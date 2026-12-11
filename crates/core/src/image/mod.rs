@@ -26,8 +26,10 @@ pub struct ImageConfig {
     pub command: Vec<String>,
     /// 生图时服务没在跑，是否自动拉起
     pub autostart: bool,
-    /// 用哪个模型，名字见 mflux-server 的 MODELS。服务一次只放一个，换了它会先卸载再加载
+    /// 画图走哪条路：[`LOCAL`] 走本机服务（用 `local_model`），否则是 [`API_MODELS`] 里的云端模型名
     pub model: String,
+    /// 本机服务用哪个模型，名字见 mflux-server 的 MODELS。服务一次只放一个，换了它会先卸载再加载
+    pub local_model: String,
     /// 默认规格 `WxH`，取 [`SIZES`] 里的一个。画图卡片上可以临时换
     pub size: String,
     /// 云端模型的默认清晰度，取 [`RESOLUTIONS`] 里的一个。本地模型不看它
@@ -58,6 +60,16 @@ pub const API_MODELS: [(&str, &str); 3] =
 /// 是不是可选的规格之一
 pub fn known_size(size: &str) -> bool {
     SIZES.iter().any(|(s, ..)| *s == size)
+}
+
+/// `model` 取这个值表示走本机服务
+pub const LOCAL: &str = "local";
+
+impl ImageConfig {
+    /// 实际画图用的模型名：走本机时是 `local_model`，否则就是云端模型名
+    pub fn active_model(&self) -> &str {
+        if is_api(&self.model) { &self.model } else { &self.local_model }
+    }
 }
 
 /// 这个模型走云端接口
@@ -104,7 +116,8 @@ impl Default for ImageConfig {
                 "8188".into(),
             ],
             autostart: true,
-            model: "z-image-turbo".into(),
+            model: LOCAL.into(),
+            local_model: "z-image-turbo".into(),
             size: SIZES[0].0.into(),
             resolution: "2K".into(),
             api_key: String::new(),
@@ -364,7 +377,7 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/')))
         .timeout(Duration::from_secs(600))
-        .json(&request_body(&cfg.model, req))
+        .json(&request_body(cfg.active_model(), req))
         .send()
         .await?;
     let status = resp.status();

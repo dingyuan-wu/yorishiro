@@ -21,7 +21,7 @@ impl<A: Approver> Tools<'_, A> {
             "generate_image" => {
                 // 字数不对就让模型重写，不拿去打扰用户
                 let words = s("prompt").split_whitespace().count();
-                let w = image::prompt_words(&self.cfg.image.model);
+                let w = image::prompt_words(self.cfg.image.active_model());
                 if !(w.min..=w.max).contains(&words) {
                     return Err(format!(
                         "the prompt has {words} words; rewrite it in English with about {}–{} words ({} at least, {} at most), and prompt_zh to match.",
@@ -42,8 +42,8 @@ impl<A: Approver> Tools<'_, A> {
                     if args["with_me"].as_bool().unwrap_or(false) && sent == 0 {
                         said.push(if own == 0 { "这个角色还没有放参考图".into() } else { format!("她的 {own} 张") });
                     }
-                    if !image::takes_refs(&self.cfg.image.model) {
-                        said.push(format!("当前模型 {} 用不了参考图，会被忽略", self.cfg.image.model));
+                    if !image::takes_refs(self.cfg.image.active_model()) {
+                        said.push(format!("当前模型 {} 用不了参考图，会被忽略", self.cfg.image.active_model()));
                     }
                     lines.push(line("参考图", said.join("；")));
                 }
