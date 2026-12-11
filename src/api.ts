@@ -70,6 +70,8 @@ export interface Message {
   thinking: string;
   /** 说这条回复的模型（配置里的名字），没记的为空 */
   model: string;
+  /** 这条回复背后编排者派了哪几步活、给了谁、结果如何，没有就是空串 */
+  steps: string;
 }
 
 /** 一个外部的工具服务（MCP）。url 和 command 二选一 */
@@ -170,6 +172,8 @@ export interface BackgroundJob {
   role: string;
   kind: "image" | "task";
   title: string;
+  /** 点开后看的全部参数：画图是提示词、尺寸、参考图等，一行一项 */
+  detail: string;
   state: "running" | "done" | "failed";
 }
 
@@ -188,15 +192,38 @@ export interface ContextUsage {
   messages: number;
 }
 
-/** 设置的数据页：数据目录里有什么、各占多少 */
+/** 设置的数据页第一层：数据目录里有什么、各占多少，和每个角色一张卡 */
 export interface DataOverview {
   dir: string;
   /** [名字, 字节数, 文件数] */
   parts: [string, number, number][];
   messages: number;
-  roles: number;
-  memories: { name: string; description: string; content: string }[];
+  /** summarized：其中已经整理过的（进了摘要和完整记录） */
+  roles: { slug: string; name: string; messages: number; summarized: number; memories: number; mood: string }[];
   skills: { name: string; description: string }[];
+}
+
+/** 完整记录里的一段。from、to 是 YYYY-MM-DD HH:MM */
+export interface ChronicleEntry {
+  id: string;
+  title: string;
+  from: string;
+  to: string;
+  content: string;
+}
+
+/** 数据页点进一个角色看到的 */
+export interface RoleData {
+  /** 带给模型的摘要 */
+  summary: string;
+  /** 整理过多少条消息 */
+  summarized: number;
+  /** 完整记录，新的在前 */
+  chronicle: ChronicleEntry[];
+  state: { mood: string; on_mind: string[]; dates: { date: string; what: string }[] };
+  /** 最近写过的一天：[日期, 内容] */
+  day: [string, string] | null;
+  memories: { name: string; description: string; content: string }[];
 }
 
 /** 资料库里的一项：对话里画的图、写的文件、看过的网页 */
@@ -253,9 +280,12 @@ export const api = {
   testConnection: (baseUrl: string, model: string, apiKey: string) =>
     invoke<void>("test_connection", { baseUrl, model, apiKey }),
   /** 在访达里打开数据目录，或它下面的一个子目录 */
-  openDataDir: (sub?: "memory" | "skills" | "images" | "roles") => invoke<void>("open_data_dir", { sub }),
-  /** role：记忆列的是哪个角色的 */
-  dataOverview: (role?: string) => invoke<DataOverview>("data_overview", { role }),
+  /** role 只对 memory 有用：直接打开这个角色的那一份 */
+  openDataDir: (sub?: "memory" | "skills" | "images" | "roles", role?: string) => invoke<void>("open_data_dir", { sub, role }),
+  dataOverview: () => invoke<DataOverview>("data_overview"),
+  roleData: (role: string) => invoke<RoleData>("role_data", { role }),
+  chronicleSave: (role: string, id: string, title: string, content: string) => invoke<void>("chronicle_save", { role, id, title, content }),
+  chronicleDelete: (role: string, id: string) => invoke<void>("chronicle_delete", { role, id }),
   /** 清空和这个角色的对话（消息、摘要、任务清单）；memory 为真时连她的长期记忆一起。返回删了几条消息 */
   resetRole: (role: string, memory: boolean) => invoke<number>("reset_role", { role, memory }),
 
@@ -301,6 +331,8 @@ export const api = {
   cancelSchedule: (id: number) => invoke<void>("cancel_schedule", { id }),
   /** 还没做完的任务清单，一行一步，以 [ ] 或 [x] 开头 */
   plan: (role: string) => invoke<string[]>("plan", { role }),
+  /** 关掉任务清单 */
+  clearPlan: (role: string) => invoke<void>("clear_plan", { role }),
   /** 后台任务开始和结束 */
   onBackground: (fn: (job: BackgroundJob) => void) => listen<BackgroundJob>("background", (e) => fn(e.payload)),
   /** 后台任务做完后她主动说的话 */

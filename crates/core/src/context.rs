@@ -33,11 +33,14 @@ pub struct ChatMessage {
     /// 随这条消息发给模型的图片（本机路径）。发请求时才读文件，见 `llm::wire`
     #[serde(skip)]
     pub images: Vec<String>,
+    /// 来自对话历史的，对应库里哪条消息。编排者按这个编号引用消息（见 `agent::decide`），不发给模型
+    #[serde(skip)]
+    pub id: Option<i64>,
 }
 
 impl ChatMessage {
     pub fn new(role: &'static str, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None, images: vec![] }
+        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None, images: vec![], id: None }
     }
 }
 
@@ -101,8 +104,10 @@ pub struct Extras<'a> {
     pub voice: &'a [&'a str],
     /// 长期记忆的索引：每个记忆文件一行。`None` 表示这一轮没有记忆功能（不提它）
     pub memory: Option<&'a str>,
-    /// 已经挤出窗口的那部分对话的摘要
+    /// 对话摘要：后台按最近的对话梳理的「现在进行到哪了」（见 `life::digest`）
     pub summary: &'a str,
+    /// 有没有完整记录（见 `chronicle`）：有的话告诉她更早的事可以去查
+    pub chronicle: bool,
     /// 技能的索引：每个技能一行。空串表示没有技能
     pub skills: &'a str,
     /// 用户用 `/名字` 指定的技能（名字，正文），整份带上
@@ -218,7 +223,14 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
         None => {}
     }
     if !x.summary.trim().is_empty() {
-        memory.push(format!("(Earlier in this conversation, summarised:\n{})", x.summary.trim()));
+        memory.push(format!("(Where things stand in this conversation, summarised from what was said before:\n{})", x.summary.trim()));
+    }
+    if x.chronicle {
+        memory.push(
+            "(Earlier conversations with the user are kept in your chronicle, one entry per stretch. When the user brings up something from before \
+             that is not in the summary or the chat above, look it up with chronicle_read before you answer instead of guessing.)"
+                .to_string(),
+        );
     }
     if !x.skills.is_empty() {
         memory.push(format!(
@@ -244,6 +256,7 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     let tooled: Vec<i64> = window.iter().rev().filter(|m| m.in_context && !m.tools.is_empty()).take(TOOL_REPLIES).map(|m| m.id).collect();
     out.extend(window.iter().filter(|m| m.in_context).flat_map(|m| {
         let mut c = ChatMessage::new(if m.sender == "user" { "user" } else { "assistant" }, m.content.clone());
+        c.id = Some(m.id);
         if Some(m.id) == pictured {
             c.images = m.images.clone();
         } else if !m.images.is_empty() {
@@ -271,7 +284,8 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
     if !x.plan.is_empty() {
         note.push(format!(
             "(Your to-do list for the task in progress. If the user wants you to go on, continue with the first unfinished step, \
-             and update the list with the plan tool as steps finish. If the user has moved on to something else, leave it:\n{})",
+             and update the list with the plan tool as steps finish. If the user gives it up or says it was done elsewhere, clear it with the plan tool and empty steps. \
+             If the user has only moved on to something else, leave it:\n{})",
             x.plan
         ));
     }
@@ -296,6 +310,7 @@ mod tests {
             images: vec![],
             thinking: String::new(),
             model: String::new(),
+            steps: String::new(),
         }
     }
 

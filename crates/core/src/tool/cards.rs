@@ -56,6 +56,12 @@ impl<A: Approver> Tools<'_, A> {
             "web_search" => ("联网搜索", vec![line("搜索词", s("query")), line("为什么问", "这一轮里已经读过本机的文件，联网前需要你确认".into())]),
             "delegate" => ("交给帮手去查", vec![line("任务", s("task")), line("为什么问", "这一轮里已经读过本机的数据，帮手会联网，任务里可能带着这些内容".into())]),
             "memory_write" => ("写进记忆", vec![line("名字", s("name")), line("说明", s("description")), line("内容", s("content")), line("为什么问", "这一轮里读过网页或外部服务，记忆以后每轮都会带上".into())]),
+            "chronicle_write" => ("改完整记录", vec![line("哪一段", s("id")), line("标题", if s("title").trim().is_empty() { "不变".into() } else { s("title") }), line("内容", s("content")), line("为什么问", "这一轮里读过网页或外部服务，记录以后她会拿来回忆".into())]),
+            "chronicle_delete" => {
+                let id = s("id");
+                let e = crate::chronicle::list(&crate::chronicle::dir(self.home, self.role)).into_iter().find(|e| e.id == id).ok_or_else(|| format!("there is no chronicle entry `{id}`."))?;
+                ("删掉一段完整记录", vec![line("哪一段", format!("{} {}（{} – {}）", e.id, e.title, e.from, e.to)), line("内容", e.content.chars().take(200).collect())])
+            }
             "schedule_add" => ("定时任务", vec![line("时间", s("when")), line("重复", if s("repeat").is_empty() { "不重复".into() } else { s("repeat") }), line("要做的事", s("text")), line("为什么问", "这一轮里读过网页或外部服务，到点后她会自己去做这件事".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };

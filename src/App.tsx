@@ -3,6 +3,7 @@ import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, Message, Ro
 import Settings, { Prefs } from "./Settings";
 import { Reply } from "./Rich";
 import Library, { useImage } from "./Library";
+import { useAvatars } from "./avatars";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 type Mood = "idle" | "listen" | "think" | "talk" | "poke" | "pleased";
@@ -463,7 +464,7 @@ export default function App() {
       setMood("think");
       setMessages((m) => [
         ...m,
-        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "", model: "" },
+        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "", model: "", steps: "" },
       ]);
     }
     let talking = false;
@@ -742,6 +743,7 @@ export default function App() {
                     {m.thinking && <Thought text={m.thinking} />}
                     <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
                     <Tools tools={m.tools} onZoom={setZoom} fold={prefs.foldImages} />
+                    {m.steps && <Thought text={m.steps} label="编排过程" />}
                     <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
                       {m.in_context
                         ? `这句不像${current?.name ?? "她"}`
@@ -821,12 +823,15 @@ export default function App() {
               </div>
             ))}
             {plan.length > 0 && (
-              <ol className="plan" aria-label="任务清单">
-                {plan.map((line, i) => {
-                  const done = /^\[[xX]\]/.test(line);
-                  return <li key={i} className={done ? "done" : ""}><i aria-hidden="true" />{line.slice(3).trim()}<span className="sr">{done ? "（已完成）" : "（未完成）"}</span></li>;
-                })}
-              </ol>
+              <div className="plan">
+                <ol aria-label="任务清单">
+                  {plan.map((line, i) => {
+                    const done = /^\[[xX]\]/.test(line);
+                    return <li key={i} className={done ? "done" : ""}><i aria-hidden="true" />{line.slice(3).trim()}<span className="sr">{done ? "（已完成）" : "（未完成）"}</span></li>;
+                  })}
+                </ol>
+                <button type="button" className="plan-x" aria-label="关掉任务清单" title="关掉任务清单" onClick={() => slug && api.clearPlan(slug).then(() => setPlan([]), (e) => setError(String(e)))}>×</button>
+              </div>
             )}
             {live && activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {error && <div className="err-line">{error}</div>}
@@ -844,17 +849,22 @@ export default function App() {
               ))}
             </ul>
           )}
-          {/* 后台正在做的事：固定在输入框上方，不随对话滚走，换了角色也看得到 */}
-          {jobs.length > 0 && (
+          {/* 这个角色后台正在做的事：固定在输入框上方，不随对话滚走。各角色各看各的 */}
+          {jobs.some((j) => j.role === slug) && (
             <ul className="jobs" role="status" aria-label="后台任务">
-              {jobs.map((j) => {
+              {jobs.filter((j) => j.role === slug).map((j) => {
                 const sec = Math.floor((Date.now() - j.since) / 1000);
                 return (
                   <li key={j.id}>
-                    <i aria-hidden="true" />
-                    <b>{jobLabel(j)}正在{j.kind === "image" ? "画" : "办"}</b>
-                    <span>{j.role !== slug ? `${roles.find((r) => r.slug === j.role)?.name ?? j.role} · ` : ""}{j.title}</span>
-                    <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>
+                    <details>
+                      <summary title="点开看全部参数">
+                        <i aria-hidden="true" />
+                        <b>{jobLabel(j)}正在{j.kind === "image" ? "画" : "办"}</b>
+                        <span>{j.title}</span>
+                        <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>
+                      </summary>
+                      <pre>{j.detail}</pre>
+                    </details>
                   </li>
                 );
               })}
@@ -991,14 +1001,14 @@ function Context({ usage, busy, onCompact }: { usage: ContextUsage; busy: boolea
 }
 
 /** 思考过程。生成中展开着、跟着滚到最新；生成完收起来，点一下再看。 */
-function Thought({ text, live }: { text: string; live?: boolean }) {
+function Thought({ text, live, label = "思考过程" }: { text: string; live?: boolean; label?: string }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (live) box.current?.scrollTo(0, box.current.scrollHeight);
   }, [text, live]);
   return (
     <details className="thought" open={live || undefined}>
-      <summary>{live ? "思考中…" : "思考过程"}</summary>
+      <summary>{live ? "思考中…" : label}</summary>
       <div ref={box}>{text}</div>
     </details>
   );
@@ -1118,31 +1128,6 @@ const stamp = (unix: number) => {
   const d = new Date(unix * 1000);
   return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) : `${d.getMonth() + 1}月${d.getDate()}日`;
 };
-
-/** 每个角色的头像：有 `avatar.png` 的才有，其余的在列表里显示名字的第一个字 */
-function useAvatars(roles: Role[], refresh: unknown): Record<string, string> {
-  const [avatars, setAvatars] = useState<Record<string, string>>({});
-  useEffect(() => {
-    let live = true;
-    const urls: string[] = [];
-    (async () => {
-      const out: Record<string, string> = {};
-      for (const r of roles) {
-        if (!(await api.roleFiles(r.slug)).includes("avatar.png")) continue;
-        const url = URL.createObjectURL(new Blob([await api.readRoleFile(r.slug, "avatar.png")], { type: "image/png" }));
-        urls.push(url);
-        out[r.slug] = url;
-      }
-      if (live) setAvatars(out);
-      else urls.forEach((u) => URL.revokeObjectURL(u));
-    })().catch(() => {});
-    return () => {
-      live = false;
-      urls.forEach((u) => URL.revokeObjectURL(u));
-    };
-  }, [roles, refresh]);
-  return avatars;
-}
 
 /**
  * 静态图立绘：每个状态一张图叠在一起，只显示当前那张，换状态时淡入淡出。

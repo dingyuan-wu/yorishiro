@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod background;
+pub mod chronicle;
 pub mod config;
 pub mod context;
 pub mod engine;

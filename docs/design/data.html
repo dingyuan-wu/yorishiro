@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yorishiro 设置 · 数据页方案</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Doto:wght@500;800;900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="settings.css">
+<style>
+/* 数据页的几个方案。两件事：角色怎么切换（要像切换，不像一个配置项），角色的数据怎么展示（不要平铺）。
+   上面选方案，下面是设置窗口；每个方案里切角色、点开数据都是真的能点的。数据是假的。 */
+html, body { height: auto; min-height: 100%; }
+body { padding: 24px 24px 60px; overflow: auto; }
+.top { max-width: 1140px; margin: 0 auto 14px; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+.top h1 { margin: 0; font: 900 40px/.9 var(--dot); }
+.top h1 small { display: block; margin-top: 8px; font: 500 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.picker { display: flex; gap: 6px; flex-wrap: wrap; }
+.picker button { min-width: 112px; padding: 8px 14px; border: 0; border-radius: 14px; background: rgba(13,13,13,.06); text-align: left; transition: background .2s; }
+.picker button:hover { background: rgba(13,13,13,.12); }
+.picker button b { display: block; font: 800 20px/1.1 var(--dot); }
+.picker button span { font-size: 12px; color: var(--mute); }
+.picker button[aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.picker button[aria-pressed="true"] b { color: var(--red); }
+.picker button[aria-pressed="true"] span { color: #B9B9B4; }
+.why { max-width: 1140px; margin: 0 auto 14px; padding: 12px 16px; border-radius: 14px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); font-size: 13px; }
+.why b { font-weight: 600; } .why p { margin: 2px 0; color: var(--mute); }
+
+/* 设置窗口 */
+.win { position: relative; max-width: 1140px; height: 760px; margin: 0 auto; display: grid; grid-template-columns: 210px minmax(0, 1fr); overflow: hidden; background: rgba(251,251,249,.94); }
+.nav { display: flex; flex-direction: column; gap: 2px; padding: 22px 12px; border-right: 1px solid var(--line); overflow: auto; }
+.nav h2 { margin: 0 10px 18px; font: 900 34px/.85 var(--dot); }
+.nav button { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 12px; border: 0; border-radius: 12px; background: none; text-align: left; font-weight: 500; }
+.nav button span { font: 500 11px var(--mono); color: var(--mute); }
+.nav button:hover { background: rgba(13,13,13,.06); }
+.nav button[aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.nav button[aria-pressed="true"] span { color: var(--red); }
+.nav .sub { min-height: 34px; margin-left: 22px; padding-left: 10px; font-size: 13px; font-weight: 400; }
+.nav .sub[aria-pressed="true"] { background: rgba(13,13,13,.08); color: var(--ink); font-weight: 600; }
+.nav .group { margin: 4px 0 2px 22px; padding-left: 10px; border-left: 1px solid var(--line); display: grid; gap: 2px; }
+.nav .group .sub { margin-left: 0; }
+.body { position: relative; padding: 30px 42px 40px; overflow: auto; }
+.pane { max-width: 760px; animation: in .3s var(--ease) both; }
+@keyframes in { from { opacity: 0; transform: translateY(8px); } }
+.pane > header { margin-bottom: 16px; }
+.pane > header p { margin: 8px 0 0; color: var(--mute); }
+.pane .h { font-size: 34px; }
+
+/* 共用的小件 */
+.av { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--ink); color: var(--lit); font: 800 14px/1 var(--dot); }
+.av.l { width: 54px; height: 54px; font-size: 24px; }
+.av.xl { width: 72px; height: 72px; font-size: 32px; }
+.tag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 99px; background: rgba(13,13,13,.07); font: 500 11px var(--mono); color: var(--mute); white-space: nowrap; }
+.tag.red { background: rgba(227,36,27,.1); color: var(--red); }
+.lbl { font: 500 11px var(--mono); letter-spacing: .12em; color: var(--mute); text-transform: uppercase; }
+.card { border-radius: 18px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); }
+.global { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 22px; }
+.global .n { display: flex; align-items: baseline; gap: 6px; } .global .n b { font: 800 22px/1 var(--dot); } .global .n span { font-size: 12px; color: var(--mute); }
+.global .btn { margin-left: auto; min-height: 34px; font-size: 13px; }
+.quote { margin: 0; padding: 14px 16px; border-left: 3px solid var(--red); border-radius: 0 14px 14px 0; background: rgba(13,13,13,.04); line-height: 1.75; }
+.cover { display: flex; align-items: center; gap: 10px; margin-top: 10px; font: 11px var(--mono); color: var(--mute); }
+.cover i { flex: 1; height: 6px; border-radius: 99px; background: rgba(13,13,13,.08); overflow: hidden; }
+.cover i::before { content: ""; display: block; height: 100%; width: var(--p); background: var(--ink); border-radius: 99px; }
+.tl { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.tl li { display: grid; grid-template-columns: 54px 14px 1fr; gap: 8px; align-items: start; }
+.tl li > span { font: 500 12px var(--mono); color: var(--mute); padding-top: 2px; }
+.tl li > i { position: relative; align-self: stretch; }
+.tl li > i::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.tl li > i::after { content: ""; position: absolute; left: 2px; top: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
+.tl li.mind > i::after { background: var(--red); }
+.tl li > p { margin: 0 0 12px; }
+.mood { display: flex; gap: 10px; align-items: baseline; }
+.mood::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 4px rgba(227,36,27,.15); transform: translateY(-1px); }
+.minds { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.minds li { padding: 8px 12px; border-radius: 12px; background: rgba(13,13,13,.04); font-size: 13px; }
+.mem { list-style: none; margin: 0; padding: 0; }
+.mem li + li { border-top: 1px dashed var(--line); }
+.mem button { display: flex; width: 100%; align-items: baseline; gap: 12px; padding: 11px 14px; border: 0; background: none; text-align: left; }
+.mem button:hover { background: rgba(13,13,13,.04); }
+.mem b { font: 600 13px var(--mono); white-space: nowrap; }
+.mem span:not(.tag) { flex: 1; min-width: 0; color: var(--mute); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mem pre, .pre { margin: 0 14px 12px; padding: 10px 12px; border-radius: 10px; background: rgba(13,13,13,.05); font: 13px/1.7 inherit; white-space: pre-wrap; }
+.jobs { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.jobs li { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 12px; border-radius: 12px; background: rgba(13,13,13,.04); }
+.jobs time { flex: none; padding: 3px 8px; border-radius: 8px; background: var(--ink); color: var(--lit); font: 500 12px var(--mono); }
+.jobs span { flex: 1; font-size: 13px; }
+.jobs .btn { min-height: 28px; padding: 0 10px; font-size: 12px; }
+.empty { margin: 0; color: var(--mute); font-size: 13px; }
+.danger { display: flex; align-items: center; gap: 12px; padding: 14px 16px; margin-top: 22px; border-radius: 16px; box-shadow: inset 0 0 0 1px rgba(227,36,27,.35); }
+.danger div { flex: 1; } .danger b { display: block; font-weight: 600; } .danger small { color: var(--mute); font-size: 12px; }
+.danger .btn { min-height: 36px; font-size: 13px; }
+.danger .btn.w { background: none; box-shadow: inset 0 0 0 1px var(--red); color: var(--red); }
+.sec-h { display: flex; align-items: baseline; gap: 10px; margin: 22px 0 10px; }
+.sec-h h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.sec-h small { color: var(--mute); font-size: 12px; }
+.sec-h .btn { margin-left: auto; min-height: 30px; padding: 0 12px; font-size: 12px; }
+
+/* A：角色标签条 + 分段 */
+.rtabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+.rtabs button { display: flex; align-items: center; gap: 10px; padding: 6px 16px 6px 6px; border: 0; border-radius: 99px; background: rgba(13,13,13,.06); transition: background .2s; }
+.rtabs button:hover { background: rgba(13,13,13,.12); }
+.rtabs button b { font-weight: 600; }
+.rtabs button small { font: 11px var(--mono); color: var(--mute); }
+.rtabs button[aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.rtabs button[aria-pressed="true"] .av { background: var(--red); }
+.rtabs button[aria-pressed="true"] small { color: #B9B9B4; }
+.seg2 { display: inline-flex; padding: 3px; margin-bottom: 16px; border-radius: 99px; background: rgba(13,13,13,.07); }
+.seg2 button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border: 0; border-radius: 99px; background: none; color: var(--mute); font-size: 13px; }
+.seg2 button em { font: normal 500 11px var(--mono); }
+.seg2 button[aria-selected="true"] { background: var(--white); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.divider { display: flex; align-items: center; gap: 12px; margin: 6px 0 14px; }
+.divider::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
+
+/* B：主从分栏 */
+.md { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 18px; align-items: start; }
+.rlist { display: grid; gap: 4px; padding: 6px; position: sticky; top: 0; }
+.rlist button { display: flex; align-items: center; gap: 10px; padding: 8px; border: 0; border-radius: 12px; background: none; text-align: left; }
+.rlist button:hover { background: rgba(13,13,13,.05); }
+.rlist button div { min-width: 0; } .rlist button b { display: block; font-weight: 600; line-height: 1.3; }
+.rlist button small { display: block; font: 11px var(--mono); color: var(--mute); white-space: nowrap; }
+.rlist button[aria-pressed="true"] { background: var(--ink); color: var(--lit); }
+.rlist button[aria-pressed="true"] .av { background: var(--red); }
+.rlist button[aria-pressed="true"] small { color: #B9B9B4; }
+.rlist .cur { width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: var(--red); }
+.bcard { padding: 16px 18px; margin-bottom: 12px; }
+.bcard > header { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.bcard > header h3 { margin: 0; font: 800 18px/1 var(--dot); letter-spacing: .02em; }
+.bcard > header small { color: var(--mute); font-size: 12px; }
+.bcard > header .btn { margin-left: auto; min-height: 28px; padding: 0 10px; font-size: 12px; }
+.mgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.mgrid button { padding: 10px 12px; border: 0; border-radius: 12px; background: rgba(13,13,13,.04); text-align: left; }
+.mgrid button:hover { background: rgba(13,13,13,.08); }
+.mgrid button b { display: block; font: 600 12px var(--mono); }
+.mgrid button span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--mute); font-size: 12px; }
+.mgrid button[aria-expanded="true"] { grid-column: 1 / -1; background: var(--ink); color: var(--lit); }
+.mgrid button[aria-expanded="true"] span { -webkit-line-clamp: unset; color: #D8D8D2; white-space: pre-wrap; }
+
+/* C：卡片网格 → 钻入 */
+.cgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.rcard { display: grid; gap: 12px; padding: 18px; border: 0; text-align: left; transition: transform .2s var(--ease), box-shadow .2s; }
+.rcard:hover { transform: translateY(-3px); box-shadow: inset 0 0 0 1px var(--ink), 0 14px 30px -18px rgba(0,0,0,.5); }
+.rcard .who { display: flex; align-items: center; gap: 12px; }
+.rcard .who b { font: 900 24px/1 var(--dot); }
+.rcard .stats3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.rcard .stats3 div { padding: 8px; border-radius: 10px; background: rgba(13,13,13,.04); }
+.rcard .stats3 b { display: block; font: 800 20px/1 var(--dot); } .rcard .stats3 span { font-size: 11px; color: var(--mute); }
+.rcard .go { font: 500 11px var(--mono); letter-spacing: .1em; color: var(--mute); }
+.rcard:hover .go { color: var(--red); }
+.crumb { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+.crumb .btn { min-height: 34px; padding: 0 12px; font-size: 13px; }
+.crumb .lbl b { color: var(--ink); }
+.dhead { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
+.dhead h3 { margin: 0; font: 900 40px/1 var(--dot); }
+.dhead .others { margin-left: auto; display: flex; gap: 6px; }
+.dhead .others button { padding: 0; border: 0; background: none; opacity: .35; transition: opacity .2s; } .dhead .others button:hover { opacity: 1; }
+.acc { overflow: hidden; }
+.acc + .acc { margin-top: 8px; }
+.acc > button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border: 0; background: none; text-align: left; }
+.acc > button h4 { margin: 0; font-size: 14px; font-weight: 600; }
+.acc > button small { flex: 1; min-width: 0; color: var(--mute); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc > button i, .mem .chev { flex: none; width: 7px; height: 7px; border-right: 1.5px solid var(--mute); border-bottom: 1.5px solid var(--mute); transform: rotate(-45deg); transition: transform .25s var(--ease); }
+.acc[open] > button i, .mem .chev.on { transform: rotate(45deg); }
+.acc > div { padding: 0 16px 16px; }
+
+/* D：黑色档案头 + 便当格 */
+.slab { position: relative; display: flex; align-items: center; gap: 18px; padding: 22px 24px; margin-bottom: 14px; border-radius: 24px; background: var(--slab); color: var(--lit); overflow: hidden; }
+.slab::after { content: ""; position: absolute; inset: 0; background-image: radial-gradient(rgba(255,255,255,.08) 1px, transparent 1.2px); background-size: 10px 10px; pointer-events: none; }
+.slab .arrow { z-index: 1; display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: 50%; background: rgba(255,255,255,.08); color: var(--lit); font: 18px var(--mono); }
+.slab .arrow:hover { background: var(--red); }
+.slab .id { z-index: 1; flex: 1; display: flex; align-items: center; gap: 16px; }
+.slab .av { background: var(--lit); color: var(--ink); }
+.slab .name { font: 900 46px/1 var(--dot); }
+.slab .sub { font: 500 11px var(--mono); letter-spacing: .12em; color: #8A8A85; }
+.slab .dots { display: flex; gap: 6px; margin-top: 8px; }
+.slab .dots i { width: 18px; height: 4px; border-radius: 99px; background: #3A3A38; } .slab .dots i.on { background: var(--red); }
+.slab .reads { z-index: 1; display: flex; gap: 22px; }
+.slab .reads div { text-align: right; } .slab .reads b { display: block; font: 800 30px/1 var(--dot); } .slab .reads span { font: 500 10px var(--mono); letter-spacing: .12em; color: #8A8A85; }
+.bento { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
+.bento > button { position: relative; display: flex; flex-direction: column; gap: 8px; min-height: 150px; padding: 16px; border: 0; text-align: left; overflow: hidden; transition: box-shadow .2s, transform .2s var(--ease); }
+.bento > button:hover { transform: translateY(-2px); box-shadow: inset 0 0 0 1px var(--ink), 0 14px 30px -20px rgba(0,0,0,.5); }
+.bento > button .lbl { display: flex; justify-content: space-between; }
+.bento > button .lbl em { font-style: normal; color: var(--red); }
+.bento .w3 { grid-column: span 3; } .bento .w2 { grid-column: span 2; } .bento .w4 { grid-column: span 4; } .bento .w6 { grid-column: span 6; }
+.bento .fade { flex: 1; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); font-size: 13px; line-height: 1.7; }
+.bento .big { font: 800 44px/1 var(--dot); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips span { padding: 4px 10px; border-radius: 99px; background: rgba(13,13,13,.06); font: 500 12px var(--mono); }
+.drawer-mask { position: absolute; inset: 0; z-index: 5; background: rgba(13,13,13,.18); animation: fade .2s both; }
+@keyframes fade { from { opacity: 0; } }
+.drawer { position: absolute; top: 12px; right: 12px; bottom: 12px; z-index: 6; width: min(460px, 70%); padding: 22px; border-radius: 22px; background: var(--panel); box-shadow: 0 30px 60px -20px rgba(0,0,0,.45), inset 0 0 0 1px var(--line); overflow: auto; animation: slide .3s var(--ease) both; }
+@keyframes slide { from { transform: translateX(30px); opacity: 0; } }
+.drawer header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.drawer header h3 { margin: 0; font: 800 24px/1 var(--dot); }
+.drawer header .btn { margin-left: auto; min-height: 32px; padding: 0 12px; font-size: 12px; }
+
+/* 全局汇总，和现在的数据页一样 */
+.stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; list-style: none; margin: 0 0 6px; padding: 0; }
+.stats li { padding: 12px 14px; border-radius: 16px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); }
+.stats b { display: block; font: 800 30px/1 var(--dot); }
+.stats span { font: 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.usage { display: flex; gap: 2px; height: 14px; margin-bottom: 10px; border-radius: 99px; overflow: hidden; background: rgba(13,13,13,.08); }
+.usage i { min-width: 3px; }
+.usage-key { display: flex; flex-wrap: wrap; gap: 6px 18px; list-style: none; margin: 0 0 14px; padding: 0; font-size: 12px; }
+.usage-key li { display: inline-flex; align-items: center; gap: 6px; }
+.usage-key i { width: 9px; height: 9px; border-radius: 3px; }
+.usage-key span { font-family: var(--mono); color: var(--mute); }
+.mem li > div { display: flex; align-items: baseline; gap: 12px; padding: 11px 14px; }
+
+/* F：C 的卡片钻入 + B 的主从分栏 */
+.f2 { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 20px; align-items: start; }
+.cday + .cday { margin-top: 12px; }
+.cday > .lbl { display: block; margin: 0 0 6px 4px; }
+.mem .ctitle { font: 600 13px "IBM Plex Sans", "Noto Sans SC", sans-serif; }
+.cacts, .cedit > div { display: flex; justify-content: flex-end; gap: 8px; margin: 0 14px 12px; }
+.mem .cacts .btn, .mem .cedit .btn { display: inline-flex; width: auto; min-height: 30px; padding: 0 12px; border-radius: 99px; background: rgba(13,13,13,.08); font-size: 12px; }
+.mem .cedit .btn.ink { background: var(--ink); color: var(--lit); }
+.mem .cacts .btn.armed { background: var(--red); color: #fff; }
+.mem li > .cedit { display: grid; gap: 8px; margin: 0 14px 12px; padding: 0; }
+.cedit > div { margin: 0; }
+.cedit input, .cedit textarea { padding: 8px 12px; border: 0; border-radius: 12px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); font: 13px/1.6 inherit; }
+.cedit input { font-weight: 600; }
+img.av { object-fit: cover; object-position: 50% 15%; }
+.rrows { padding: 4px; }
+.rrows .th, .rrows button { display: grid; grid-template-columns: minmax(0, 1fr) 64px 64px 64px 132px 20px; align-items: center; gap: 14px; }
+.rrows .th { padding: 8px 14px 6px; font: 500 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.rrows ul { margin: 0; padding: 0; list-style: none; }
+.rrows li + li { border-top: 1px dashed var(--line); }
+.rrows button { width: 100%; padding: 10px 14px; border: 0; border-radius: 14px; background: none; text-align: left; transition: background .2s; }
+.rrows button:hover { background: rgba(13,13,13,.05); }
+.rrows .nm { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.rrows .nm .av { width: 42px; height: 42px; font-size: 18px; }
+.rrows .nm div { min-width: 0; }
+.rrows .nm b { display: block; font: 800 18px/1.2 var(--dot); }
+.rrows .nm small { display: block; overflow: hidden; color: var(--mute); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.rrows .num { font: 800 20px/1 var(--dot); }
+.rrows .num.zero { color: #B9B9B4; }
+.rrows .pct { display: flex; align-items: center; gap: 8px; font: 11px var(--mono); color: var(--mute); }
+.rrows .pct i { flex: 1; height: 5px; border-radius: 99px; background: rgba(13,13,13,.08); overflow: hidden; }
+.rrows .pct i::before { content: ""; display: block; height: 100%; width: var(--p); background: var(--ink); }
+.rrows .go { font: 500 14px var(--mono); color: var(--mute); }
+.rrows button:hover .go { color: var(--red); }
+.rlist hr { margin: 4px 8px; border: 0; border-top: 1px dashed var(--line); }
+.f-card .av.l { width: 44px; height: 44px; font-size: 20px; }
+.f-card .who b { font-size: 20px; }
+.rlist .back .av { background: rgba(13,13,13,.1); color: var(--ink); font-family: var(--mono); font-weight: 500; }
+
+/* E：设置侧栏里二级导航 + 规格表 */
+.spec { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 0 22px; }
+.spec > dt { padding: 16px 0; border-top: 1px solid var(--line); }
+.spec > dt b { display: block; font-weight: 600; } .spec > dt small { font: 11px var(--mono); color: var(--mute); }
+.spec > dd { margin: 0; padding: 16px 0; border-top: 1px solid var(--line); min-width: 0; }
+.ehead { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
+.ehead h2 { margin: 0; font: 900 40px/1 var(--dot); }
+.ehead p { margin: 4px 0 0; color: var(--mute); font-size: 13px; }
+.ehead .tag { margin-left: auto; }
+.overview { display: grid; gap: 8px; }
+.overview button { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 0; text-align: left; }
+.overview button:hover { box-shadow: inset 0 0 0 1px var(--ink); }
+.overview button div { flex: 1; } .overview button b { font-weight: 600; } .overview button small { display: block; color: var(--mute); font-size: 12px; }
+.overview button .go { font: 500 14px var(--mono); color: var(--mute); }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1>DATA<small>数据页 · 6 个方案 · 角色怎么切换、数据怎么展示</small></h1>
+  <div class="picker" id="picker"></div>
+</div>
+<div class="why" id="why"></div>
+<div class="win panel">
+  <nav class="nav" id="nav"></nav>
+  <div class="body scroll" id="body"></div>
+</div>
+
+<script>
+// ---- 假数据
+const ROLES = [
+  {
+    slug: "2b", name: "2B", current: true, msgs: 420, summarized: 348,
+    summary: "用户与 2B 聊了日常出行与拍照偏好，约定画图必须通过真实工具调用并确认提示词。上午聊到沟通方式，约定保持直接、简洁的交流风格。",
+    mood: "Quiet and content after a calm morning.",
+    onMind: ["Whether the afternoon rain will clear up", "A landscape sketch waiting to be retried"],
+    dates: [],
+    day: { date: "2026-12-11", lines: [["上午", "在天台做体能训练，跑完十公里拉伸了很久"], ["下午", "整理装备清单，给旧配件做了保养"], ["晚上", "窝在窗边听雨，翻一本讲机械构造的旧书"], ["惦记着", "早上约好的那场散步"]] },
+    memories: [
+      { name: "about-user", desc: "Prefers concise replies and direct communication", content: "用户偏好简洁直接的回复，不喜欢过多客套。" },
+      { name: "drawing-preferences", desc: "Prefers natural lighting and real tool invocations", content: "用户喜欢自然光与写实构图。\n画图必须真的调用 generate_image，用户会核对工具记录。" },
+      { name: "image-prompts", desc: "Rule for image prompts: name \"2B\" as identity first", content: "画她时 prompt 里要先写明 2B 这个身份，外观才稳定。" },
+      { name: "communication", desc: "Keep tone steady and respectful", content: "保持平稳、坦诚的交流节奏，不兜圈子。" },
+    ],
+    jobs: [{ at: "12/12 08:30", repeat: "每天", text: "提醒吃早饭" }],
+    chronicle: [
+      { id: "2026-12-11-01", title: "沟通风格约定", from: "2026-12-11 09:02", to: "2026-12-11 09:40", content: "聊到日常对话节奏，约定直接表达、避免绕弯子，并记进长期记忆。" },
+      { id: "2026-12-10-02", title: "雨天试画", from: "2026-12-10 15:10", to: "2026-12-10 17:40", content: "尝试生成一张雨夜街景图，调整了几次构图参数。" },
+      { id: "2026-12-10-01", title: "初次长聊", from: "2026-12-10 11:50", to: "2026-12-10 12:30", content: "互相熟悉了说话节奏和日常作息习惯。" },
+    ],
+  },
+  {
+    slug: "claude", name: "Claude", msgs: 812, summarized: 760,
+    summary: "用户与 Claude 坚持基于事实、禁止虚构。今天梳理了示例项目的测试清单，17:00 的例行检查提醒还在；用户在对比本地模型的内存占用。",
+    mood: "Focused on organizing notes and test cases.",
+    onMind: ["17:00 checklist review", "Benchmark numbers for the local model"],
+    dates: [{ date: "06-01", what: "纪念日示例" }],
+    day: { date: "2026-12-11", lines: [["上午", "读完一篇关于推理缓存的论文，做了笔记"], ["下午", "整理一份对比表，比较三种量化方式"], ["惦记着", "示例项目的回归测试"]] },
+    memories: [
+      { name: "hardware-specs", desc: "Example desktop environment", content: "Apple Silicon Mac，本地可运行中等参数模型。" },
+      { name: "no-fabrication", desc: "Never fabricate; say so when unsure", content: "不确定就说不确定，不编。" },
+      { name: "local-ai-models", desc: "Local inference setup", content: "本地运行对话与生图服务。" },
+      { name: "user-values", desc: "What the user cares about in work", content: "重视事实、简洁、可验证。" },
+    ],
+    jobs: [{ at: "12/11 17:00", repeat: "", text: "提醒检查测试清单" }, { at: "12/15 10:00", repeat: "每周", text: "周报草稿" }],
+    chronicle: [{ id: "2026-12-11-01", title: "测试清单整理", from: "2026-12-11 10:05", to: "2026-12-11 11:20", content: "整理了回归测试项，定下 17:00 提醒复查；对比了本地模型的内存占用。" }],
+  },
+  {
+    slug: "columbina", name: "Columbina", msgs: 52, summarized: 0, summary: "",
+    mood: "", onMind: [], dates: [], day: null,
+    memories: [{ name: "creative-works", desc: "Reading notes and short stories", content: "用户在构思一篇短篇故事。" }],
+    jobs: [],
+    chronicle: [],
+  },
+];
+// 头像由本机一个临时服务提供（不放进仓库）；服务没开时退回名字首字
+ROLES[0].avatar = "http://127.0.0.1:8766/2b.png";
+ROLES[1].avatar = "http://127.0.0.1:8766/claude.png";
+const GLOBAL = { msgs: 1284, roles: 3, skills: 4, images: 37, size: "182 MB" };
+const PARTS = [["对话", 1.1], ["图片", 59.5], ["角色", 11.6], ["记忆", 0.015], ["技能", 0.023], ["其他", 11.0]];
+const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94"];
+const SKILLS = [
+  ["role-replication", "Build the persona files for a new role (prompt, character bible, voice samples, decision cases) from research"],
+  ["weekly-report", "Draft this week's report from git commits and notes"],
+  ["drawio", "Draw architecture and flow diagrams as .drawio and export PNG"],
+  ["troubleshoot", "Find the cause of an incident across CMDB, Grafana and logs"],
+];
+
+const OPTIONS = [
+  { id: "A", name: "标签条", why: "角色是一排带头像的标签，选中的变黑，一眼就是「在几个里选一个」。下面用分段控件一次只看一类数据：概览 / 摘要 / 她的日子 / 记忆 / 定时，不再一路平铺。", cost: "改动最小，还在原来的数据页里" },
+  { id: "B", name: "主从分栏", why: "数据页左边一列是角色名单（带条数），右边是选中角色的详情，像邮件、访达那样。详情按类分成几张卡片，记忆是两列小卡，点开就地展开。全局的东西放在名单顶部「全部」里。", cost: "切换最直观；窄窗口要折叠名单" },
+  { id: "C", name: "卡片钻入", why: "先看到每个角色一张卡（条数、记忆、心情），点进去才是详情，有面包屑可以返回。详情用折叠条，收起时一行写着摘要（几条、最近什么时候），需要才展开。", cost: "多一次点击，但概览最清楚" },
+  { id: "D", name: "档案便当", why: "顶部一块黑色档案头，和对话窗口的黑色设备一个风格，左右箭头切角色，带读数。下面是便当格：摘要、她这一天、心情、记忆、定时各一格，点哪格就从右边滑出抽屉看全文。", cost: "最有性格；信息密度高，抽屉里才是全文" },
+  { id: "E", name: "侧栏二级", why: "角色直接成为设置侧栏里「数据」下面的二级入口：数据 › 概览 / 2B / Claude / Columbina。切角色就是换一页，完全不像配置项。每个角色一页，用左标签右内容的规格表排版。", cost: "信息架构最干净；侧栏会随角色变长" },
+  { id: "F", name: "定稿", why: "第一层是全局汇总（统计、占用空间、技能）加上角色列表，一个角色一行。点进这个角色：对话摘要、完整记录、她的日子、长期记忆、定时任务各一个折叠条，收起时一行写着概况；左上「← 数据」回到汇总。", cost: "已按这一版实现（Settings.tsx 的 DataPane）" },
+];
+
+const NAV = [["01", "模型"], ["02", "角色"], ["03", "关于你"], ["04", "立绘与外观"], ["05", "生图服务"], ["06", "外部工具"], ["07", "快捷键"], ["08", "数据"]];
+const st = { opt: "F", role: "2b", tab: "overview", open: {}, drill: null, drawer: null, ePage: "2b" };
+const R = () => ROLES.find((r) => r.slug === st.role);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const av = (r, cls = "") => r.avatar
+  ? `<img class="av ${cls}" src="${r.avatar}" alt="" data-l="${esc(r.name[0])}" onerror="this.outerHTML='<span class=\\'av ${cls}\\'>'+this.dataset.l+'</span>'">`
+  : `<span class="av ${cls}">${esc(r.name[0])}</span>`;
+
+// ---- 每类数据的展示，各方案共用
+function globalBar() {
+  return `<div class="card global">
+    <div class="n"><b>${GLOBAL.msgs}</b><span>条消息</span></div>
+    <div class="n"><b>${GLOBAL.roles}</b><span>个角色</span></div>
+    <div class="n"><b>${GLOBAL.skills}</b><span>个技能</span></div>
+    <div class="n"><b>${GLOBAL.images}</b><span>张图</span></div>
+    <div class="n"><b>${GLOBAL.size}</b><span>占用</span></div>
+    <button class="btn">在访达中显示</button></div>`;
+}
+function summary(r) {
+  if (!r.summary) return `<p class="empty">对话还短，没有需要概括的。</p>`;
+  const p = Math.round((r.summarized / r.msgs) * 100);
+  return `<blockquote class="quote">${esc(r.summary)}</blockquote>
+    <div class="cover"><span>已整理 ${r.summarized} / ${r.msgs} 条</span><i style="--p:${p}%"></i><span>${p}%</span></div>`;
+}
+function day(r) {
+  if (!r.day) return `<p class="empty">还没写过她的日子。</p>`;
+  return `<ul class="tl">${r.day.lines.map(([t, x]) => `<li class="${t === "惦记着" ? "mind" : ""}"><span>${t}</span><i></i><p>${esc(x)}</p></li>`).join("")}</ul>`;
+}
+function mood(r) {
+  if (!r.mood && !r.onMind.length) return `<p class="empty">还没有心情和惦记的事。</p>`;
+  return `${r.mood ? `<div class="mood">${esc(r.mood)}</div>` : ""}
+    ${r.onMind.length ? `<ul class="minds">${r.onMind.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${r.dates.length ? `<div class="chips" style="margin-top:10px">${r.dates.map((d) => `<span>${d.date} · ${esc(d.what)}</span>`).join("")}</div>` : ""}`;
+}
+function memList(r) {
+  if (!r.memories.length) return `<p class="empty">还没有记忆。</p>`;
+  return `<ul class="mem">${r.memories.map((m) => {
+    const k = r.slug + ":" + m.name, o = st.open[k];
+    return `<li><button data-act="open" data-k="${k}"><i class="chev ${o ? "on" : ""}"></i><b>${m.name}</b><span>${esc(m.desc)}</span></button>${o ? `<pre>${esc(m.content)}</pre>` : ""}</li>`;
+  }).join("")}</ul>`;
+}
+function jobs(r) {
+  if (!r.jobs.length) return `<p class="empty">现在没有排着的。</p>`;
+  return `<ul class="jobs">${r.jobs.map((j) => `<li><time>${j.at}</time><span>${esc(j.text)}</span>${j.repeat ? `<span class="tag">${j.repeat}</span>` : ""}<button class="btn">取消</button></li>`).join("")}</ul>`;
+}
+function danger(r) {
+  return `<div class="danger"><div><b>清空和${esc(r.name)}的对话</b><small>清空对话只删消息、摘要和任务清单，她还记得长期记忆和完整记录里的事；全部重置连记忆、完整记录、她的日子和心情一起删，像刚认识一样。删了找不回来</small></div>
+    <button class="btn w">清空对话</button><button class="btn w">全部重置</button></div>`;
+}
+
+// ---- A：标签条 + 分段
+function optA() {
+  const r = R();
+  const tabs = [["overview", "概览"], ["summary", "摘要"], ["day", "她的日子"], ["memory", "记忆", r.memories.length], ["jobs", "定时", r.jobs.length]];
+  const content = {
+    overview: `<div class="sec-h"><h3>心情</h3></div>${mood(r)}<div class="sec-h"><h3>对话摘要</h3><button class="btn" data-act="tab" data-v="summary">看全文</button></div>${summary(r)}${danger(r)}`,
+    summary: summary(r), day: `${day(r)}<div class="sec-h"><h3>心情和惦记的事</h3></div>${mood(r)}`,
+    memory: `<div class="card">${memList(r)}</div>`, jobs: jobs(r),
+  }[st.tab];
+  return `<header><h2 class="h">DATA</h2><p>对话、角色和配置都在本机。</p></header>
+    ${globalBar()}
+    <div class="divider"><span class="lbl">角色的数据</span></div>
+    <div class="rtabs" role="tablist">${ROLES.map((x) => `<button data-act="role" data-v="${x.slug}" aria-pressed="${x.slug === st.role}">${av(x)}<b>${x.name}</b><small>${x.msgs}${x.current ? " · 当前" : ""}</small></button>`).join("")}</div>
+    <div class="seg2" role="tablist">${tabs.map(([k, n, c]) => `<button data-act="tab" data-v="${k}" aria-selected="${k === st.tab}">${n}${c ? `<em>${c}</em>` : ""}</button>`).join("")}</div>
+    <div>${content}</div>`;
+}
+
+// ---- B：主从分栏
+function optB() {
+  const r = st.role === "*" ? null : R();
+  const list = `<div class="card rlist">
+    <button data-act="role" data-v="*" aria-pressed="${!r}"><span class="av" style="background:rgba(13,13,13,.12);color:var(--ink)">∗</span><div><b>全部</b><small>${GLOBAL.size} · ${GLOBAL.skills} 个技能</small></div></button>
+    ${ROLES.map((x) => `<button data-act="role" data-v="${x.slug}" aria-pressed="${x.slug === st.role}">${av(x)}<div><b>${x.name}</b><small>${x.msgs} 条 · ${x.memories.length} 记忆</small></div>${x.current ? `<i class="cur" title="当前对话"></i>` : ""}</button>`).join("")}
+  </div>`;
+  const detail = !r ? `${globalBar()}<div class="card bcard"><header><h3>SKILLS</h3><small>所有角色共用</small></header><p class="empty">/weekly-report · /drawio · /troubleshoot · /cmdb</p></div>` : `
+    <div class="card bcard"><header><h3>SUMMARY</h3><small>对话摘要，每轮带进上下文</small></header>${summary(r)}</div>
+    <div class="card bcard"><header><h3>TODAY</h3><small>${r.day ? r.day.date : ""} 她这一天</small></header>${day(r)}${r.mood ? `<div style="margin-top:6px">${mood(r)}</div>` : ""}</div>
+    <div class="card bcard"><header><h3>MEMORY</h3><small>${r.memories.length} 个文件</small><button class="btn">打开文件夹</button></header>
+      <div class="mgrid">${r.memories.map((m) => { const k = r.slug + ":" + m.name; return `<button data-act="open" data-k="${k}" aria-expanded="${!!st.open[k]}"><b>${m.name}</b><span>${esc(st.open[k] ? m.content : m.desc)}</span></button>`; }).join("")}</div></div>
+    <div class="card bcard"><header><h3>SCHEDULE</h3><small>${r.jobs.length} 个提醒</small></header>${jobs(r)}</div>
+    ${danger(r)}`;
+  return `<header><h2 class="h">DATA</h2><p>左边选角色，右边是她的全部数据。</p></header><div class="md">${list}<div>${detail}</div></div>`;
+}
+
+// ---- C：卡片钻入
+function optC() {
+  if (!st.drill) {
+    return `<header><h2 class="h">DATA</h2><p>每个角色一张卡，点进去看她的数据。</p></header>${globalBar()}
+      <div class="cgrid">${ROLES.map((r) => `<button class="card rcard" data-act="drill" data-v="${r.slug}">
+        <div class="who">${av(r, "l")}<div><b>${r.name}</b>${r.current ? `<div><span class="tag red">当前对话</span></div>` : ""}</div></div>
+        <div class="stats3"><div><b>${r.msgs}</b><span>消息</span></div><div><b>${r.memories.length}</b><span>记忆</span></div><div><b>${r.jobs.length}</b><span>定时</span></div></div>
+        <small style="color:var(--mute);min-height:2.6em">${esc(r.mood || "还没有心情记录")}</small>
+        <span class="go">进入 →</span></button>`).join("")}</div>`;
+  }
+  const r = ROLES.find((x) => x.slug === st.drill);
+  const acc = (k, title, hint, body) => `<div class="card acc" ${st.open["C:" + k] ? "open" : ""}><button data-act="open" data-k="C:${k}"><i></i><h4>${title}</h4><small>${hint}</small></button>${st.open["C:" + k] ? `<div>${body}</div>` : ""}</div>`;
+  return `<div class="crumb"><button class="btn" data-act="drill" data-v="">← 数据</button><span class="lbl">DATA / <b>${r.name}</b></span></div>
+    <div class="dhead">${av(r, "xl")}<div><h3>${r.name}</h3><span class="lbl">${r.msgs} 条消息${r.current ? " · 当前对话" : ""}</span></div>
+      <div class="others">${ROLES.filter((x) => x !== r).map((x) => `<button data-act="drill" data-v="${x.slug}" title="切到 ${x.name}">${av(x)}</button>`).join("")}</div></div>
+    ${acc("summary", "对话摘要", r.summary ? `已概括 ${r.summarized} 条 · ${r.summary.slice(0, 30)}…` : "还没有", summary(r))}
+    ${acc("day", "她的日子", r.day ? `${r.day.date} · ${esc(r.mood)}` : "还没写过", `${day(r)}${mood(r)}`)}
+    ${acc("memory", "长期记忆", r.memories.length ? `${r.memories.length} 个文件 · ${r.memories.map((m) => m.name).join("、")}` : "还没有", `${memList(r)}<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px"><small style="color:var(--mute);font-size:12px">普通的 md 文件，可以直接改或者删</small><button class="btn" style="min-height:32px;padding:0 12px;font-size:12px">打开文件夹</button></div>`)}
+    ${acc("jobs", "定时任务", r.jobs.length ? r.jobs.map((j) => j.at + " " + j.text).join("；") : "没有", jobs(r))}
+    ${danger(r)}`;
+}
+
+// ---- D：档案便当
+function optD() {
+  const r = R(), i = ROLES.indexOf(r);
+  const cell = (k, cls, lbl, extra, body) => `<button class="card ${cls}" data-act="drawer" data-v="${k}"><span class="lbl">${lbl}<em>${extra}</em></span>${body}</button>`;
+  const drawers = {
+    summary: ["SUMMARY", summary(r)], day: ["TODAY", `${day(r)}${mood(r)}`], memory: ["MEMORY", memList(r)], jobs: ["SCHEDULE", jobs(r)], mood: ["MOOD", mood(r)],
+  };
+  const dr = st.drawer && drawers[st.drawer];
+  return `<header><h2 class="h">DATA</h2><p>左右切换角色；点任何一格看全文。</p></header>
+    ${globalBar()}
+    <div class="slab">
+      <button class="arrow" data-act="cycle" data-v="-1" aria-label="上一个">‹</button>
+      <div class="id">${av(r, "l")}<div><div class="name">${r.name}</div><div class="sub">${r.current ? "当前对话 · " : ""}${i + 1} / ${ROLES.length}</div><div class="dots">${ROLES.map((x) => `<i class="${x === r ? "on" : ""}"></i>`).join("")}</div></div></div>
+      <div class="reads"><div><b>${r.msgs}</b><span>MSGS</span></div><div><b>${r.memories.length}</b><span>MEMORY</span></div><div><b>${r.summary ? Math.round((r.summarized / r.msgs) * 100) + "%" : "—"}</b><span>SUMMARISED</span></div></div>
+      <button class="arrow" data-act="cycle" data-v="1" aria-label="下一个">›</button>
+    </div>
+    <div class="bento">
+      ${cell("summary", "w4", "对话摘要", r.summarized ? r.summarized + " 条" : "", `<div class="fade">${esc(r.summary || "对话还短，没有需要概括的。")}</div>`)}
+      ${cell("mood", "w2", "心情", "", `<div class="fade">${r.mood ? `<div class="mood">${esc(r.mood)}</div>` : "—"}${r.onMind.map((x) => `<div style="margin-top:6px;color:var(--mute)">· ${esc(x)}</div>`).join("")}</div>`)}
+      ${cell("day", "w3", "她这一天", r.day ? r.day.date : "", `<div class="fade">${r.day ? r.day.lines.map(([t, x]) => `<div><b style="font:500 12px var(--mono)">${t}</b> ${esc(x)}</div>`).join("") : "还没写过。"}</div>`)}
+      ${cell("memory", "w3", "长期记忆", r.memories.length + " 个", `<div class="chips">${r.memories.map((m) => `<span>${m.name}</span>`).join("")}</div>`)}
+      ${cell("jobs", "w6", "定时任务", r.jobs.length + " 个", r.jobs.length ? `<div class="chips">${r.jobs.map((j) => `<span>${j.at} · ${esc(j.text)}</span>`).join("")}</div>` : `<span class="empty">现在没有排着的。</span>`)}
+    </div>
+    ${danger(r)}
+    ${dr ? `<div class="drawer-mask" data-act="drawer" data-v=""></div><aside class="drawer"><header>${av(r)}<h3>${dr[0]}</h3><span class="lbl">${r.name}</span><button class="btn" data-act="drawer" data-v="">关闭</button></header>${dr[1]}</aside>` : ""}`;
+}
+
+// ---- F：C 的卡片钻入 + B 的主从分栏，全局汇总留在第一层
+function stats() {
+  const mem = ROLES.reduce((n, r) => n + r.memories.length, 0);
+  return `<ul class="stats">${[[GLOBAL.msgs, "消息"], [GLOBAL.roles, "角色"], [SKILLS.length, "技能"], [GLOBAL.images, "图片"], [mem, "记忆"]].map(([n, l]) => `<li><b>${n}</b><span>${l}</span></li>`).join("")}</ul>`;
+}
+function storage() {
+  const total = PARTS.reduce((n, p) => n + p[1], 0);
+  const fmt = (mb) => (mb < 1 ? `${Math.round(mb * 1024)} KB` : `${mb.toFixed(1)} MB`);
+  return `<div class="row"><div><b>占用空间</b><small style="font-family:var(--mono)">~/.yorishiro · 共 ${fmt(total)}</small></div><button class="btn">在访达中显示</button></div>
+    <div class="usage">${PARTS.map(([n, mb], i) => `<i style="flex-grow:${mb};background:${PART_COLORS[i]}"></i>`).join("")}</div>
+    <ul class="usage-key">${PARTS.map(([n, mb], i) => `<li><i style="background:${PART_COLORS[i]}"></i>${n}<span>${fmt(mb)}</span></li>`).join("")}</ul>`;
+}
+function skills() {
+  return `<div class="row"><div><b>技能</b><small>写给她的做事说明，格式和 Claude 的 skill 一样，所有角色共用。对话里以 /名字 开头是指定用它</small></div><button class="btn">打开文件夹</button></div>
+    <div class="card"><ul class="mem">${SKILLS.map(([n, d]) => `<li><div><b>/${n}</b><span>${esc(d)}</span></div></li>`).join("")}</ul></div>`;
+}
+function roleCard(r) {
+  return `<button class="card rcard f-card" data-act="drill" data-v="${r.slug}">
+    <div class="who">${av(r, "l")}<div><b>${r.name}</b></div></div>
+    <div class="stats3"><div><b>${r.msgs}</b><span>消息</span></div><div><b>${r.memories.length}</b><span>记忆</span></div><div><b>${r.jobs.length}</b><span>定时</span></div></div>
+    <small style="color:var(--mute);min-height:2.6em">${esc(r.mood || "还没有心情记录")}</small>
+    <span class="go">进入 →</span></button>`;
+}
+function roleRow(r) {
+  const p = r.msgs ? Math.round((r.summarized / r.msgs) * 100) : 0;
+  const n = (x) => `<span class="num ${x ? "" : "zero"}">${x}</span>`;
+  return `<li><button data-act="drill" data-v="${r.slug}">
+    <span class="nm">${av(r)}<div><b>${r.name}</b><small>${esc(r.mood || "还没有心情记录")}</small></div></span>
+    ${n(r.msgs)}${n(r.memories.length)}${n(r.jobs.length)}
+    <span class="pct"><i style="--p:${p}%"></i>${r.summarized ? p + "%" : "—"}</span>
+    <span class="go">→</span></button></li>`;
+}
+function chronList(r) {
+  if (!r.chronicle.length) return `<p class="empty">还没有。聊过一段、你停下来之后，后台会把这一段记下来</p>`;
+  const days = [];
+  for (const e of r.chronicle) {
+    const d = e.from.slice(0, 10);
+    if (days.length && days[days.length - 1][0] === d) days[days.length - 1][1].push(e);
+    else days.push([d, [e]]);
+  }
+  return days.map(([d, es]) => `<div class="cday"><span class="lbl">${d}</span><div class="card"><ul class="mem">${es.map((e) => {
+    const k = "ch:" + e.id, o = st.open[k], ed = st.open["ed:" + e.id], arm = st.open["del:" + e.id];
+    const body = ed
+      ? `<div class="cedit"><input value="${esc(e.title)}"><textarea rows="5">${esc(e.content)}</textarea><div><button class="btn" data-act="open" data-k="ed:${e.id}">取消</button><button class="btn ink" data-act="open" data-k="ed:${e.id}">保存</button></div></div>`
+      : `<pre>${esc(e.content)}</pre><div class="cacts"><button class="btn" data-act="open" data-k="ed:${e.id}">编辑</button><button class="btn ${arm ? "armed" : ""}" data-act="open" data-k="del:${e.id}">${arm ? "再点一次确认" : "删除"}</button></div>`;
+    return `<li><button data-act="open" data-k="${k}"><i class="chev ${o ? "on" : ""}"></i><b class="ctitle">${esc(e.title)}</b><span>${e.from.slice(11)}–${e.to.slice(11)}</span></button>${o ? body : ""}</li>`;
+  }).join("")}</ul></div></div>`).join("") + `<p class="empty" style="margin-top:10px">一段只写一次，之后的整理不会改写它。清空对话时留着，全部重置才删。${esc(r.name)}自己也能查、改、删</p>`;
+}
+function accordions(r) {
+  const acc = (k, title, hint, body) => `<div class="card acc" ${st.open["C:" + k] ? "open" : ""}><button data-act="open" data-k="C:${k}"><i></i><h4>${title}</h4><small>${hint}</small></button>${st.open["C:" + k] ? `<div>${body}</div>` : ""}</div>`;
+  return `${acc("summary", "对话摘要", r.summary ? `已整理 ${r.summarized} 条 · ${r.summary}` : "还没有", r.summary ? `${summary(r)}<p class="empty" style="margin-top:8px">每轮带给她的「现在进行到哪了」：后台每整理一段，就按最近的对话重新梳理一遍。更早的细节在完整记录里</p>` : summary(r))}
+    ${acc("chronicle", "完整记录", r.chronicle.length ? `${r.chronicle.length} 段 · 最近：${esc(r.chronicle[0].title)}` : "还没有", chronList(r))}
+    ${acc("day", "她的日子", r.day ? `${r.day.date} · ${esc(r.mood)}` : "还没写过", `${day(r)}${mood(r)}`)}
+    ${acc("memory", "长期记忆", r.memories.length ? `${r.memories.length} 个文件 · ${r.memories.map((m) => m.name).join("、")}` : "还没有", `${memList(r)}<div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px"><small style="color:var(--mute);font-size:12px">普通的 md 文件，可以直接改或者删</small><button class="btn" style="min-height:32px;padding:0 12px;font-size:12px">打开文件夹</button></div>`)}
+    ${acc("jobs", "定时任务", r.jobs.length ? r.jobs.map((j) => j.at + " " + j.text).join("；") : "没有", jobs(r))}`;
+}
+function optF() {
+  if (!st.drill) {
+    return `<header><h2 class="h">DATA</h2><p>对话、角色和配置都在本机。模型配在别处时，发给它的内容除外。</p></header>
+      ${stats()}
+      <div style="margin-top:14px">${storage()}${skills()}</div>
+      <div class="sec-h"><h3>角色</h3><small>点进去看她的对话摘要、完整记录、日子、记忆和定时任务</small></div>
+      <div class="card rrows">
+        <div class="th"><span>角色</span><span>消息</span><span>记忆</span><span>定时</span><span>已整理</span><span></span></div>
+        <ul>${ROLES.map(roleRow).join("")}</ul>
+      </div>`;
+  }
+  const r = ROLES.find((x) => x.slug === st.drill);
+  return `<div class="crumb"><button class="btn" data-act="drill" data-v="">← 数据</button><span class="lbl">DATA / <b>${r.name}</b></span></div>
+    <div class="dhead">${av(r, "xl")}<div><h3>${r.name}</h3><span class="lbl">${r.msgs} 条消息</span></div></div>
+    ${accordions(r)}${danger(r)}`;
+}
+
+// ---- E：侧栏二级 + 规格表
+function optE() {
+  if (st.ePage === "*") {
+    return `<header><h2 class="h">DATA</h2><p>全局的数据。每个角色的数据在左边「数据」下面各有一页。</p></header>${globalBar()}
+      <div class="overview">${ROLES.map((r) => `<button class="card" data-act="epage" data-v="${r.slug}">${av(r)}<div><b>${r.name}</b><small>${r.msgs} 条消息 · ${r.memories.length} 个记忆 · ${r.jobs.length} 个定时</small></div><span class="go">→</span></button>`).join("")}</div>`;
+  }
+  const r = ROLES.find((x) => x.slug === st.ePage);
+  return `<div class="ehead">${av(r, "l")}<div><h2>${r.name}</h2><p>${r.msgs} 条消息，最近 ${r.day ? r.day.date : "—"}</p></div>${r.current ? `<span class="tag red">当前对话</span>` : ""}</div>
+    <dl class="spec">
+      <dt><b>对话摘要</b><small>SUMMARY</small></dt><dd>${summary(r)}</dd>
+      <dt><b>她这一天</b><small>${r.day ? r.day.date : "TODAY"}</small></dt><dd>${day(r)}</dd>
+      <dt><b>心情</b><small>MOOD</small></dt><dd>${mood(r)}</dd>
+      <dt><b>长期记忆</b><small>${r.memories.length} FILES</small></dt><dd><div class="card">${memList(r)}</div></dd>
+      <dt><b>定时任务</b><small>SCHEDULE</small></dt><dd>${jobs(r)}</dd>
+    </dl>${danger(r)}`;
+}
+
+function nav() {
+  const items = NAV.map(([n, name]) => `<button aria-pressed="${name === "数据" && !(st.opt === "E")}"><span>${n}</span>${name}</button>`).join("");
+  if (st.opt !== "E") return `<h2>SET<br>TINGS</h2>${items}`;
+  const sub = `<div class="group"><button class="sub" data-act="epage" data-v="*" aria-pressed="${st.ePage === "*"}">概览</button>${ROLES.map((r) => `<button class="sub" data-act="epage" data-v="${r.slug}" aria-pressed="${st.ePage === r.slug}">${r.name}${r.current ? ` <span>·</span>` : ""}</button>`).join("")}</div>`;
+  return `<h2>SET<br>TINGS</h2>${NAV.map(([n, name]) => `<button aria-pressed="${name === "数据"}"><span>${n}</span>${name}</button>`).join("")}${sub}`;
+}
+
+function render() {
+  document.getElementById("picker").innerHTML = OPTIONS.map((o) => `<button data-act="opt" data-v="${o.id}" aria-pressed="${o.id === st.opt}"><b>${o.id}</b><span>${o.name}</span></button>`).join("");
+  const o = OPTIONS.find((x) => x.id === st.opt);
+  document.getElementById("why").innerHTML = `<b>${o.id} · ${o.name}</b><p>${o.why}</p><p>取舍：${o.cost}</p>`;
+  document.getElementById("nav").innerHTML = nav();
+  document.getElementById("body").innerHTML = `<section class="pane">${{ A: optA, B: optB, C: optC, D: optD, E: optE, F: optF }[st.opt]()}</section>`;
+  // 抽屉盖在整个设置窗口上，不跟着内容滚动
+  const win = document.querySelector(".win");
+  win.querySelectorAll(":scope > .drawer, :scope > .drawer-mask").forEach((el) => el.remove());
+  document.querySelectorAll("#body .drawer-mask, #body .drawer").forEach((el) => win.appendChild(el));
+}
+
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-act]");
+  if (!t) return;
+  const v = t.dataset.v;
+  switch (t.dataset.act) {
+    case "opt": Object.assign(st, { opt: v, role: "2b", tab: "overview", drill: null, drawer: null, ePage: "2b", open: {} }); break;
+    case "role": st.role = v; break;
+    case "tab": st.tab = v; break;
+    case "open": st.open[t.dataset.k] = !st.open[t.dataset.k]; break;
+    case "drill": st.drill = v || null; st.open = st.opt === "F" ? { "C:summary": true } : {}; break;
+    case "drawer": st.drawer = v || null; break;
+    case "cycle": { const i = ROLES.findIndex((r) => r.slug === st.role); st.role = ROLES[(i + Number(v) + ROLES.length) % ROLES.length].slug; break; }
+    case "epage": st.ePage = v; break;
+  }
+  render();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.drawer) { st.drawer = null; render(); } });
+render();
+</script>
+</body>
+</html>

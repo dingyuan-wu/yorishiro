@@ -13,8 +13,20 @@ pub fn open_plan(home: &Path, role: &str) -> String {
     if text.lines().any(|l| l.starts_with("[ ]")) { text.trim().to_string() } else { String::new() }
 }
 
-/// 整份替换任务清单。每行要以 `[ ]` 或 `[x]` 开头，其余的行丢掉。
+/// 清掉任务清单（用户放弃了、在别处做完了，或者在界面上关掉）。本来就没有也算清掉
+pub fn clear_plan(home: &Path, role: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(plan_file(home, role)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// 整份替换任务清单。每行要以 `[ ]` 或 `[x]` 开头，其余的行丢掉。传空的就清掉清单
 pub(super) fn write_plan(home: &Path, role: &str, steps: &str) -> Result<String, String> {
+    if steps.trim().is_empty() {
+        clear_plan(home, role).map_err(|e| e.to_string())?;
+        return Ok("The to-do list is cleared.".into());
+    }
     let lines: Vec<String> = steps
         .lines()
         .map(|l| l.trim().trim_start_matches("- ").replace("[X]", "[x]"))

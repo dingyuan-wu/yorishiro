@@ -560,6 +560,94 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .data-list pre { margin: 0 12px 10px; padding: 10px 12px; border-radius: 10px; background: rgba(13,13,13,.05); font: 13px/1.6 inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .data-empty { margin: 0 0 14px; font-size: 12px; color: var(--mute); }
 
+/* ---- 数据页：第一层是汇总和角色卡，点卡片进到这个角色。设计稿见 docs/design/data.html（F） */
+.dp-card { border-radius: 18px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); }
+.dp-av { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--ink); color: var(--lit); font: 800 14px/1 var(--dot); }
+.dp-av.l { width: 54px; height: 54px; font-size: 24px; }
+.dp-av.xl { width: 72px; height: 72px; font-size: 32px; }
+.dp-tag { display: inline-flex; padding: 1px 8px; border-radius: 99px; background: rgba(13,13,13,.07); font: 500 11px var(--mono); color: var(--mute); white-space: nowrap; }
+.dp-tag.red { background: rgba(227,36,27,.1); color: var(--red); }
+.dp-sec { display: flex; align-items: baseline; gap: 10px; margin: 22px 0 10px; }
+.dp-sec h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.dp-sec small { color: var(--mute); font-size: 12px; }
+img.dp-av { object-fit: cover; object-position: 50% 15%; }
+/* 第一层的角色列表：一个角色一行，数据按列对齐 */
+.dp-rows { padding: 4px; margin-bottom: 18px; }
+.dp-th, .dp-rows button { display: grid; grid-template-columns: minmax(0, 1fr) 56px 56px 56px 120px 12px; align-items: center; gap: 12px; }
+.dp-th { padding: 8px 14px 6px; font: 500 11px var(--mono); letter-spacing: .12em; color: var(--mute); }
+.dp-rows ul { margin: 0; padding: 0; list-style: none; }
+.dp-rows li + li { border-top: 1px dashed var(--line); }
+.dp-rows button { width: 100%; padding: 10px 14px; border: 0; border-radius: 14px; background: none; text-align: left; transition: background .2s; }
+.dp-rows button:hover { background: rgba(13,13,13,.05); }
+.dp-rows button:focus-visible { outline: 2px solid var(--red); outline-offset: -2px; }
+.dp-rows .dp-av { width: 42px; height: 42px; font-size: 18px; }
+.dp-nm { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dp-nm div { min-width: 0; }
+.dp-nm b { display: block; font: 800 18px/1.2 var(--dot); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dp-nm small { display: block; overflow: hidden; color: var(--mute); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.dp-num { font: 800 20px/1 var(--dot); }
+.dp-num.zero { color: #B9B9B4; }
+.dp-pct { display: flex; align-items: center; gap: 8px; font: 11px var(--mono); color: var(--mute); }
+.dp-pct i { flex: 1; min-width: 40px; height: 5px; border-radius: 99px; background: rgba(13,13,13,.08); overflow: hidden; }
+.dp-pct i::before { content: ""; display: block; height: 100%; width: var(--p); background: var(--ink); }
+/* 箭头：收起朝右，展开朝下。不用 + / ×，免得看成新增和删除 */
+.dp-chev, .dp-fold details > summary::before { flex: none; width: 7px; height: 7px; border-right: 1.5px solid var(--mute); border-bottom: 1.5px solid var(--mute); transform: rotate(-45deg); transition: transform .25s var(--ease); }
+.dp-fold > button[aria-expanded="true"] .dp-chev, .dp-fold details[open] > summary::before { transform: rotate(45deg); }
+.dp-fold details > summary::before { content: ""; align-self: center; }
+.dp-rows button:hover .dp-chev { border-color: var(--red); }
+.dp-crumb { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; padding-right: 110px; }
+.dp-crumb .btn { min-height: 34px; padding: 0 14px; font-size: 13px; }
+.dp-crumb b { color: var(--ink); }
+.dp-head { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
+.dp-head h3 { margin: 0 0 6px; font: 900 40px/1 var(--dot); }
+.dp-fold + .dp-fold { margin-top: 8px; }
+.dp-fold > button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border: 0; border-radius: 18px; background: none; text-align: left; }
+.dp-fold > button:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.dp-fold h4 { flex: none; margin: 0; font-size: 14px; font-weight: 600; }
+.dp-fold > button small { flex: 1; min-width: 0; color: var(--mute); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dp-fold > div { padding: 0 16px 16px; }
+.dp-fold .data-list { margin: 0; padding: 0; box-shadow: none; background: none; }
+.dp-fold .data-empty { margin: 10px 0 0; }
+.dp-quote { margin: 0; padding: 14px 16px; border-left: 3px solid var(--red); border-radius: 0 14px 14px 0; background: rgba(13,13,13,.04); line-height: 1.75; white-space: pre-wrap; }
+.dp-cover { display: flex; align-items: center; gap: 10px; margin-top: 10px; font: 11px var(--mono); color: var(--mute); }
+.dp-cover .dp-pct { flex: 1; }
+.dp-tl { display: grid; margin: 0 0 6px; padding: 0; list-style: none; }
+.dp-tl li { display: grid; grid-template-columns: 54px 14px 1fr; gap: 8px; }
+.dp-tl li > span { padding-top: 2px; font: 500 12px var(--mono); color: var(--mute); }
+.dp-tl li > i { position: relative; }
+.dp-tl li > i::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.dp-tl li > i::after { content: ""; position: absolute; left: 2px; top: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
+.dp-tl li.mind > i::after { background: var(--red); }
+.dp-tl li > p { margin: 0 0 12px; }
+.dp-mood { display: flex; align-items: baseline; gap: 10px; }
+.dp-mood::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 4px rgba(227,36,27,.15); transform: translateY(-1px); }
+.dp-minds { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.dp-minds li { padding: 8px 12px; border-radius: 12px; background: rgba(13,13,13,.04); font-size: 13px; }
+.dp-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.dp-chips span { padding: 4px 10px; border-radius: 99px; background: rgba(13,13,13,.06); font: 500 12px var(--mono); }
+.dp-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
+.dp-foot small { font-size: 12px; color: var(--mute); }
+.dp-jobs { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.dp-jobs li { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 12px; border-radius: 12px; background: rgba(13,13,13,.04); }
+.dp-jobs time { flex: none; padding: 3px 8px; border-radius: 8px; background: var(--ink); color: var(--lit); font: 500 12px var(--mono); }
+.dp-jobs span { flex: 1; min-width: 0; font-size: 13px; }
+.dp-jobs em { font: normal 500 11px var(--mono); color: var(--mute); }
+/* 完整记录：按天分组，每段点开看全文，可以就地改、删 */
+.dp-day + .dp-day { margin-top: 12px; }
+.dp-day > .mono { display: block; margin: 0 0 6px 4px; }
+.dp-fold .dp-day .data-list { margin: 0; }
+.dp-ctitle { font: 600 13px/1.4 "IBM Plex Sans", "Noto Sans SC", sans-serif !important; }
+.dp-acts, .dp-edit > div { display: flex; justify-content: flex-end; gap: 8px; margin: 0 12px 10px; }
+.dp-edit { display: grid; gap: 8px; margin: 0 12px 10px; }
+.dp-edit > div { margin: 0; }
+.dp-edit input.me-text { padding: 8px 12px; font-weight: 600; }
+.dp-danger { display: flex; align-items: center; gap: 12px; margin-top: 22px; padding: 14px 16px; border-radius: 16px; box-shadow: inset 0 0 0 1px rgba(227,36,27,.35); }
+.dp-danger > div { flex: 1; min-width: 0; }
+.dp-danger b { display: block; font-weight: 600; }
+.dp-danger small { font-size: 12px; color: var(--mute); }
+.dp-danger .btn { min-height: 36px; font-size: 13px; }
+.dp-danger .btn:not(.warn) { background: none; box-shadow: inset 0 0 0 1px var(--red); color: var(--red); }
+
 /* ---- 侧栏：上下文的组成 */
 .ctx { margin-top: auto; font: 12px var(--mono); }
 .ctx + .specs { margin-top: 0; }
@@ -582,6 +670,10 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 
 /* ---- 任务清单：她自己列的步骤，做完一步勾一步 */
 .plan { align-self: flex-start; flex: none; max-width: 80%; margin: 0; padding: 10px 16px; list-style: none; border-radius: 16px; background: rgba(13,13,13,.05); font-size: 13px; }
+.plan { display: flex; align-items: flex-start; gap: 12px; }
+.plan ol { margin: 0; padding: 0; list-style: none; }
+.plan-x { flex: none; border: 0; padding: 0 2px; background: none; color: var(--mute); font-size: 16px; line-height: 1.2; cursor: pointer; }
+.plan-x:hover { color: var(--ink); }
 .plan li { display: flex; align-items: baseline; gap: 9px; }
 .plan li + li { margin-top: 3px; }
 .plan li i { flex: none; width: 10px; height: 10px; border-radius: 3px; box-shadow: inset 0 0 0 1.5px var(--mute); transform: translateY(1px); }
@@ -629,7 +721,10 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 
 /* ---- 后台正在做的事：输入框上方的一条，一直看得到 */
 .jobs { display: grid; gap: 4px; list-style: none; margin: 0 14px 8px; padding: 8px 14px; border-radius: 16px; background: var(--ink); color: var(--lit); font-size: 12px; animation: rise .35s var(--ease) both; }
-.jobs li { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.jobs li { min-width: 0; }
+.jobs summary { display: flex; align-items: center; gap: 9px; min-width: 0; cursor: pointer; list-style: none; }
+.jobs summary::-webkit-details-marker { display: none; }
+.jobs pre { margin: 6px 0 2px 17px; max-height: 40vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono); opacity: .85; user-select: text; }
 .jobs i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); animation: pulse .9s infinite; }
 .jobs b { flex: none; font-weight: 500; }
 .jobs span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }

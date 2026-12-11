@@ -20,8 +20,9 @@ impl<A: Approver> Tools<'_, A> {
         out.push(Spec {
             name: "plan",
             description: "Write or update your to-do list for a task that takes several steps. Call it before you start, and again each time a step is finished. \
-                          Send the whole list every time. It is shown to the user and kept for you across messages.",
-            parameters: json!({"type": "object", "properties": {"steps": {"type": "string", "description": "One step per line, each starting with [ ] if still to do or [x] if done. For example:\n[x] read the notes\n[ ] write the summary"}}, "required": ["steps"]}),
+                          Send the whole list every time. It is shown to the user and kept for you across messages. \
+                          When the user gives the task up, or it was finished somewhere else, clear the list by sending empty steps.",
+            parameters: json!({"type": "object", "properties": {"steps": {"type": "string", "description": "One step per line, each starting with [ ] if still to do or [x] if done. For example:\n[x] read the notes\n[ ] write the summary\nAn empty string clears the list."}}, "required": ["steps"]}),
             risk: Risk::Read,
             timeout: short,
         });
@@ -58,6 +59,42 @@ impl<A: Approver> Tools<'_, A> {
                 timeout: short,
             },
         ]);
+        // 完整记录：有了才给。查是核心工具，改和删放在按需加载的组里
+        if crate::chronicle::any(&crate::chronicle::dir(self.home, self.role)) {
+            let id = json!({"type": "string", "description": "The entry's id as chronicle_read shows it, for example 2026-12-10-01."});
+            out.extend([
+                Spec {
+                    name: "chronicle_read",
+                    description: "Look things up in your chronicle: the record of your earlier conversations with the user, one entry per stretch, kept after the chat has scrolled away. \
+                                  Give a date and/or words to search, an id to open one entry, or nothing to list the latest titles.",
+                    parameters: json!({"type": "object", "properties": {
+                        "query": {"type": "string", "description": "Words to look for (any of them)."},
+                        "date": {"type": "string", "description": "A day (YYYY-MM-DD) or a month (YYYY-MM)."},
+                        "id": id
+                    }}),
+                    risk: Risk::Read,
+                    timeout: short,
+                },
+                Spec {
+                    name: "chronicle_write",
+                    description: "Correct an entry in your chronicle when it is wrong, or when the user asks you to change it. Replaces the entry's content (and its title if you give one); its time stays.",
+                    parameters: json!({"type": "object", "properties": {
+                        "id": id,
+                        "title": {"type": "string", "description": "A new title, or leave it out to keep the old one."},
+                        "content": {"type": "string", "description": "The whole corrected entry, in the same style: neutral third person, in Chinese."}
+                    }, "required": ["id", "content"]}),
+                    risk: Risk::Read,
+                    timeout: short,
+                },
+                Spec {
+                    name: "chronicle_delete",
+                    description: "Delete an entry from your chronicle, when the user asks you to forget it. The user is asked to confirm.",
+                    parameters: json!({"type": "object", "properties": {"id": id}, "required": ["id"]}),
+                    risk: Risk::Write,
+                    timeout: short,
+                },
+            ]);
+        }
         if !file_dirs(self.cfg).is_empty() {
             out.push(Spec {
                 name: "list_dir",

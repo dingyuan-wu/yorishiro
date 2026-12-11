@@ -8,11 +8,10 @@ use crate::context::{self, ChatMessage};
 use crate::db::{Db, Message, ToolRecord};
 use crate::image::{self, ImageRequest, ImageServer};
 use crate::tool::{self, Approver, Card, Decision, NoApprover, Tools};
-use crate::{judge, library, life, mcp, memory, profile, role, schedule, skill, subagent, suggest};
+use crate::{chronicle, judge, library, life, mcp, memory, profile, role, schedule, skill, subagent, suggest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -43,8 +42,6 @@ pub struct Engine {
     /// 本机模型同时跑两轮只会互相拖慢、抢内存，同一个角色两轮交错还会把顺序弄乱
     // ponytail: 全局一把锁，云端模型也跟着排队；要让云端并行，按模型的 base_url 分锁
     pub turn: tokio::sync::Mutex<()>,
-    /// 正在概括旧对话。同一时间只跑一次，免得两轮对话概括同一批消息
-    pub consolidating: AtomicBool,
     emit: OnceLock<Box<dyn Fn(Event) + Send + Sync>>,
     /// 把画图这类事交到后台去做的一方（界面层设的，做完由 `run_job` 让她开口）
     jobs: OnceLock<JobHook>,
@@ -162,6 +159,9 @@ impl Drop for Running<'_> {
     }
 }
 
+/// 手动压缩时最多先整理几段（一段最多一天、`life::DIGEST_BATCH` 条）；没整理完的下次再压
+const COMPACT_ROUNDS: usize = 10;
+
 /// 后台的一次模型调用最多等多久。本机模型卡在半路时不能一直占着队
 const BACKGROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// 她主动说一句最多等多久（可能要先画一张图）
@@ -183,7 +183,7 @@ pub struct ContextUsage {
     pub messages: usize,
 }
 
-/// 回复交出去之后在后台做的几件事：概括挤出窗口的旧消息、猜下一句、判断情绪
+/// 回复交出去之后在后台做的几件事：整理已经挤出窗口的那一段、猜下一句、判断情绪
 pub struct AfterReply {
     cfg: Config,
     slug: String,
@@ -194,21 +194,21 @@ pub struct AfterReply {
     reply: String,
     /// 猜下一句要用的历史；不猜时为空
     history: Option<Vec<Message>>,
-    job: Option<memory::Job>,
+    /// 有消息挤出了窗口还没整理过：（对话线，该整理的那一段）
+    tidy: Option<(i64, Vec<Message>)>,
 }
 
 impl AfterReply {
     pub async fn run(self, engine: &Engine) {
-        let Self { cfg, slug, name, id, text, reply, history, job } = self;
+        let Self { cfg, slug, name, id, text, reply, history, tidy } = self;
         let summarize = async {
-            let Some(job) = job else { return };
-            // 概括失败就算了，这批消息下一轮还会再试
-            if let Ok(summary) = background!(engine, &cfg, |c| memory::summarize(&c, &name, &job)) {
-                if let Ok(db) = engine.db.lock() {
-                    let _ = memory::apply(&db, &job, &summary);
-                }
+            let Some((thread, stretch)) = tidy else { return };
+            // 她又在回复、或者后台循环正在整理她：交给下一轮或后台循环。整理失败也一样，下次再试
+            if engine.busy(&slug) {
+                return;
             }
-            engine.consolidating.store(false, Ordering::SeqCst);
+            let Ok((_, _running)) = engine.hold(&slug, format!("tend:{slug}")) else { return };
+            let _ = engine.digest(&cfg, &slug, &name, thread, &stretch).await;
         };
         let guess = async {
             let Some(history) = &history else { return };
@@ -304,7 +304,6 @@ impl Engine {
             db: Mutex::new(db),
             running: Mutex::default(),
             turn: Default::default(),
-            consolidating: AtomicBool::new(false),
             emit: OnceLock::new(),
             jobs: OnceLock::new(),
         })
@@ -364,6 +363,7 @@ impl Engine {
             abilities: &Tools::new(cfg, &self.images, &NoApprover, &self.dir).with_mcp(&mcp::cached(&cfg.mcp)).abilities(),
             plan: &tool::open_plan(&self.dir, &role.slug),
             life: &life::note(&self.dir, &role.slug, &today()),
+            chronicle: chronicle::any(&chronicle::dir(&self.dir, &role.slug)),
         };
         // 用户写的关于自己的档案跟在人设后面，所有角色都带
         let prompt = context::with_user(&role.prompt, &profile::load(&self.dir));
@@ -405,42 +405,72 @@ impl Engine {
         })
     }
 
-    /// 手动压缩：除了最近几条，还没概括的对话全部并进摘要，之后不再带原文。
-    /// 返回压了多少条；没什么可压的返回 0。
+    /// 手动压缩：除了最近几条，之前的对话不再带原文，靠摘要和完整记录。
+    /// 压之前先把还没整理过的整理掉（一天一段地来），整理不到的不压。返回压了多少条；没什么可压的返回 0。
     pub async fn compact(&self, role: &str) -> Result<usize, String> {
         let persona = role::persona(&self.dir, role).map_err(err)?;
+        let (slug, name) = (persona.role.slug, persona.role.name);
         let cfg = config::load(&self.dir).map_err(err)?;
-        let job = {
+        let (thread, old) = {
             let db = self.db.lock().map_err(err)?;
-            let thread = db.main_thread(role).map_err(err)?;
-            memory::compact_job(&db, thread, &db.history(thread).map_err(err)?).map_err(err)?
+            let thread = db.main_thread(&slug).map_err(err)?;
+            let history = db.history(thread).map_err(err)?;
+            let live = context::live(&history, db.summary(thread).map_err(err)?.map_or(0, |s| s.0));
+            (thread, live[..live.len().saturating_sub(memory::KEEP)].to_vec())
         };
-        let Some(job) = job else { return Ok(0) };
-        if self.consolidating.swap(true, Ordering::SeqCst) {
-            return Err("正在整理摘要，稍后再试".into());
+        let Some(target) = old.last().map(|m| m.id).filter(|_| old.iter().any(|m| m.in_context)) else { return Ok(0) };
+        if self.busy(&slug) {
+            return Err("她正在回复或者在整理，稍后再试".into());
         }
-        let summary = background!(self, &cfg, |c| memory::summarize(&c, &persona.role.name, &job));
-        self.consolidating.store(false, Ordering::SeqCst);
-        let summary = summary?;
-        // 模型什么都没给就不动：写回去的话这些消息既没有原文也没有摘要
-        if summary.trim().is_empty() {
-            return Err("模型没有给出摘要，对话没有动".into());
+        let _running = self.hold(&slug, format!("tend:{slug}"))?.1;
+        for _ in 0..COMPACT_ROUNDS {
+            let stretch = {
+                let db = self.db.lock().map_err(err)?;
+                let digested = db.digested(thread).map_err(err)?;
+                if digested >= target {
+                    break;
+                }
+                life::stretch(&db.history(thread).map_err(err)?, digested).to_vec()
+            };
+            if let Err(e) = self.digest(&cfg, &slug, &name, thread, &stretch).await {
+                // 已经整理好的那部分照样压掉
+                self.log_error(&format!("压缩前整理 {slug} 失败：{e}"));
+                break;
+            }
         }
-        memory::apply(&*self.db.lock().map_err(err)?, &job, &summary).map_err(err)?;
-        Ok(job.messages.len())
+        let db = self.db.lock().map_err(err)?;
+        let cut = target.min(db.digested(thread).map_err(err)?);
+        let n = old.iter().filter(|m| m.id <= cut).count();
+        if n == 0 {
+            return Err("整理没有成功，对话没有动".into());
+        }
+        let summary = db.summary(thread).map_err(err)?.unwrap_or_default().1;
+        db.set_summary(thread, cut, &summary).map_err(err)?;
+        Ok(n)
     }
 
-    /// 重置和一个角色的对话：消息、工具调用记录、摘要和任务清单都清掉；`memory` 为真时连她的长期记忆、
+    /// 整理一段（见 `life::stretch`）：一次调用写长期记忆、完整记录、摘要和她的状态，再记下整理到了哪。
+    /// 调用方负责占着这个角色，免得同时整理两次、或者整理到一半被清空
+    async fn digest(&self, cfg: &Config, slug: &str, name: &str, thread: i64, stretch: &[Message]) -> Result<(), String> {
+        let Some(last) = stretch.last().map(|m| m.id) else { return Ok(()) };
+        let summary = self.db.lock().map_err(err)?.summary(thread).map_err(err)?.unwrap_or_default().1;
+        let out = background!(self, cfg, |c| life::digest(&c, &self.dir, slug, name, &summary, stretch))?;
+        let db = self.db.lock().map_err(err)?;
+        db.set_digested(thread, last).map_err(err)?;
+        if let Some(summary) = out.summary {
+            db.set_summary_text(thread, &summary).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// 重置和一个角色的对话：消息、工具调用记录、摘要和任务清单都清掉；`memory` 为真时连她的长期记忆（包括完整记录）、
     /// 她的日子和状态一起。删了就找不回来。她产出的图片和文件留在磁盘上，定时任务也不动。返回删了几条消息
     pub fn reset_role(&self, role: &str, memory: bool) -> Result<usize, String> {
         // 目录名要是真的角色，免得界面传别的东西进来删错地方
         let slug = role::persona(&self.dir, role).map_err(err)?.role.slug;
+        // 整理时也占着她：这时清掉，整理完又会把旧内容写回来
         if self.busy(&slug) {
             return Err("她正在回复或者在整理，等一会儿再清".into());
-        }
-        // 后台正在把旧消息概括进摘要：这时清掉，概括完又会把旧内容写回来
-        if self.consolidating.load(Ordering::SeqCst) {
-            return Err("正在整理旧对话，过几秒再试".into());
         }
         let db = self.db.lock().map_err(err)?;
         let n = db.clear(db.main_thread(&slug).map_err(err)?).map_err(err)?;
@@ -518,7 +548,7 @@ impl Engine {
         let (mcp_tools, _) = mcp::catalog(&cfg.mcp, false).await;
 
         // 锁只在同步段内持有，不跨 await
-        let (thread, messages, job, attached, preload, taint) = {
+        let (thread, messages, tidy, attached, preload, taint) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
             let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n)).collect::<crate::Result<Vec<_>>>().map_err(err)?;
@@ -529,11 +559,15 @@ impl Engine {
             let history = db.history(thread).map_err(err)?;
             let (messages, budget) = self.prepare(&db, &cfg, &persona, thread, &history, cfg.history_budget)?;
             let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
+            // 有消息已经挤出窗口、还没整理过：回复之后就把这一段整理掉，不等用户停下来，免得它既不在原文里也不在摘要里
+            let digested = db.digested(thread).map_err(err)?;
+            let live = context::live(&history, upto);
+            let left = live[..context::window_start(live, budget)].iter().any(|m| m.id > digested);
+            let tidy = left.then(|| (thread, life::stretch(&history, digested).to_vec()));
             // 用户最近发来的图：她画图时可以拿来当参考图。和发给模型看的是同一条（见 context）
             let attached = history.iter().rev().find(|m| m.in_context && m.sender == "user" && !m.images.is_empty()).map(|m| m.images.clone()).unwrap_or_default();
             let preload = recent_tool_groups(&history);
-            // 有没有挤出窗口、该概括进摘要的消息。回复之后再去做
-            (thread, messages, memory::job(&db, thread, context::live(&history, upto), budget).map_err(err)?, attached, preload, recent_taint(&history))
+            (thread, messages, tidy, attached, preload, recent_taint(&history))
         };
 
         // 工具按需加载：闲聊时只带核心工具，办事时模型自己 load_tools；最近用过的分组先带上
@@ -547,6 +581,7 @@ impl Engine {
                 let db = self.db.lock().map_err(err)?;
                 let message = db.append(thread, "assistant", "（停止了）").map_err(err)?;
                 db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
+                db.set_steps(message.id, &outcome.steps).map_err(err)?;
             }
             return Ok(None);
         }
@@ -559,6 +594,8 @@ impl Engine {
             message.model = model.map_or_else(|| model_name(&cfg), String::from);
             db.set_model(message.id, &message.model).map_err(err)?;
             message.tools = outcome.calls;
+            db.set_steps(message.id, &outcome.steps).map_err(err)?;
+            message.steps = outcome.steps;
             if !outcome.thinking.is_empty() {
                 db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
                 message.thinking = outcome.thinking;
@@ -567,7 +604,7 @@ impl Engine {
         };
         let after = AfterReply {
             history: if cfg.suggest { Some(self.db.lock().map_err(err)?.history(thread).map_err(err)?) } else { None },
-            job: job.filter(|_| !self.consolidating.swap(true, Ordering::SeqCst)),
+            tidy,
             slug: role.slug.clone(),
             name: role.name.clone(),
             id: message.id,
@@ -660,6 +697,7 @@ impl Engine {
         // 模型没说出话来也要把结果交出去，不然画好的图、到点的提醒就没人知道了
         let text = if outcome.text.trim().is_empty() { fallback.to_string() } else { outcome.text };
         records.extend(outcome.calls);
+        let steps = outcome.steps;
         // 什么都没有要交代的（主动开口时模型一句话也没说），不存一条空消息
         if text.trim().is_empty() && records.is_empty() {
             return Ok(None);
@@ -670,7 +708,9 @@ impl Engine {
             db.add_tool_calls(message.id, &records).map_err(err)?;
             message.model = model_name(cfg);
             db.set_model(message.id, &message.model).map_err(err)?;
+            db.set_steps(message.id, &steps).map_err(err)?;
             message.tools = records;
+            message.steps = steps;
             message
         };
         self.emit(Event::Spoke { role: slug.to_string(), message: message.clone() });
@@ -823,7 +863,8 @@ impl Engine {
     }
 
     /// 后台整理，一次只做一件，做完就回去，下一次再看下一件：
-    /// - 把聊过的话整理进记忆和她的状态：用户停下来十分钟后；配了后台模型（不占本机）时攒够十句也整理
+    /// - 把聊过的一段整理进记忆、完整记录、摘要和她的状态（见 `life::stretch`，一段不跨天）：
+    ///   用户停下来十分钟后；已经过去的一天不用等；配了后台模型（不占本机）时攒够十句也整理
     /// - 给最近三天聊过的角色写今天的日子，早上六点以后
     ///
     /// `failed` 记着哪件事什么时候失败过，十分钟内不再试
@@ -839,28 +880,24 @@ impl Engine {
             let (thread, pending, last_at, summary) = {
                 let db = self.db.lock().map_err(err)?;
                 let thread = db.main_thread(&r.slug).map_err(err)?;
-                let upto = db.digested(thread).map_err(err)?;
                 let history = db.history(thread).map_err(err)?;
                 let last_at = history.last().map_or(0, |m| m.created_at);
-                let pending: Vec<Message> = history.into_iter().filter(|m| m.id > upto).take(life::DIGEST_BATCH).collect();
+                let pending = life::stretch(&history, db.digested(thread).map_err(err)?).to_vec();
                 (thread, pending, last_at, db.summary(thread).map_err(err)?.unwrap_or_default().1)
             };
             let users = pending.iter().filter(|m| m.sender == "user").count();
-            // 满满一批里全是她说的（用户不在时连着到点的提醒）：没什么可整理的，直接跳过，不然后面的永远排不进来
-            if users == 0 && pending.len() == life::DIGEST_BATCH {
+            let past = life::is_past(&pending, &date);
+            // 一段里全是她说的（用户不在时连着到点的提醒）：没什么可整理的，满一批或者那天已经过去了就直接跳过，不然后面的永远排不进来
+            if users == 0 && (pending.len() == life::DIGEST_BATCH || past) {
                 self.db.lock().map_err(err)?.set_digested(thread, pending.last().map_or(0, |m| m.id)).map_err(err)?;
                 return Ok(());
             }
             let key = format!("{}:digest", r.slug);
-            if users > 0 && (idle || (users >= 10 && cfg.background().is_some())) && !cooling(failed, &key) {
-                let upto = pending.last().map_or(0, |m| m.id);
+            if users > 0 && (idle || past || (users >= 10 && cfg.background().is_some())) && !cooling(failed, &key) {
                 // 整理期间占着这个角色：这时清空她，整理完又会把记忆写回来
                 let _running = self.hold(&r.slug, format!("tend:{}", r.slug))?.1;
-                match background!(self, &cfg, |c| life::digest(&c, &self.dir, &r.slug, &r.name, &pending)) {
-                    Ok(_) => self.db.lock().map_err(err)?.set_digested(thread, upto).map_err(err)?,
-                    Err(_) => {
-                        failed.insert(key, now);
-                    }
+                if self.digest(&cfg, &r.slug, &r.name, thread, &pending).await.is_err() {
+                    failed.insert(key, now);
                 }
                 return Ok(());
             }

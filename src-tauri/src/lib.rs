@@ -14,7 +14,7 @@ use yorishiro_core::engine::{ContextUsage, Engine, Event, Ticker, Tidy};
 use yorishiro_core::image::{self, Image, ImageRequest, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::tool::{Approver, Card, Decision, Pending};
-use yorishiro_core::{config, library, llm, mcp, memory, profile, role, schedule, skill};
+use yorishiro_core::{chronicle, config, library, life, llm, mcp, memory, profile, role, schedule, skill};
 
 /// 内核的运行时，加上只和界面有关的几样。字段和方法大多在 `Engine` 上，借 Deref 直接用
 struct App {
@@ -261,12 +261,16 @@ fn open_library_item(app: State<App>, role: String, target: String) -> Result<()
 
 /// 在访达里打开数据目录，或者它下面的某一个子目录。
 #[tauri::command]
-fn open_data_dir(app: State<App>, sub: Option<String>) -> Result<(), String> {
-    let dir = match sub.as_deref() {
+fn open_data_dir(app: State<App>, sub: Option<String>, role: Option<String>) -> Result<(), String> {
+    let mut dir = match sub.as_deref() {
         None => app.dir.clone(),
         Some(sub @ ("memory" | "skills" | "images" | "roles")) => app.dir.join(sub),
         Some(other) => return Err(format!("不认识的目录 {other}")),
     };
+    // 记忆每个角色各一份：给了角色就直接打开她那一份
+    if let (Some("memory"), Some(r)) = (sub.as_deref(), role.as_deref()) {
+        dir = dir.join(slug(r)?);
+    }
     std::fs::create_dir_all(&dir).map_err(err)?;
     // ponytail: 只支持 macOS；要跨平台时换 tauri-plugin-opener
     std::process::Command::new("open").arg(dir).spawn().map(drop).map_err(err)
@@ -283,41 +287,101 @@ fn usage(path: &Path) -> (u64, u64) {
     }
 }
 
-/// 设置的数据页：数据目录里有什么、各占多少
+/// 设置的数据页第一层：数据目录里有什么、各占多少，和每个角色一张卡
 #[derive(Serialize)]
 struct Overview {
     dir: String,
     /// （名字，字节数，文件数），按界面显示的顺序
     parts: Vec<(&'static str, u64, u64)>,
     messages: i64,
-    roles: usize,
-    memories: Vec<memory::Entry>,
+    roles: Vec<RoleStat>,
     skills: Vec<skill::Skill>,
 }
 
+/// 数据页上一个角色的卡片
+#[derive(Serialize)]
+struct RoleStat {
+    slug: String,
+    name: String,
+    messages: usize,
+    /// 其中已经整理过的（进了摘要和完整记录）
+    summarized: usize,
+    memories: usize,
+    mood: String,
+}
+
 #[tauri::command]
-fn data_overview(app: State<App>, role: Option<String>) -> Result<Overview, String> {
+fn data_overview(app: State<App>) -> Result<Overview, String> {
     let d = &app.dir;
     let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
     let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&d.join(sub)); (*name, bytes, files) }).collect();
     let (total, files) = usage(d);
     let (known, known_files) = parts.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
     parts.push(("其他", total.saturating_sub(known), files.saturating_sub(known_files)));
-    Ok(Overview {
-        dir: d.display().to_string(),
-        parts,
-        messages: app.db.lock().map_err(err)?.message_count().map_err(err)?,
-        roles: role::list(d).map_err(err)?.len(),
-        // 记忆每个角色各一份，这里给的是当前角色的
-        memories: match role.as_deref().map(slug).transpose()? {
-            Some(r) => memory::list(&memory::dir(d, r)),
-            None => vec![],
-        },
-        skills: skill::list(d),
+    let db = app.db.lock().map_err(err)?;
+    let mut roles = vec![];
+    for r in role::list(d).map_err(err)? {
+        let thread = db.main_thread(&r.slug).map_err(err)?;
+        let (history, digested) = (db.history(thread).map_err(err)?, db.digested(thread).map_err(err)?);
+        roles.push(RoleStat {
+            messages: history.len(),
+            summarized: history.iter().filter(|m| m.id <= digested).count(),
+            memories: memory::list(&memory::dir(d, &r.slug)).len(),
+            mood: life::state(d, &r.slug).mood,
+            slug: r.slug,
+            name: r.name,
+        });
+    }
+    Ok(Overview { dir: d.display().to_string(), parts, messages: db.message_count().map_err(err)?, roles, skills: skill::list(d) })
+}
+
+/// 数据页点进一个角色看到的：摘要、完整记录、她的日子和状态、长期记忆
+#[derive(Serialize)]
+struct RoleData {
+    /// 带给模型的摘要
+    summary: String,
+    /// 整理过多少条消息
+    summarized: usize,
+    /// 完整记录，新的在前
+    chronicle: Vec<chronicle::Entry>,
+    /// 心情、惦记的事、要记得的日子
+    state: life::State,
+    /// 最近写过的一天：（日期，内容）
+    day: Option<(String, String)>,
+    memories: Vec<memory::Entry>,
+}
+
+#[tauri::command]
+fn role_data(app: State<App>, role: String) -> Result<RoleData, String> {
+    let (d, r) = (&app.dir, slug(&role)?);
+    let db = app.db.lock().map_err(err)?;
+    let thread = db.main_thread(r).map_err(err)?;
+    let summary = db.summary(thread).map_err(err)?.unwrap_or_default().1;
+    let digested = db.digested(thread).map_err(err)?;
+    let mut entries = chronicle::list(&chronicle::dir(d, r));
+    entries.reverse();
+    Ok(RoleData {
+        summary,
+        summarized: db.history(thread).map_err(err)?.iter().filter(|m| m.id <= digested).count(),
+        chronicle: entries,
+        state: life::state(d, r),
+        day: life::latest_day(d, r),
+        memories: memory::list(&memory::dir(d, r)),
     })
 }
 
-/// 手动压缩：除了最近几条，还没概括的对话全部并进摘要，之后不再带原文。返回压了多少条
+/// 改完整记录里的一段（数据页上用户自己改）
+#[tauri::command]
+fn chronicle_save(app: State<App>, role: String, id: String, title: String, content: String) -> Result<(), String> {
+    chronicle::update(&chronicle::dir(&app.dir, slug(&role)?), &id, Some(&title), &content).map(drop)
+}
+
+#[tauri::command]
+fn chronicle_delete(app: State<App>, role: String, id: String) -> Result<(), String> {
+    chronicle::delete(&chronicle::dir(&app.dir, slug(&role)?), &id).map(drop)
+}
+
+/// 手动压缩：除了最近几条，之前的对话先整理好，之后不再带原文（靠摘要和完整记录）。返回压了多少条
 #[tauri::command]
 async fn compact(app: State<'_, App>, role: String) -> Result<usize, String> {
     app.engine.compact(&role).await
@@ -379,6 +443,8 @@ struct Background {
     /// image / task
     kind: &'static str,
     title: String,
+    /// 点开后看的全部参数
+    detail: String,
     /// running / done / failed
     state: &'static str,
 }
@@ -402,7 +468,7 @@ impl Spawn for Spawner {
         let (handle, role, model) = (self.handle.clone(), self.role.clone(), self.model.clone());
         tauri::async_runtime::spawn(async move {
             let id = handle.state::<App>().jobs.fetch_add(1, Ordering::SeqCst) + 1;
-            let event = |state| Background { id, role: role.clone(), kind: job.kind(), title: job.title(), state };
+            let event = |state| Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state };
             let _ = handle.emit("background", event("running"));
             let ok = handle.state::<App>().run_job(&role, model.as_deref(), &job).await.is_ok();
             let _ = handle.emit("background", event(if ok { "done" } else { "failed" }));
@@ -461,6 +527,12 @@ fn cancel_schedule(app: State<App>, id: u64) -> Result<(), String> {
 #[tauri::command]
 fn plan(app: State<App>, role: String) -> Result<Vec<String>, String> {
     Ok(yorishiro_core::tool::open_plan(&app.dir, slug(&role)?).lines().map(Into::into).collect())
+}
+
+/// 在界面上关掉任务清单
+#[tauri::command]
+fn clear_plan(app: State<App>, role: String) -> Result<(), String> {
+    yorishiro_core::tool::clear_plan(&app.dir, slug(&role)?).map_err(|e| e.to_string())
 }
 
 // 参数是界面传过来的各个字段，Tauri 命令按名字取，拆成结构体反而要界面那边一起改
@@ -557,6 +629,7 @@ pub fn run() {
             previews,
             context_usage,
             plan,
+            clear_plan,
             schedules,
             mcp_status,
             test_mcp,
@@ -572,6 +645,9 @@ pub fn run() {
             tool_image,
             open_data_dir,
             data_overview,
+            role_data,
+            chronicle_save,
+            chronicle_delete,
             library,
             open_library_item,
             image_status,

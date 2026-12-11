@@ -15,7 +15,7 @@ use yorishiro_core::agent::{self, Cancel, Event};
 use yorishiro_core::db::Db;
 use yorishiro_core::image::ImageServer;
 use yorishiro_core::tool::{Approver, Card, Decision, Tools};
-use yorishiro_core::{config, context, judge, mcp, memory, profile, role, skill, suggest};
+use yorishiro_core::{config, context, judge, life, mcp, memory, profile, role, skill, suggest};
 
 /// (名字, 要看的点, 一轮或几轮用户说的话)。`{dir}` 会换成临时目录。
 const TASKS: &[(&str, &str, &[&str])] = &[
@@ -275,15 +275,20 @@ fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role
         };
         println!("    {}：{}   [{:.1}s]", persona.role.name, reply.replace('\n', "\n        "), start.elapsed().as_secs_f32());
         db.append(thread, "assistant", &reply).unwrap();
-        // 应用里这一步在回复之后的后台做
+        // 应用里这一步在回复之后的后台做：有消息挤出窗口还没整理过，就把这一段整理掉
         let history = db.history(thread).unwrap();
-        if let Some(job) = memory::job(&db, thread, &history, budget).unwrap() {
-            match rt.block_on(memory::summarize(&helper, &persona.role.name, &job)) {
-                Ok(summary) => {
-                    println!("    ⟳ 概括了 {} 条消息 → {summary}", job.messages.len());
-                    memory::apply(&db, &job, &summary).unwrap();
+        let digested = db.digested(thread).unwrap();
+        if history[..context::window_start(&history, budget)].iter().any(|m| m.id > digested) {
+            let stretch = life::stretch(&history, digested).to_vec();
+            match rt.block_on(life::digest(&helper, &home, &persona.role.slug, &persona.role.name, &summary, &stretch)) {
+                Ok(out) => {
+                    println!("    ⟳ 整理了 {} 条消息 → 记录 {:?}，摘要：{}", stretch.len(), out.entry, out.summary.as_deref().unwrap_or("（没变）"));
+                    db.set_digested(thread, stretch.last().map_or(0, |m| m.id)).unwrap();
+                    if let Some(s) = out.summary {
+                        db.set_summary_text(thread, &s).unwrap();
+                    }
                 }
-                Err(e) => println!("    ⟳ 概括失败：{e}"),
+                Err(e) => println!("    ⟳ 整理失败：{e}"),
             }
         }
         println!();

@@ -25,6 +25,22 @@ impl Job {
             Job::Task { task } => task.chars().take(40).collect(),
         }
     }
+    /// 界面上点开后看的全部参数，一行一项，没有的项不写
+    pub fn detail(&self) -> String {
+        match self {
+            Job::Image { prompt, prompt_zh, size, resolution, refs } => {
+                let mut lines = vec![format!("提示词：{prompt}")];
+                if !prompt_zh.is_empty() {
+                    lines.push(format!("中文：{prompt_zh}"));
+                }
+                lines.extend(size.as_ref().map(|s| format!("尺寸：{s}")));
+                lines.extend(resolution.as_ref().map(|r| format!("清晰度：{r}")));
+                lines.extend(refs.iter().map(|r| format!("参考图：{r}")));
+                lines.join("\n")
+            }
+            Job::Task { task } => task.clone(),
+        }
+    }
     pub fn kind(&self) -> &'static str {
         match self {
             Job::Image { .. } => "image",
@@ -76,6 +92,12 @@ pub trait Spawn: Sync {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn detail_lists_every_parameter_that_was_given() {
+        let job = Job::Image { prompt: "a cat".into(), prompt_zh: "一只猫".into(), size: Some("1024x1536".into()), resolution: None, refs: vec!["/a.png".into()] };
+        assert_eq!(job.detail(), "提示词：a cat\n中文：一只猫\n尺寸：1024x1536\n参考图：/a.png");
+    }
 
     #[test]
     fn records_and_notices() {

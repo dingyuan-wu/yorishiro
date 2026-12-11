@@ -1,19 +1,12 @@
-//! 记忆：两样东西。
-//!
-//! **长期记忆**是数据目录下 `memory/<角色目录名>/` 里的 md 文件，一个话题一个文件，每个角色各有各的。
+//! 长期记忆：数据目录下 `memory/<角色目录名>/` 里的 md 文件，一个话题一个文件，每个角色各有各的。
 //! 做法参考 Claude：索引（每个文件一行说明）每轮都带进上下文，内容由角色在需要时用工具打开；
-//! 记什么、什么时候记，也由角色自己用工具写。文件就是普通的 md，用户可以直接看、直接改。
+//! 记什么、什么时候记，由角色自己用工具写，后台整理时也会写（见 `life::digest`）。文件就是普通的 md，用户可以直接看、直接改。
 //!
-//! **对话摘要**每条对话线一份，存在数据库里：旧消息挤出窗口时，后台让模型把它们概括进去。
+//! 同一个目录下的 `chronicle/` 是完整记录（见 `chronicle`），不进索引。
+//! 带给模型的对话摘要存在数据库里（`summary` 表），也由后台整理时梳理。
 
-use crate::config::Config;
-use crate::context::{window_start, ChatMessage};
-use crate::db::{Db, Message};
-use crate::{llm, Result};
 use std::path::{Path, PathBuf};
 
-/// 挤出窗口、还没概括的消息攒到这么多条才概括一次
-pub const BATCH: usize = 6;
 const MAX_FILE_CHARS: usize = 4000;
 const MAX_DESCRIPTION_CHARS: usize = 120;
 const INDEX_FILE: &str = "MEMORY.md";
@@ -133,88 +126,12 @@ pub fn write(dir: &Path, name: &str, description: &str, content: &str) -> std::r
     Ok(format!("Saved to memory as `{name}`. It is stored; there is no need to read it back."))
 }
 
-/// 这次该概括哪些消息：已经挤出窗口（`start` 之前）、还没概括进摘要（id 大于 `upto`）的那些。
-/// 不够一批就返回空。
-pub fn due(history: &[Message], start: usize, upto: i64) -> &[Message] {
-    let old = &history[..start];
-    let from = old.partition_point(|m| m.id <= upto);
-    if old.len() - from >= BATCH { &old[from..] } else { &[] }
-}
-
-/// 一次待做的概括：把 `messages` 并进 `summary`。
-#[derive(Debug)]
-pub struct Job {
-    pub thread: i64,
-    pub summary: String,
-    pub messages: Vec<Message>,
-}
-
-/// 现在有没有该概括的。分成「取任务 → 调模型 → 写回」三步，是因为调模型的时候不能一直占着数据库。
-pub fn job(db: &Db, thread: i64, history: &[Message], budget: usize) -> Result<Option<Job>> {
-    let (upto, summary) = db.summary(thread)?.unwrap_or_default();
-    let messages = due(history, window_start(history, budget), upto);
-    Ok((!messages.is_empty()).then(|| Job { thread, summary, messages: messages.to_vec() }))
-}
-
 /// 手动压缩时留下不动的最近几条消息
 pub const KEEP: usize = 4;
-
-/// 手动压缩的任务：除了最近 `KEEP` 条，还没概括的消息全部并进摘要。没什么可压的返回 None。
-pub fn compact_job(db: &Db, thread: i64, history: &[Message]) -> Result<Option<Job>> {
-    let (upto, summary) = db.summary(thread)?.unwrap_or_default();
-    let live = crate::context::live(history, upto);
-    let messages = &live[..live.len().saturating_sub(KEEP)];
-    Ok(messages.iter().any(|m| m.in_context).then(|| Job { thread, summary, messages: messages.to_vec() }))
-}
-
-/// 把新的摘要写回去。模型没给出东西时沿用旧的，但这批消息仍然算处理过了。
-pub fn apply(db: &Db, job: &Job, summary: &str) -> Result<()> {
-    let summary = if summary.trim().is_empty() { &job.summary } else { summary.trim() };
-    db.set_summary(job.thread, job.messages.last().map_or(0, |m| m.id), summary)
-}
-
-fn prompt(role: &str, summary: &str, messages: &[Message]) -> String {
-    let mut p = format!(
-        "Below is a stretch of a chat between a user and a character named {role}. It is about to scroll out of the character's view. \
-         Update the running summary so nothing important is lost.\n\nCurrent summary of everything before this stretch:\n"
-    );
-    p.push_str(if summary.trim().is_empty() { "(none yet)" } else { summary.trim() });
-    p.push_str("\n\nThe stretch of chat:\n");
-    for m in messages.iter().filter(|m| m.in_context) {
-        p.push_str(&format!("{}: {}\n", if m.sender == "user" { "User" } else { role }, m.content));
-    }
-    p.push_str(
-        "\nWrite the updated summary, covering the old summary plus this stretch. Neutral third person, in Chinese, at most 400 characters. \
-         Say what was discussed, decided or promised. Call the user 用户, with no he or she. Do not imitate the character's way of speaking. \
-         Output only the summary text.",
-    );
-    p
-}
-
-/// 让模型把 `job` 里的消息概括进摘要，返回新的整份摘要。`role` 是角色的名字，只用来标注谁说的。
-pub async fn summarize(cfg: &Config, role: &str, job: &Job) -> Result<String> {
-    let chat = [
-        ChatMessage::new("system", "You keep a running summary of a long chat. You output only the summary."),
-        ChatMessage::new("user", prompt(role, &job.summary, &job.messages)),
-    ];
-    // 和判定一样：本地模型偶尔什么都不回，重试一次
-    let ask = || llm::stream(cfg, &chat, &[], std::future::pending(), |_| {});
-    let answer = match ask().await {
-        Ok(answer) => answer,
-        Err(_) => ask().await?,
-    };
-    Ok(answer.text.trim().to_string())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::tests::{block_on, cfg, fake_server};
-    use serde_json::json;
-
-    fn msg(id: i64, sender: &str, content: &str) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new() }
-    }
 
     #[test]
     fn shared_memory_is_split_per_role() {
@@ -266,69 +183,5 @@ mod tests {
         std::fs::remove_file(home.join("pets.md")).unwrap();
         assert!(!index(&home).contains("pets"));
         std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn summarizes_in_batches() {
-        let h: Vec<Message> = (1..=10).map(|i| msg(i, "user", "x")).collect();
-        assert!(due(&h, 5, 0).is_empty(), "挤出去 5 条，不够一批");
-        assert_eq!(due(&h, 6, 0).len(), 6);
-        assert!(due(&h, 8, 6).is_empty(), "前 6 条概括过了，新挤出的只有 2 条");
-        assert_eq!(due(&h, 10, 4).iter().map(|m| m.id).collect::<Vec<_>>(), [5, 6, 7, 8, 9, 10]);
-        assert!(due(&h, 0, 0).is_empty());
-    }
-
-    #[test]
-    fn summary_round_trip() {
-        let db = Db::memory().unwrap();
-        let t = db.main_thread("2b").unwrap();
-        for i in 0..5 {
-            db.append(t, "user", &format!("第{i}件事，说得稍微长一点点")).unwrap();
-            db.append(t, "assistant", "好。").unwrap();
-        }
-        let history = db.history(t).unwrap();
-        let budget = 20;
-        assert!(job(&db, t, &history, 10_000).unwrap().is_none(), "窗口装得下就不用概括");
-        let first = job(&db, t, &history, budget).unwrap().expect("挤出去的够一批了");
-        assert_eq!((first.summary.as_str(), first.messages[0].content.as_str()), ("", "第0件事，说得稍微长一点点"));
-        apply(&db, &first, " 聊了几件事。 ").unwrap();
-        assert_eq!(db.summary(t).unwrap().unwrap().1, "聊了几件事。");
-        assert!(job(&db, t, &history, budget).unwrap().is_none(), "刚概括过，没有新的一批");
-        // 模型什么都没给：沿用取任务时的那份摘要
-        let later = Job { thread: t, summary: "聊了几件事。".into(), messages: first.messages.clone() };
-        apply(&db, &later, "").unwrap();
-        assert_eq!(db.summary(t).unwrap().unwrap().1, "聊了几件事。");
-    }
-
-    #[test]
-    fn manual_compaction_keeps_the_last_few() {
-        let db = Db::memory().unwrap();
-        let t = db.main_thread("2b").unwrap();
-        for i in 0..KEEP {
-            db.append(t, "user", &format!("第{i}句")).unwrap();
-        }
-        assert!(compact_job(&db, t, &db.history(t).unwrap()).unwrap().is_none(), "只有最近几条，没什么可压的");
-        db.append(t, "assistant", "好。").unwrap();
-        db.append(t, "user", "再一句").unwrap();
-        let history = db.history(t).unwrap();
-        let job = compact_job(&db, t, &history).unwrap().unwrap();
-        assert_eq!(job.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["第0句", "第1句"]);
-        apply(&db, &job, "聊了两句。").unwrap();
-        // 压过之后，窗口从摘要之后开始；再压一次没有新的
-        let upto = db.summary(t).unwrap().unwrap().0;
-        assert_eq!(crate::context::live(&history, upto).len(), KEEP);
-        assert!(compact_job(&db, t, &history).unwrap().is_none());
-    }
-
-    #[test]
-    fn sends_old_summary_and_the_stretch() {
-        let (url, rx) = fake_server(vec![vec![json!({"content": " 用户提到猫叫年糕。\n"})]], false);
-        let mut hidden = msg(2, "assistant", "出戏的回复");
-        hidden.in_context = false;
-        let job = Job { thread: 1, summary: "之前聊过工作。".into(), messages: vec![msg(1, "user", "我的猫叫年糕"), hidden, msg(3, "assistant", "记下了。")] };
-        assert_eq!(block_on(summarize(&cfg(&url), "2B", &job)).unwrap(), "用户提到猫叫年糕。");
-        let sent = rx.recv().unwrap()["messages"][1]["content"].as_str().unwrap().to_string();
-        assert!(sent.contains("之前聊过工作。") && sent.contains("User: 我的猫叫年糕") && sent.contains("2B: 记下了。"));
-        assert!(!sent.contains("出戏的回复"), "标记为不进上下文的消息不拿去概括");
     }
 }

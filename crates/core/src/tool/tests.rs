@@ -192,6 +192,9 @@ fn plan_is_kept_per_role_until_done() {
     assert_eq!(open_plan(&d, "rem"), "", "别的角色看不到");
     assert!(run("[x] 读笔记\n[x] 写总结").text.contains("All steps are done"));
     assert_eq!(open_plan(&d, "2b"), "", "都做完了就不再带");
+    run("[ ] 写总结");
+    assert!(run("  ").text.contains("cleared") && !plan_file(&d, "2b").exists(), "传空的就清掉");
+    assert!(run("").ok, "没有清单时再清也不报错");
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -635,5 +638,40 @@ fn sandbox_profiles_block_side_channels() {
         }
         assert_eq!(p.contains(&ok), trusted, "只读命令写不了完全放手的目录");
     }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn chronicle_tools_follow_the_same_rules_as_memory() {
+    let (d, cfg, images) = setup("chronicle");
+    let no = user(Decision::Deny);
+    let fresh = |a| Tools::new(&cfg, &images, a, &d).for_role("2b");
+    let names = |t: &Tools<Scripted>| t.specs().iter().map(|s| s.name).collect::<Vec<_>>();
+    assert!(!names(&fresh(&no)).contains(&"chronicle_read"), "没有记录就不给");
+    let dir = crate::chronicle::dir(&d, "2b");
+    let id = crate::chronicle::add(&dir, "聊猫", "用户说起年糕。", "2026-12-10 20:00", "2026-12-10 21:00").unwrap();
+    assert!(names(&fresh(&no)).contains(&"chronicle_read") && names(&fresh(&no)).contains(&"chronicle_delete"));
+    assert_eq!((group_of("chronicle_read"), group_of("chronicle_write")), (None, Some("chronicle")), "查是核心工具，改和删按需加载");
+    // 改：平时直接改；读过网页之后要问
+    let edit = json!({"id": id, "content": "用户说起橘猫年糕。"}).to_string();
+    assert!(block_on(fresh(&no).run("chronicle_write", &edit)).ok);
+    assert!(block_on(fresh(&no).tainted(false, true).run("chronicle_write", &edit)).declined);
+    // 查：直接给；查过之后算读过本机数据，长期留下来的东西要先问
+    let tools = fresh(&no);
+    let out = block_on(tools.run("chronicle_read", &json!({"query": "年糕"}).to_string()));
+    assert!(out.ok && out.text.contains("用户说起橘猫年糕"), "{}", out.text);
+    assert!(block_on(tools.run("schedule_add", &json!({"when": "2030-01-01 09:00", "text": "x"}).to_string())).declined);
+    // 删：每次都问，卡片上是要删的那一段；拒绝了就没删
+    let del = json!({"id": id}).to_string();
+    assert!(block_on(fresh(&no).run("chronicle_delete", &del)).declined);
+    let card = no.1.lock().unwrap().last().cloned().unwrap();
+    assert!(card.lines.iter().any(|(_, v)| v.contains("橘猫年糕")), "{:?}", card.lines);
+    assert_eq!(crate::chronicle::list(&dir).len(), 1);
+    // 编号不合法的在生成卡片时就退回给模型，不拿去打扰用户
+    let yes = user(Decision::Approve);
+    assert!(!block_on(fresh(&yes).run("chronicle_delete", r#"{"id":"../x"}"#)).ok);
+    assert!(yes.1.lock().unwrap().is_empty());
+    assert!(block_on(fresh(&yes).run("chronicle_delete", &del)).ok);
+    assert!(crate::chronicle::list(&dir).is_empty());
     std::fs::remove_dir_all(d).unwrap();
 }

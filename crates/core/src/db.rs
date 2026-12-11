@@ -66,6 +66,9 @@ CREATE TABLE digest(
   thread_id INTEGER PRIMARY KEY REFERENCES thread(id),
   upto      INTEGER NOT NULL
 );
+", "
+-- 这条回复背后编排者派了哪几步活、给了谁、结果如何。只给人看，不发给模型
+ALTER TABLE message ADD COLUMN steps TEXT NOT NULL DEFAULT '';
 "];
 
 /// 一次工具调用的记录
@@ -96,6 +99,8 @@ pub struct Message {
     pub thinking: String,
     /// 说这条回复的模型（配置里的名字），没记的为空
     pub model: String,
+    /// 编排过程（`agent::Outcome::steps`）。只给人看，不发给模型
+    pub steps: String,
 }
 
 pub struct Db(Connection);
@@ -128,7 +133,8 @@ impl Db {
         )?)
     }
 
-    /// 清空一条对话线：消息、工具调用记录和摘要都删掉，线本身留着。返回删了几条消息。
+    /// 清空一条对话线：消息、工具调用记录、摘要和整理进度都删掉，线本身留着。返回删了几条消息。
+    /// 完整记录是文件（见 `chronicle`），不在这里，清空对话时留着。
     pub fn clear(&self, thread: i64) -> Result<usize> {
         self.0.execute("DELETE FROM tool_call WHERE message_id IN (SELECT id FROM message WHERE thread_id = ?1)", [thread])?;
         self.0.execute("DELETE FROM summary WHERE thread_id = ?1", [thread])?;
@@ -139,7 +145,7 @@ impl Db {
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
         Ok(self.0.query_row(
             "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
-             RETURNING id, sender, content, in_context, created_at, images, thinking, model",
+             RETURNING id, sender, content, in_context, created_at, images, thinking, model, steps",
             params![thread, sender, content],
             row,
         )?)
@@ -156,7 +162,7 @@ impl Db {
 
     pub fn history(&self, thread: i64) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, sender, content, in_context, created_at, images, thinking, model
+            "SELECT id, sender, content, in_context, created_at, images, thinking, model, steps
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
@@ -177,7 +183,9 @@ impl Db {
         Ok(messages)
     }
 
-    /// 这条对话线的摘要：（概括到哪条消息为止，内容）。
+    /// 这条对话线的摘要：（原文从哪条之后才带，带给模型的摘要）。
+    /// 前一项只有手动压缩会往后推（见 `context::live`）；摘要由后台整理时重新梳理（见 `life::digest`）。
+    /// 表是早先「滚动摘要」时建的，列名沿用。
     pub fn summary(&self, thread: i64) -> Result<Option<(i64, String)>> {
         let mut stmt = self.0.prepare("SELECT upto, content FROM summary WHERE thread_id = ?1")?;
         let mut rows = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -193,7 +201,22 @@ impl Db {
         Ok(())
     }
 
+    /// 只换带给模型的摘要，原文从哪带起不动
+    pub fn set_summary_text(&self, thread: i64, content: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO summary(thread_id, upto, content) VALUES (?1, 0, ?2)
+             ON CONFLICT(thread_id) DO UPDATE SET content = ?2, updated_at = unixepoch()",
+            params![thread, content],
+        )?;
+        Ok(())
+    }
+
     /// 记下一条回复的思考过程。
+    pub fn set_steps(&self, id: i64, steps: &str) -> Result<()> {
+        self.0.execute("UPDATE message SET steps = ?2 WHERE id = ?1", params![id, steps])?;
+        Ok(())
+    }
+
     pub fn set_thinking(&self, id: i64, thinking: &str) -> Result<()> {
         self.0.execute("UPDATE message SET thinking = ?2 WHERE id = ?1", params![id, thinking])?;
         Ok(())
@@ -311,6 +334,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         images: r.get::<_, String>(5)?.lines().map(Into::into).collect(),
         thinking: r.get(6)?,
         model: r.get(7)?,
+        steps: r.get(8)?,
     })
 }
 
@@ -337,6 +361,11 @@ mod tests {
         db.set_summary(t, 4, "第一版").unwrap();
         db.set_summary(t, 9, "第二版").unwrap();
         assert_eq!(db.summary(t).unwrap(), Some((9, "第二版".into())));
+        db.set_summary_text(t, "第三版").unwrap();
+        assert_eq!(db.summary(t).unwrap(), Some((9, "第三版".into())), "只换内容，切点不动");
+        let u = db.main_thread("别人").unwrap();
+        db.set_summary_text(u, "从没有到有").unwrap();
+        assert_eq!(db.summary(u).unwrap(), Some((0, "从没有到有".into())));
     }
 
     #[test]
@@ -385,6 +414,8 @@ mod tests {
         assert_eq!(db.message_count().unwrap(), 2);
         db.set_thinking(h[1].id, "先想一下").unwrap();
         assert_eq!(db.history(a).unwrap()[1].thinking, "先想一下");
+        db.set_steps(h[1].id, "1. 交给本机").unwrap();
+        assert_eq!(db.history(a).unwrap()[1].steps, "1. 交给本机");
         assert!(db.append(a, "system", "x").is_err(), "sender 受约束");
 
         db.set_in_context(h[1].id, false).unwrap();

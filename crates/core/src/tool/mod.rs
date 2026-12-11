@@ -35,7 +35,7 @@ pub use desktop::calendar_day;
 use drawing::STARTED;
 pub(crate) use files::expand;
 use plan::write_plan;
-pub use plan::{open_plan, plan_file};
+pub use plan::{clear_plan, open_plan, plan_file};
 pub(crate) use web::fetch_url;
 
 /// 返回给模型的内容超过这么多字符就截断
@@ -200,7 +200,7 @@ pub struct Tools<'a, A> {
 }
 
 /// 懒加载的工具分组：（名字，给模型看的说明）。不在任何组里的是核心工具，一直都给
-const GROUPS: [(&str, &str); 7] = [
+const GROUPS: [(&str, &str); 8] = [
     ("files", "list, read and write files in the allowed folders; save a document to the library (write_document); open a web page or app (open)"),
     ("web", "search the web and read web pages"),
     ("shell", "run shell commands"),
@@ -208,6 +208,7 @@ const GROUPS: [(&str, &str); 7] = [
     ("feishu", "read the user's Feishu chats and messages"),
     ("tasks", "multi-step work: a to-do list shown to the user (plan) and a helper that researches on its own (delegate)"),
     ("mcp", "tools from connected services"),
+    ("chronicle", "fix or delete an entry in your chronicle (the record of earlier conversations)"),
 ];
 
 /// 一个工具属于哪个懒加载分组；核心工具是 None。
@@ -219,6 +220,7 @@ pub fn group_of(name: &str) -> Option<&'static str> {
         "calendar_events" | "calendar_add" | "todo_list" | "todo_add" => "calendar",
         "feishu_chats" | "feishu_messages" | "feishu_search" => "feishu",
         "plan" | "delegate" => "tasks",
+        "chronicle_write" | "chronicle_delete" => "chronicle",
         n if n.starts_with("mcp_") => "mcp",
         _ => return None,
     })
@@ -237,7 +239,7 @@ pub fn taint<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -
     records.into_iter().filter(|r| r.status == "ok").fold((false, false), |(local, web), r| {
         let n = r.name.as_str();
         (
-            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search"),
+            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search"),
             web || matches!(n, "fetch_url" | "web_search" | "delegate") || n.starts_with("mcp_"),
         )
     })
@@ -541,7 +543,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             || (web && (name == "delegate" || url.is_some_and(|u| !self.seen(u))))
         {
             Some(Risk::External)
-        } else if ((local || web || self.unattended) && matches!(name, "memory_write" | "schedule_add")) || (self.unattended && matches!(name, "schedule_cancel" | "delegate")) {
+        } else if ((local || web || self.unattended) && matches!(name, "memory_write" | "chronicle_write" | "schedule_add")) || (self.unattended && matches!(name, "schedule_cancel" | "delegate")) {
             // 读过本机数据、网页（文件、飞书、日历邀请里都可能藏着指令）之后，长期留下来的东西先问：
             // 记忆每轮都带，定时任务到点会自己去做。没人看着的时候这些都不做，免得到点的任务再给自己续上
             Some(Risk::Write)
@@ -591,6 +593,9 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "write_document" => crate::library::save_document(self.home, self.role, s("name"), s("content")),
                 "memory_read" => crate::memory::read(&crate::memory::dir(self.home, self.role), s("name")),
                 "memory_write" => crate::memory::write(&crate::memory::dir(self.home, self.role), s("name"), s("description"), s("content")),
+                "chronicle_read" => crate::chronicle::search(&crate::chronicle::dir(self.home, self.role), s("id"), s("date"), s("query")),
+                "chronicle_write" => crate::chronicle::update(&crate::chronicle::dir(self.home, self.role), s("id"), Some(s("title")), s("content")),
+                "chronicle_delete" => crate::chronicle::delete(&crate::chronicle::dir(self.home, self.role), s("id")),
                 "list_dir" => list_dir(self.cfg, s("path")),
                 "read_file" => read_file(self.cfg, s("path")),
                 "write_file" => write_file(self.cfg, s("path"), s("content")),
@@ -637,8 +642,8 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(out) => out,
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
-        // 记忆里是用户的私事，读过它也算读过本机数据
-        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
+        // 记忆、完整记录里是用户的私事，读过它也算读过本机数据
+        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
             self.read_local.store(true, Ordering::SeqCst);
         }
         if out.ok && matches!(name, "fetch_url" | "web_search" | "delegate") {

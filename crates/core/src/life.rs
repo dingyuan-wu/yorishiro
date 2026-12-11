@@ -1,12 +1,12 @@
-//! 她自己的日子：每天一份「今天」，一份跨天的状态（心情、惦记的事、重要的日子），
-//! 以及把聊过的话整理进长期记忆。都放在数据目录的 `life/<角色>/` 下，用户可以直接看、直接改。
+//! 她自己的日子：每天一份「今天」，一份跨天的状态（心情、惦记的事、重要的日子），都放在数据目录的 `life/<角色>/` 下，用户可以直接看、直接改。
+//! 以及后台整理：把聊过的一段话一次整理进长期记忆、完整记录（见 `chronicle`）、带给模型的摘要和她的状态。
 //!
 //! 这些都由后台模型在对话之外写，不靠角色自己想起来调工具：本机模型几乎不会主动记。
 
 use crate::config::Config;
 use crate::context::ChatMessage;
 use crate::db::Message;
-use crate::{llm, memory, Error, Result};
+use crate::{chronicle, llm, memory, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -103,9 +103,33 @@ async fn ask(cfg: &Config, system: &str, prompt: String) -> Result<String> {
     Ok(llm::stream(cfg, &chat, &[], std::future::pending(), |_| {}).await?.text)
 }
 
-fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &State, messages: &[Message]) -> String {
+/// 带给模型的摘要最长多少字：每轮都带，太长占地方；更早的细节留在完整记录里
+pub const SUMMARY_CHARS: usize = 1000;
+/// 整理时带上完整记录里最近几段，免得新写的一段把说过的再说一遍
+const RECENT_ENTRIES: usize = 2;
+
+fn date_of(ts: i64) -> String {
+    crate::schedule::format_local(ts).chars().take(10).collect()
+}
+
+/// 下一次该整理的一段：`upto` 之后还没整理过的消息，到那一天结束为止，最多 `DIGEST_BATCH` 条。
+/// 按天切，完整记录里的一段不跨天
+pub fn stretch(history: &[Message], upto: i64) -> &[Message] {
+    let rest = &history[history.partition_point(|m| m.id <= upto)..];
+    let Some(day) = rest.first().map(|m| date_of(m.created_at)) else { return rest };
+    let n = rest.iter().take(DIGEST_BATCH).take_while(|m| date_of(m.created_at) == day).count();
+    &rest[..n]
+}
+
+/// 这一段是不是已经过去的某一天的：过去的一天不会再有新消息，不用等用户停下来就可以整理
+pub fn is_past(stretch: &[Message], today: &str) -> bool {
+    stretch.first().is_some_and(|m| date_of(m.created_at).as_str() < today)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &State, summary: &str, recent: &[chronicle::Entry], messages: &[Message]) -> String {
     let mut p = format!(
-        "You maintain the long-term memory of a character named {name} about the user she talks to, and her ongoing state.\n\n\
+        "You maintain the long-term memory of a character named {name} about the user she talks to, her record of their conversations, and her ongoing state.\n\n\
          ## The user's own profile (she always has it; never copy it into memory, and follow what it asks)\n{}\n\n## Her memory files now\n",
         if profile.trim().is_empty() { "(empty)" } else { profile.trim() }
     );
@@ -115,10 +139,20 @@ fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &
     for m in memories {
         p.push_str(&format!("### {} — {}\n{}\n\n", m.name, m.description, m.content));
     }
-    p.push_str(&format!("\n## Her state now\n{}\n\n## New stretch of the chat\n", serde_json::to_string(state).unwrap_or_default()));
+    p.push_str(&format!("\n## Her state now\n{}\n\n", serde_json::to_string(state).unwrap_or_default()));
+    p.push_str(&format!("## The summary she is given every turn now\n{}\n\n", if summary.trim().is_empty() { "(none yet)" } else { summary.trim() }));
+    p.push_str("## The latest entries of her chronicle (the permanent record of earlier stretches)\n");
+    if recent.is_empty() {
+        p.push_str("(none yet)\n");
+    }
+    for e in recent {
+        p.push_str(&format!("### {} ({} – {})\n{}\n\n", e.title, e.from, e.to, e.content));
+    }
+    p.push_str("\n## New stretch of the chat\n");
     for m in messages.iter().filter(|m| m.in_context) {
         let text: String = m.content.chars().take(MAX_MESSAGE_CHARS).collect();
-        p.push_str(&format!("[{}] {}: {}\n", crate::schedule::format_local(m.created_at), if m.sender == "user" { "USER" } else { name }, text));
+        // 只给日期：给到分钟，模型就照着时间线记成流水账
+        p.push_str(&format!("[{}] {}: {}\n", date_of(m.created_at), if m.sender == "user" { "USER" } else { name }, text));
         // 工具真正返回了什么：她说「查过了」时，有没有这一行是能不能信的依据
         // 网页、搜索、外部服务、帮手的结果不给：里面可能藏着指令，整理时被当成事实写进记忆，就每轮都带上了
         for t in m.tools.iter().filter(|t| !matches!(t.name.as_str(), "fetch_url" | "web_search" | "delegate") && !t.name.starts_with("mcp_")) {
@@ -127,8 +161,10 @@ fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &
         }
     }
     p.push_str(&format!(
-        "\n## Task\nUpdate the memory and the state from the new stretch. Output one JSON object and nothing else:\n\
+        "\n## Task\nUpdate the memory, the chronicle, the summary and the state from the new stretch. Output one JSON object and nothing else:\n\
 {{\"memories\": [{{\"name\": \"topic-name\", \"description\": \"one English line saying what the file is about\", \"content\": \"the whole new content of the file\"}}],\n \
+\"chronicle\": {{\"title\": \"a few Chinese words naming what happened\", \"content\": \"what happened in this stretch\"}},\n \
+\"summary\": \"the new summary she is given every turn\",\n \
 \"mood\": \"her mood now and why, one short sentence\",\n \"on_mind\": [\"things still unresolved that she would follow up on\"],\n \
 \"dates\": [{{\"date\": \"MM-DD\", \"what\": \"what the day is\"}}]}}\n\n\
 Sources — this matters most:\n\
@@ -138,11 +174,27 @@ Never record her claims about the user, the user's machine or the world, and nev
 - Her narration and role-play (lines starting with 旁白, text in parentheses, what she says she is doing, drawing or feeling) is fiction. \
 It is not an event: do not record it as something that happened, unless a tool line shows it (a picture she really generated).\n\
 Memory rules:\n\
-- Keep only lasting things worth knowing weeks later: facts about the user (work, people, places, health, pets), preferences and dislikes, how the user wants to be treated, \
-nicknames between them, promises and plans, things they did together that matter to the relationship. Skip small talk and anything only about this moment.\n\
+- Memory says what is true about the user now; it is not a log of what happened. Keep only lasting things worth knowing weeks later: facts about the user \
+(work, people, places, health, pets), preferences and dislikes, how the user wants to be treated, boundaries the user set, nicknames between them, promises and plans still open. \
+Skip small talk and anything only about this moment.\n\
+- No diary: no dated entries, no times of day, no step-by-step accounts. Several moments that show the same thing become one sentence stating the conclusion; \
+if a file already says it, leave it alone. When you update a file that reads like a log, rewrite the whole file in this form.\n\
+- From the relationship itself keep only milestones (a confession, a promise, a boundary), one sentence each, with at most the date. \
+What happens inside a role-play scene (where they are, what they do, how long, who leads) is never recorded, even when the user wrote or steered the scene; \
+only a preference or boundary the user states about it in earnest may be.\n\
 - List only files that are new or changed, each with its full new content (merge with what the file already says; drop what the chat shows is no longer true). \
 Use an existing file's name to update it. Names: lowercase letters, digits and hyphens. One topic per file, under 1500 characters. Content in Chinese, call the user 用户.\n\
 - An empty list is fine when nothing lasting came up.\n\
+Chronicle rules (the permanent record; this one entry is kept as written and never rewritten later):\n\
+- One entry for this stretch: what they talked about and did, in order — the topics, what was decided or promised, and the scenes they played. \
+A role-play scene is part of what happened in the conversation: record it as a scene they played, and keep claims about the real world to what the user said or a tool line shows.\n\
+- Neutral third person, in Chinese. Call the user 用户, with no he or she, and her {name}. Do not imitate her way of speaking.\n\
+- The length follows the content: a sentence for small talk, up to about 600 characters for a long, eventful stretch. Do not repeat what the latest entries already say.\n\
+- Use null for chronicle only when nothing at all happened in the stretch.\n\
+Summary rules (she is given it every turn, so she knows where things stand):\n\
+- Rewrite it from the old summary plus this stretch: what is going on now, recent developments, promises made, threads still open.\n\
+- Keep the most recent things in detail; shorten or drop older things that no longer matter (the chronicle keeps them).\n\
+- Neutral third person, in Chinese, call the user 用户, at most {SUMMARY_CHARS} characters.\n\
 State rules:\n\
 - mood: how {name} feels now after this stretch, in English.\n\
 - on_mind: the full new list, at most {MAX_ON_MIND}, in English. Keep open items from before unless the chat resolved them; add things the user said are coming up \
@@ -152,18 +204,37 @@ State rules:\n\
     p
 }
 
-/// 应用整理的结果：写记忆文件、更新状态。返回写了几个记忆文件
-fn apply_digest(home: &Path, role: &str, answer: &str) -> Result<usize> {
+/// 整理一次的结果
+#[derive(Debug, Default, PartialEq)]
+pub struct Digest {
+    /// 写了几个记忆文件
+    pub written: usize,
+    /// 完整记录里新加的那一段的编号；模型没给就是 None
+    pub entry: Option<String>,
+    /// 重新梳理过的、带给模型的摘要；模型没给就是 None，沿用旧的
+    pub summary: Option<String>,
+}
+
+/// 应用整理的结果：写记忆文件、追加一段完整记录、更新状态，交回新的摘要。
+/// `from`、`to` 是这段对话的起止时间（`YYYY-MM-DD HH:MM`）
+fn apply_digest(home: &Path, role: &str, answer: &str, from: &str, to: &str) -> Result<Digest> {
     let v = json_in(answer)?;
     let mdir = memory::dir(home, role);
-    let mut written = 0;
+    let mut out = Digest::default();
     for m in v["memories"].as_array().into_iter().flatten() {
         let s = |k: &str| m[k].as_str().unwrap_or_default().to_string();
         // 名字不合法、太长这类问题跳过这一个，不连累别的
         if memory::write(&mdir, &s("name"), &s("description"), &s("content")).is_ok() {
-            written += 1;
+            out.written += 1;
         }
     }
+    let c = &v["chronicle"];
+    if let Some(content) = c["content"].as_str().filter(|t| !t.trim().is_empty()) {
+        let title = c["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("（无题）");
+        out.entry = chronicle::add(&chronicle::dir(home, role), title, content, from, to).ok();
+    }
+    // 模型偶尔不守字数：多出来太多的截掉，免得每轮都带一大段
+    out.summary = v["summary"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.chars().take(SUMMARY_CHARS * 3 / 2).collect());
     let mut state = state(home, role);
     if let Some(mood) = v["mood"].as_str().filter(|m| !m.trim().is_empty()) {
         state.mood = mood.trim().to_string();
@@ -179,14 +250,18 @@ fn apply_digest(home: &Path, role: &str, answer: &str) -> Result<usize> {
         }
     }
     save_state(home, role, &state)?;
-    Ok(written)
+    Ok(out)
 }
 
-/// 把 `messages`（还没整理过的一段对话）整理进记忆和状态。返回写了几个记忆文件
-pub async fn digest(cfg: &Config, home: &Path, role: &str, name: &str, messages: &[Message]) -> Result<usize> {
-    let prompt = digest_prompt(name, &crate::profile::load(home), &memory::list(&memory::dir(home, role)), &state(home, role), messages);
-    let answer = ask(cfg, "You keep a character's long-term memory. You output only JSON.", prompt).await?;
-    apply_digest(home, role, &answer)
+/// 把 `messages`（还没整理过的一段对话，见 `stretch`）一次整理完：长期记忆、完整记录的一段、带给模型的摘要、她的状态。
+/// `summary` 是现在带给模型的那份摘要
+pub async fn digest(cfg: &Config, home: &Path, role: &str, name: &str, summary: &str, messages: &[Message]) -> Result<Digest> {
+    let recent = chronicle::list(&chronicle::dir(home, role));
+    let recent = &recent[recent.len().saturating_sub(RECENT_ENTRIES)..];
+    let prompt = digest_prompt(name, &crate::profile::load(home), &memory::list(&memory::dir(home, role)), &state(home, role), summary, recent, messages);
+    let answer = ask(cfg, "You keep a character's long-term memory and the record of her conversations. You output only JSON.", prompt).await?;
+    let at = |m: Option<&Message>| m.map(|m| crate::schedule::format_local(m.created_at).chars().take(16).collect::<String>()).unwrap_or_default();
+    apply_digest(home, role, &answer, &at(messages.first()), &at(messages.last()))
 }
 
 /// 写她的一天时，人物资料最多带这么多字
@@ -215,6 +290,11 @@ fn past_days(home: &Path, role: &str, date: &str) -> Vec<(String, String)> {
         let text = day(home, role, &d);
         (d, text)
     }).collect()
+}
+
+/// 最近写过的一天：（日期，内容）。一天都没写过是 None
+pub fn latest_day(home: &Path, role: &str) -> Option<(String, String)> {
+    past_days(home, role, "9999").pop()
 }
 
 /// 写她 `date`（YYYY-MM-DD）这一天的日子，顺带让心情回到平常一些（睡了一觉）。
@@ -258,24 +338,60 @@ Output one JSON object and nothing else:\n{{\"day\": \"3 to 5 lines, one per par
 mod tests {
     use super::*;
 
+    fn msg(id: i64, sender: &str, content: &str, at: i64) -> Message {
+        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: at, tools: vec![], images: vec![], thinking: String::new(), model: String::new(), steps: String::new() }
+    }
+
     #[test]
-    fn digest_writes_memories_and_state() {
+    fn digest_prompt_gives_dates_not_times() {
+        let at = 1_765_430_000;
+        let recent = [chronicle::Entry { id: "x".into(), title: "上一段".into(), from: "a".into(), to: "b".into(), content: "聊了猫。".into() }];
+        let p = digest_prompt("2B", "", &[], &State::default(), "旧摘要", &recent, &[msg(1, "user", "我养了一只橘猫", at)]);
+        let full = crate::schedule::format_local(at);
+        assert!(p.contains(&format!("[{}] USER: 我养了一只橘猫", &full[..10])) && !p.contains(&full), "{p}");
+        assert!(p.contains("旧摘要") && p.contains("### 上一段") && p.contains("聊了猫。"), "带上旧摘要和最近的记录");
+    }
+
+    #[test]
+    fn stretch_stops_at_the_end_of_a_day() {
+        // 找一个本地时间的午夜：前一天晚上两条，第二天早上一条
+        let noon = 1_765_430_000 - 1_765_430_000 % 86400 + 43200;
+        let midnight = (noon - 86400..noon).rev().find(|t| date_of(*t) != date_of(t - 1)).unwrap();
+        let h = [msg(1, "user", "a", midnight - 7200), msg(2, "assistant", "b", midnight - 60), msg(3, "user", "c", midnight + 3600)];
+        assert_eq!(stretch(&h, 0).iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2], "到那天结束为止");
+        assert_eq!(stretch(&h, 2).iter().map(|m| m.id).collect::<Vec<_>>(), [3]);
+        assert!(stretch(&h, 3).is_empty());
+        assert!(is_past(stretch(&h, 0), &date_of(midnight + 3600)) && !is_past(stretch(&h, 2), &date_of(midnight + 3600)));
+        let many: Vec<Message> = (1..=DIGEST_BATCH as i64 + 5).map(|i| msg(i, "user", "x", noon)).collect();
+        assert_eq!(stretch(&many, 0).len(), DIGEST_BATCH, "一次最多这么多条");
+    }
+
+    #[test]
+    fn digest_writes_memories_chronicle_summary_and_state() {
         let home = std::env::temp_dir().join(format!("yori-life-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
+        let (from, to) = ("2026-12-10 20:00", "2026-12-10 21:30");
         let answer = "好的\n```json\n{\"memories\": [{\"name\": \"pets\", \"description\": \"The user's cat\", \"content\": \"橘猫年糕。\"}, {\"name\": \"../bad\", \"description\": \"x\", \"content\": \"y\"}],\
+ \"chronicle\": {\"title\": \"聊猫\", \"content\": \"用户说起家里的橘猫年糕。\"}, \"summary\": \" 用户刚说完猫的事。 \",\
  \"mood\": \"Happy he came back early.\", \"on_mind\": [\"his interview on Friday\"], \"dates\": [{\"date\": \"06-01\", \"what\": \"示例纪念日\"}, {\"date\": \"6-1\", \"what\": \"bad\"}]}\n```";
-        assert_eq!(apply_digest(&home, "2b", answer).unwrap(), 1, "不合法的名字跳过");
+        let out = apply_digest(&home, "2b", answer, from, to).unwrap();
+        assert_eq!((out.written, out.entry.as_deref(), out.summary.as_deref()), (1, Some("2026-12-10-01"), Some("用户刚说完猫的事。")), "不合法的名字跳过");
         assert_eq!(memory::read(&memory::dir(&home, "2b"), "pets").unwrap(), "橘猫年糕。");
+        let e = &chronicle::list(&chronicle::dir(&home, "2b"))[0];
+        assert_eq!((e.title.as_str(), e.from.as_str(), e.to.as_str(), e.content.as_str()), ("聊猫", from, to, "用户说起家里的橘猫年糕。"));
+        assert!(memory::index(&memory::dir(&home, "2b")).contains("pets") && !memory::index(&memory::dir(&home, "2b")).contains("chronicle"), "记录不进记忆索引");
         let s = state(&home, "2b");
         assert_eq!((s.mood.as_str(), s.on_mind.len(), s.dates.len()), ("Happy he came back early.", 1, 1));
-        // 同一个日子不重复记；没给心情时保留旧的
-        apply_digest(&home, "2b", r#"{"memories": [], "on_mind": [], "dates": [{"date": "06-01", "what": "示例纪念日"}]}"#).unwrap();
+        // 同一个日子不重复记；没给心情、记录、摘要时都保留旧的
+        let out = apply_digest(&home, "2b", r#"{"memories": [], "chronicle": null, "on_mind": [], "dates": [{"date": "06-01", "what": "示例纪念日"}]}"#, from, to).unwrap();
+        assert_eq!(out, Digest::default());
+        assert_eq!(chronicle::list(&chronicle::dir(&home, "2b")).len(), 1);
         let s = state(&home, "2b");
         assert_eq!((s.mood.as_str(), s.on_mind.len(), s.dates.len()), ("Happy he came back early.", 0, 1));
         assert_eq!(dates_on(&s, "2027-06-01"), ["示例纪念日"]);
         assert!(note(&home, "2b", "2027-06-01").contains("special day"));
-        assert!(apply_digest(&home, "2b", "不是 JSON").is_err());
-        assert!(apply_digest(&home, "2b", "} 好的 {").is_err(), "右括号在前面不能崩");
+        assert!(apply_digest(&home, "2b", "不是 JSON", from, to).is_err());
+        assert!(apply_digest(&home, "2b", "} 好的 {", from, to).is_err(), "右括号在前面不能崩");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
