@@ -69,6 +69,9 @@ CREATE TABLE digest(
 ", "
 -- 这条回复背后编排者派了哪几步活、给了谁、结果如何。只给人看，不发给模型
 ALTER TABLE message ADD COLUMN steps TEXT NOT NULL DEFAULT '';
+", "
+-- 消息所属通道：role（跟当前角色对话） / narrator（@旁白 通道，默认 in_context=0 对角色无感）
+ALTER TABLE message ADD COLUMN channel TEXT NOT NULL DEFAULT 'role' CHECK (channel IN ('role', 'narrator'));
 "];
 
 /// 一次工具调用的记录
@@ -101,6 +104,8 @@ pub struct Message {
     pub model: String,
     /// 编排过程（`agent::Outcome::steps`）。只给人看，不发给模型
     pub steps: String,
+    /// 消息所属通道：`role`（正常对话）或 `narrator`（@旁白，角色默认无感）
+    pub channel: String,
 }
 
 pub struct Db(Connection);
@@ -163,10 +168,15 @@ impl Db {
     }
 
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
+        self.append_with(thread, sender, content, "role", true)
+    }
+
+    /// 写入指定通道和上下文可见性的消息（`@旁白` 通道使用 `channel = "narrator", in_context = false`）
+    pub fn append_with(&self, thread: i64, sender: &str, content: &str, channel: &str, in_context: bool) -> Result<Message> {
         Ok(self.0.query_row(
-            "INSERT INTO message(thread_id, sender, content) VALUES (?1, ?2, ?3)
-             RETURNING id, sender, content, in_context, created_at, images, thinking, model, steps",
-            params![thread, sender, content],
+            "INSERT INTO message(thread_id, sender, content, channel, in_context) VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id, sender, content, in_context, created_at, images, thinking, model, steps, channel",
+            params![thread, sender, content, channel, in_context],
             row,
         )?)
     }
@@ -182,7 +192,7 @@ impl Db {
 
     pub fn history(&self, thread: i64) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, sender, content, in_context, created_at, images, thinking, model, steps
+            "SELECT id, sender, content, in_context, created_at, images, thinking, model, steps, channel
              FROM message WHERE thread_id = ?1 ORDER BY id",
         )?;
         let mut messages = stmt.query_map([thread], row)?.collect::<rusqlite::Result<Vec<Message>>>()?;
@@ -309,6 +319,71 @@ impl Db {
         Ok(())
     }
 
+    /// 后台画图完成（或失败）：把结果原地回挂到发起它的原消息上，不新建聊天消息。
+    /// - 指定了 `anchor_message_id`（跳过模型直画 / 失败重画）时，若该消息仍在当前对话线里，直接追加一条工具记录到它下面；
+    /// - 否则按 `orig_prompt` 精准匹配原消息上未完成的 `generate_image` 占位记录并原地更新。
+    /// 返回被更新/挂载的 `message_id`；未找到对应记录（例如原轮还没落库，或对话已被清空）返回 `Ok(None)`。
+    pub fn settle_image(&self, thread: i64, orig_prompt: Option<&str>, anchor_message_id: Option<i64>, record: &ToolRecord) -> Result<Option<i64>> {
+        if let Some(mid) = anchor_message_id {
+            let exists: Option<i64> = rusqlite::OptionalExtension::optional(self.0.query_row(
+                "SELECT id FROM message WHERE id = ?1 AND thread_id = ?2",
+                params![mid, thread],
+                |r| r.get(0),
+            ))?;
+            if exists.is_some() {
+                self.add_tool_calls(mid, std::slice::from_ref(record))?;
+                return Ok(Some(mid));
+            }
+            return Ok(None);
+        }
+        let Some((tool_id, message_id)) = self.find_pending_image(thread, orig_prompt)? else {
+            return Ok(None);
+        };
+        self.0.execute(
+            "UPDATE tool_call SET args = ?2, result = ?3, status = ?4, image = ?5, confirmed = ?6 WHERE id = ?1",
+            params![tool_id, record.args, record.result, record.status, record.image, record.confirmed as i64],
+        )?;
+        Ok(Some(message_id))
+    }
+
+    /// 用户在后台画图确认卡片上点了取消：原地把对应的占位记录改为 `cancelled`，返回所属 `message_id`。
+    pub fn settle_image_declined(&self, thread: i64, orig_prompt: Option<&str>) -> Result<Option<i64>> {
+        let Some((tool_id, message_id)) = self.find_pending_image(thread, orig_prompt)? else {
+            return Ok(None);
+        };
+        self.0.execute(
+            "UPDATE tool_call SET status = 'cancelled', result = 'Cancelled by the user.' WHERE id = ?1",
+            params![tool_id],
+        )?;
+        Ok(Some(message_id))
+    }
+
+    /// 查找当前对话线里等待完成的 `generate_image` 占位记录（优先按原始 `args.prompt` 匹配）。
+    fn find_pending_image(&self, thread: i64, match_prompt: Option<&str>) -> Result<Option<(i64, i64)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT t.id, t.message_id, t.args FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.thread_id = ?1 AND t.name = 'generate_image'
+               AND t.image IS NULL
+               AND (t.result LIKE 'Started in the background%' OR t.result LIKE 'Sent to the user for confirmation%')
+               AND t.result NOT LIKE '%[Finished later:%'
+             ORDER BY t.id DESC",
+        )?;
+        let rows: Vec<(i64, i64, String)> = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let found = match_prompt
+            .filter(|p| !p.is_empty())
+            .and_then(|want| {
+                rows.iter().find(|(_, _, args)| {
+                    serde_json::from_str::<serde_json::Value>(args)
+                        .ok()
+                        .and_then(|v| v["prompt"].as_str().map(|p| p == want))
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| rows.first())
+            .map(|(id, mid, _)| (*id, *mid));
+        Ok(found)
+    }
+
     /// 整理进长期记忆整理到了哪条消息，没整理过是 0。
     pub fn digested(&self, thread: i64) -> Result<i64> {
         Ok(rusqlite::OptionalExtension::optional(self.0.query_row("SELECT upto FROM digest WHERE thread_id = ?1", [thread], |r| r.get(0)))?.unwrap_or(0))
@@ -367,9 +442,9 @@ impl Db {
         }
     }
 
-    /// 一条对话线里最后一条消息：（谁发的，内容，时间）。会话列表的预览用。
+    /// 一条对话线里最后一条角色对话消息：（谁发的，内容，时间）。会话列表的预览用（忽略旁白通道消息）。
     pub fn last_message(&self, thread: i64) -> Result<Option<(String, String, i64)>> {
-        let mut stmt = self.0.prepare("SELECT sender, content, created_at FROM message WHERE thread_id = ?1 ORDER BY id DESC LIMIT 1")?;
+        let mut stmt = self.0.prepare("SELECT sender, content, created_at FROM message WHERE thread_id = ?1 AND channel = 'role' ORDER BY id DESC LIMIT 1")?;
         let mut rows = stmt.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.next().transpose()?)
     }
@@ -392,9 +467,9 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// 用户最近一次说话：（对哪个角色，消息编号，什么时候）。
+    /// 用户最近一次对角色说话：（对哪个角色，消息编号，什么时候）。旁白通道消息不计入，避免打乱主动开口时机。
     pub fn last_user_message(&self) -> Result<Option<(String, i64, i64)>> {
-        let sql = "SELECT t.role, m.id, m.created_at FROM message m JOIN thread t ON t.id = m.thread_id WHERE m.sender = 'user' ORDER BY m.id DESC LIMIT 1";
+        let sql = "SELECT t.role, m.id, m.created_at FROM message m JOIN thread t ON t.id = m.thread_id WHERE m.sender = 'user' AND m.channel = 'role' ORDER BY m.id DESC LIMIT 1";
         Ok(rusqlite::OptionalExtension::optional(self.0.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?)
     }
 
@@ -468,6 +543,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         thinking: r.get(6)?,
         model: r.get(7)?,
         steps: r.get(8)?,
+        channel: r.get(9)?,
     })
 }
 
@@ -619,5 +695,78 @@ mod tests {
         assert!(tools[0].result.ends_with("[Finished later: done]"), "{}", tools[0].result);
         assert!(tools[1].result.ends_with("[Finished later: declined by the user]"), "{}", tools[1].result);
         assert!(tools[2].result.ends_with("[Finished later: done]"), "{}", tools[2].result);
+    }
+
+    #[test]
+    fn settle_image_updates_original_message_or_anchor_without_inserting_chat() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        let m1 = db.append(t, "assistant", "我先去画这张。").unwrap();
+        let make = |prompt: &str| ToolRecord {
+            name: "generate_image".into(),
+            args: serde_json::json!({"prompt": prompt, "prompt_zh": "旧图"}).to_string(),
+            result: "Sent to the user for confirmation; it will be drawn in the background.".into(),
+            status: "ok".into(),
+            image: None,
+            confirmed: false,
+        };
+        db.add_tool_calls(m1.id, &[make("prompt A"), make("prompt B")]).unwrap();
+        // 中途又聊了新消息
+        let m2 = db.append(t, "user", "继续聊别的").unwrap();
+        let m3 = db.append(t, "assistant", "嗯，你说。").unwrap();
+
+        // 回挂第一张：原地更新 m1 上的 tool_call，不新建消息
+        let done = ToolRecord {
+            name: "generate_image".into(),
+            args: serde_json::json!({"prompt": "prompt A edited"}).to_string(),
+            result: "The image was generated.".into(),
+            status: "ok".into(),
+            image: Some("/imgs/2b/a.png".into()),
+            confirmed: true,
+        };
+        assert_eq!(db.settle_image(t, Some("prompt A"), None, &done).unwrap(), Some(m1.id));
+        // 第二张被取消：原地改为 cancelled
+        assert_eq!(db.settle_image_declined(t, Some("prompt B")).unwrap(), Some(m1.id));
+        // 指定 anchor_message_id（跳过模型直画/重画）：直接挂到指定历史消息 m3 下
+        let direct = ToolRecord {
+            name: "generate_image".into(),
+            args: serde_json::json!({"prompt": "direct"}).to_string(),
+            result: "The image was generated.".into(),
+            status: "ok".into(),
+            image: Some("/imgs/2b/c.png".into()),
+            confirmed: true,
+        };
+        assert_eq!(db.settle_image(t, Some("direct"), Some(m3.id), &direct).unwrap(), Some(m3.id));
+
+        let h = db.history(t).unwrap();
+        assert_eq!(h.len(), 3, "不新增任何聊天消息");
+        assert_eq!(h[0].tools[0].image.as_deref(), Some("/imgs/2b/a.png"));
+        assert!(h[0].tools[0].confirmed && h[0].tools[0].result == "The image was generated.");
+        assert_eq!((h[0].tools[1].status.as_str(), h[0].tools[1].image.as_deref()), ("cancelled", None));
+        assert_eq!(h[1].id, m2.id);
+        assert_eq!(h[2].tools.len(), 1);
+        assert_eq!(h[2].tools[0].image.as_deref(), Some("/imgs/2b/c.png"));
+    }
+
+    #[test]
+    fn narrator_channel_is_isolated_from_last_message_and_user_timing() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        let u1 = db.append(t, "user", "你在干嘛").unwrap();
+        let a1 = db.append(t, "assistant", "在看海。").unwrap();
+        let nu = db.append_with(t, "user", "画一张特写", "narrator", false).unwrap();
+        let na = db.append_with(t, "assistant", "已发出画图确认卡片。", "narrator", false).unwrap();
+        assert_eq!((nu.channel.as_str(), nu.in_context), ("narrator", false));
+        assert_eq!((na.channel.as_str(), na.in_context), ("narrator", false));
+        assert!(db.append_with(t, "user", "x", "invalid", false).is_err(), "channel 受 CHECK 约束");
+
+        let h = db.history(t).unwrap();
+        assert_eq!(h.len(), 4);
+        assert_eq!(h.iter().map(|m| m.channel.as_str()).collect::<Vec<_>>(), ["role", "role", "narrator", "narrator"]);
+        // 会话预览与主动开口计时只看 role 通道，忽略旁白消息
+        let (sender, content, _) = db.last_message(t).unwrap().unwrap();
+        assert_eq!((sender.as_str(), content.as_str()), ("assistant", a1.content.as_str()));
+        let (role, uid, _) = db.last_user_message().unwrap().unwrap();
+        assert_eq!((role.as_str(), uid), ("2b", u1.id));
     }
 }

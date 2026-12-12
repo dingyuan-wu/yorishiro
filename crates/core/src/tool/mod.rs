@@ -220,6 +220,8 @@ pub struct Tools<'a, A> {
     attached: &'a [String],
     /// 懒加载：开头只给核心工具和 load_tools，其余分组按需加载。None 是一次全给
     loaded: Option<Mutex<Vec<&'static str>>>,
+    /// 指定画图完成后回挂到哪条历史消息（如「画这一段」或针对某条消息的重试）
+    anchor: Option<i64>,
 }
 
 /// 懒加载的工具分组：（名字，给模型看的说明）。不在任何组里的是核心工具，一直都给
@@ -290,7 +292,13 @@ pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRe
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), read_web: AtomicBool::new(false), unattended: false, seen: Mutex::default(), role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None }
+        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), read_web: AtomicBool::new(false), unattended: false, seen: Mutex::default(), role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None, anchor: None }
+    }
+
+    /// 指定后台画图完成后回挂到哪条历史消息 id
+    pub fn with_anchor(mut self, message_id: Option<i64>) -> Self {
+        self.anchor = message_id;
+        self
     }
 
     /// 懒加载：开头只给核心工具、`preload` 里的分组和 load_tools，别的分组等模型自己加载。

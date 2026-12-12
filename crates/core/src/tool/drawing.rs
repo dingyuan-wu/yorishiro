@@ -3,13 +3,13 @@
 use super::*;
 
 /// 交到后台之后给模型的回话（免确认的后台任务，如帮手或主动开口顺手发图）
-pub(super) const STARTED: &str = "Started in the background. It is NOT done yet and you have not seen it, so do not describe a result; you will be told when it is finished. \
+pub(super) const STARTED: &str = "Started in the background. It is NOT done yet and you have not seen it, so do not describe a result; once ready, the result will attach automatically. \
     Answer the user naturally, in your own voice, as the conversation goes: you can mention in passing that you are on it, but that need not be the whole reply. \
     Do not reuse a sentence you already said earlier in this conversation.";
 
 /// 后台画图已发卡片给用户确认之后给模型的回话
 pub(super) const STARTED_CONFIRM: &str = "Sent to the user for confirmation; it will be drawn in the background once they confirm. \
-    It is NOT drawn yet and you have not seen it, so do not describe a result; you will be told when it is finished. \
+    It is NOT drawn yet and you have not seen it, so do not describe a result; once drawn, the picture will appear right under this message. \
     Answer the user naturally, in your own voice, mentioning that the confirmation card is waiting for them. \
     Do not reuse a sentence you already said earlier in this conversation.";
 
@@ -51,6 +51,7 @@ impl<A: Approver> Tools<'_, A> {
                 refs,
                 confirm,
                 orig_prompt: orig_prompt.into(),
+                anchor_message_id: self.anchor,
             });
             return Output::ok(if waiting { STARTED_CONFIRM } else { STARTED }.into());
         }

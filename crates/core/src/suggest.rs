@@ -48,7 +48,7 @@ mod tests {
     use serde_json::json;
 
     fn msg(id: i64, sender: &str, content: &str, in_context: bool) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new(), steps: String::new() }
+        Message { id, sender: sender.into(), content: content.into(), in_context, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new(), steps: String::new(), channel: "role".into() }
     }
 
     #[test]

@@ -43,8 +43,16 @@ export interface Card {
 /** 确认时随卡片送回的改动 */
 export interface CardEdit {
   prompt?: string;
+  /** 由卡片内「AI 补充」同步更新的中文说明 */
+  prompt_zh?: string;
   size?: string;
   resolution?: string;
+}
+
+/** 画图确认卡片里「AI 补充」返回的结果 */
+export interface RefinedPrompt {
+  prompt: string;
+  prompt_zh: string;
 }
 
 export type Decision = "approve" | "always" | "deny";
@@ -61,6 +69,8 @@ export interface Message {
   sender: "user" | "assistant";
   content: string;
   in_context: boolean;
+  /** 通道：role（角色对话）或 narrator（@旁白 通道，默认角色无感） */
+  channel?: "role" | "narrator";
   /** unix 秒 */
   created_at: number;
   tools: ToolRecord[];
@@ -175,6 +185,12 @@ export interface BackgroundJob {
   /** 点开后看的全部参数：画图是提示词、尺寸、参考图等，一行一项 */
   detail: string;
   state: "waiting" | "running" | "done" | "failed" | "cancelled";
+  /** 画图回挂到的原消息 id */
+  message_id?: number | null;
+  /** 画图成功时的图片路径 */
+  image?: string | null;
+  /** 失败时的错误原因 */
+  error?: string | null;
 }
 
 /** 下一次发给模型的上下文由哪几部分组成 */
@@ -366,6 +382,22 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<void>("send", { key, role, text, model, images, thinking, onEvent: channel });
   },
+  /** `@旁白` 通道：直接指挥场外旁白，默认角色无感 */
+  sendNarrator(key: string, role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {
+    const channel = new Channel<StreamEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("send_narrator", { key, role, text, model, images, thinking, onEvent: channel });
+  },
+  /** 「画这一段」：由旁白根据指定消息直接生成画图确认卡片并锚定回该消息 */
+  drawMessage(key: string, role: string, messageId: number, model: string | undefined, onEvent: (e: StreamEvent) => void) {
+    const channel = new Channel<StreamEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("draw_message", { key, role, messageId, model, onEvent: channel });
+  },
+  /** 画图确认卡片内按用户补充要求让模型改写英文提示词并同步中文说明 */
+  refineImagePrompt(role: string, prompt: string, promptZh: string, instruction: string, model?: string) {
+    return invoke<RefinedPrompt>("refine_image_prompt", { role, prompt, promptZh, instruction, model });
+  },
   /** 重试一个失败/被拒的任务：支持改写任务说明与临时指定办事模型（不改 config.yaml），完成后自动更新原历史步骤状态 */
   retryTask(
     key: string,
@@ -375,7 +407,7 @@ export const api = {
     mainModel: string | undefined,
     thinking: boolean | undefined,
     onEvent: (e: StreamEvent) => void,
-    source?: { messageId?: number; stepIndex?: number },
+    source?: { messageId?: number; stepIndex?: number; narrator?: boolean; anchorMessageId?: number },
   ) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
@@ -388,6 +420,8 @@ export const api = {
       thinking,
       sourceMessageId: source?.messageId,
       sourceStepIndex: source?.stepIndex,
+      narrator: source?.narrator,
+      anchorMessageId: source?.anchorMessageId,
       onEvent: channel,
     });
   },

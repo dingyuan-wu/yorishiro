@@ -260,15 +260,34 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .msg { max-width: 80%; padding: 10px 16px; border-radius: 22px; animation: rise .45s var(--ease) both; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px) scale(.97); } }
 .msg.me { align-self: flex-end; background: var(--ink); color: var(--lit); border-bottom-right-radius: 6px; }
-.msg.narr { align-self: flex-start; max-width: 72%; padding: 8px 14px; border-radius: 16px; box-shadow: inset 0 0 0 1px var(--line); background: none; color: var(--mute); font-size: 14px; line-height: 1.7; white-space: pre-wrap; }
-.msg.her .thought { color: var(--mute); }
+/* 发给 @旁白 的场外指令：低调灰底虚线框，一眼区别于对角色说的话 */
+.msg.me.to-narr { background: rgba(13,13,13,.07); color: var(--ink); box-shadow: inset 0 0 0 1px rgba(13,13,13,.16); }
+.msg.me.to-narr .to-tag { display: inline-block; margin-right: 7px; padding: 1px 7px; border-radius: 99px; background: rgba(13,13,13,.12); color: var(--ink); font: 600 11px var(--mono); vertical-align: 1px; }
+/* 旁白通道回复的标识眉 */
+.narr-tag { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin: 0 0 -8px 4px; font: 500 11px var(--mono); letter-spacing: .04em; color: var(--mute); }
+.narr-tag i { width: 6px; height: 6px; border-radius: 50%; background: var(--mute); opacity: .7; }
+.narr-turn .msg.her { background: rgba(251,251,249,.78); box-shadow: inset 0 0 0 1px rgba(13,13,13,.14); color: var(--ink); font-size: 14px; }
+/* 旁白 / 动作描写：左竖线场景块，无气泡框、无括号，一眼区别于对白与内心想法 */
+.msg.narr { align-self: flex-start; max-width: 78%; padding: 2px 6px 2px 14px; border-radius: 2px 10px 10px 2px; border-left: 2.5px solid rgba(13,13,13,.22); background: none; box-shadow: none; color: var(--mute); font-size: 13.5px; line-height: 1.75; white-space: pre-wrap; }
+.msg.narr p { margin: 0; }
+.msg.narr p + p { margin-top: .55em; }
+/* 独立成段的内心想法：虚线微透胶囊 + 左侧空心小圆点 + 斜体 */
+.msg.inner { align-self: flex-start; display: inline-flex; align-items: baseline; gap: 8px; max-width: 74%; padding: 7px 14px; border-radius: 18px; border: 1px dashed rgba(13,13,13,.28); background: rgba(251,251,249,.48); color: var(--mute); font-size: 13.5px; font-style: italic; line-height: 1.65; white-space: pre-wrap; }
+.msg.inner::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.4px var(--mute); transform: translateY(-1px); opacity: .75; }
+/* 夹在台词气泡内的内心想法：斜体柔灰 */
+.msg.her .thought { color: var(--mute); font-style: italic; }
 .msg.her { align-self: flex-start; background: var(--white); box-shadow: inset 0 0 0 1px var(--line), 0 6px 14px -10px rgba(0,0,0,.3); border-bottom-left-radius: 6px; font-size: 15px; }
 /* 排着队、还没发出去的话：靠右、淡一些，下面一行写着在等谁，可以撤回 */
 .queued { align-self: flex-end; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 80%; }
 .queued .msg.me { max-width: 100%; opacity: .55; }
 .queued small { display: flex; gap: 10px; font: 11px var(--mono); color: var(--mute); }
 .queued small button { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-decoration: underline dotted; text-underline-offset: 4px; cursor: pointer; }
-.unlike { align-self: flex-start; margin: -8px 0 0 16px; min-height: 28px; padding: 0; border: 0; background: none; font: 11px var(--mono); color: var(--mute); text-decoration: underline dotted; text-underline-offset: 4px; }
+.unlike { align-self: flex-start; min-height: 26px; padding: 0; border: 0; background: none; font: 11px var(--mono); color: var(--mute); text-decoration: underline dotted; text-underline-offset: 4px; cursor: pointer; }
+.unlike:hover:not(:disabled) { color: var(--ink); }
+.unlike:disabled { opacity: .45; cursor: default; }
+.turn-acts { align-self: flex-start; display: inline-flex; align-items: center; gap: 14px; margin: -8px 0 0 16px; }
+.turn-acts .act-draw { color: var(--ink); opacity: .78; }
+.turn-acts .act-draw:hover:not(:disabled) { color: var(--red); opacity: 1; }
 .card { padding: 16px 18px; border-radius: 24px; background: var(--white); box-shadow: inset 0 0 0 1.5px var(--ink), 0 14px 28px -18px rgba(0,0,0,.4); display: grid; gap: 10px; animation: rise .45s var(--ease) both; }
 .card header { display: flex; justify-content: space-between; font: 500 11px var(--mono); letter-spacing: .16em; color: var(--mute); }
 .card header span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
@@ -282,13 +301,19 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .card button[data-confirm]:not(:disabled):hover { background: color-mix(in srgb, var(--red) 86%, #000); }
 .card button:disabled { opacity: .45; cursor: default; }
 
-#composer { display: flex; align-items: center; gap: 10px; margin: 0 14px 14px; padding: 5px 5px 5px 22px; border-radius: 99px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .3s; }
+#composer { display: flex; align-items: center; gap: 10px; margin: 0 14px 14px; padding: 5px 5px 5px 14px; border-radius: 99px; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .3s, background .2s; }
+#composer.narr-mode { background: color-mix(in srgb, var(--ink) 4%, var(--white)); }
 #composer:focus-within { box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 5px color-mix(in srgb, var(--red) 14%, transparent); }
 #composer label { font: 500 11px var(--mono); letter-spacing: .1em; color: var(--mute); }
+#composer .to-pill { flex: none; width: auto; height: auto; align-self: flex-end; margin: 0 0 7px; padding: 5px 11px; border: 0; border-radius: 99px; background: rgba(13,13,13,.07); color: var(--mute); font: 600 11px/1.2 var(--mono); letter-spacing: .08em; cursor: pointer; transition: background .2s, color .2s; }
+#composer .to-pill:hover { background: rgba(13,13,13,.13); color: var(--ink); transform: none; }
+#composer .to-pill.narr { background: var(--ink); color: var(--lit); }
+#composer .to-pill.narr:hover { background: var(--red); color: #fff; }
+#composer .to-pill:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
 #input { flex: 1; min-height: 44px; border: 0; outline: 0; background: none; color: var(--ink); font: inherit; font-size: 15px; }
 #input::placeholder { color: #8A8A85; }
-#composer button { width: 44px; height: 44px; border: 0; border-radius: 50%; background: var(--red); color: #fff; display: grid; place-items: center; transition: transform .3s var(--ease); }
-#composer button:hover { transform: rotate(90deg) scale(1.06); }
+#composer > button:not(.to-pill) { width: 44px; height: 44px; border: 0; border-radius: 50%; background: var(--red); color: #fff; display: grid; place-items: center; transition: transform .3s var(--ease); }
+#composer > button:not(.to-pill):hover { transform: rotate(90deg) scale(1.06); }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
 /* ================= 以下是合并进来的部分：设置窗口 + 文件式角色编辑 ================= */
@@ -408,8 +433,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 @keyframes found { 0%, 60% { box-shadow: inset 0 0 0 1.5px var(--red), 0 0 0 5px color-mix(in srgb, var(--red) 14%, transparent); } }
 .msg.out { opacity: .45; }
 .turn { display: contents; }
-.turn .unlike { opacity: 0; transition: opacity .2s; }
-.turn:hover .unlike, .turn.last .unlike, .turn .unlike:focus-visible, .msg.out ~ .unlike { opacity: 1; }
+.turn .turn-acts { opacity: 0; transition: opacity .2s; }
+.turn:hover .turn-acts, .turn.last .turn-acts, .turn.drawing .turn-acts, .turn.synced .turn-acts, .turn .turn-acts:focus-within, .msg.out ~ .turn-acts { opacity: 1; }
 .err-line { align-self: center; max-width: 80%; padding: 6px 12px; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--red); color: var(--red); font: 12px var(--mono); overflow-wrap: anywhere; }
 .bar h1 button { all: unset; cursor: pointer; }
 .bar h1 button:focus-visible { outline: 2px solid var(--red); outline-offset: 4px; }
@@ -445,6 +470,8 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .tools li span { flex-basis: 100%; overflow-wrap: anywhere; }
 .tool-live { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; margin-left: 16px; font: 11px var(--mono); letter-spacing: .08em; color: var(--mute); }
 .tool-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--red); animation: pulse .6s infinite; }
+.img-pending { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; background: rgba(13,13,13,.05); box-shadow: inset 0 0 0 1px var(--line); font: 12px var(--mono); color: var(--mute); }
+.img-pending i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--red); animation: pulse 1.2s infinite; }
 /* ---- 设置：多行输入和提示 */
 .field textarea { width: 100%; padding: 10px 14px; border: 0; outline: 0; border-radius: 12px; resize: vertical; background: var(--white); box-shadow: inset 0 0 0 1px var(--line); font: 13px/1.7 var(--mono); color: var(--ink); transition: box-shadow .2s; }
 .field textarea:focus { box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 4px color-mix(in srgb, var(--red) 14%, transparent); }
@@ -478,6 +505,17 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .card-edit b { color: var(--ink); font-weight: 500; }
 .card-edit textarea { width: 100%; padding: 8px 10px; border: 0; border-radius: 12px; background: rgba(13,13,13,.05); box-shadow: inset 0 0 0 1px var(--line); font: 12px/1.6 var(--mono); color: var(--ink); resize: vertical; }
 .card-edit textarea:focus { outline: none; box-shadow: inset 0 0 0 1.5px var(--ink); }
+/* 画图确认卡片内「AI 补充」提示词改写行 */
+.card-refine { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); align-items: start; font: 12px var(--mono); }
+.card-refine b { color: var(--ink); font-weight: 500; padding-top: 7px; }
+.card-refine .refine-col { display: grid; gap: 5px; min-width: 0; }
+.card-refine .refine-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.card-refine input { flex: 1 1 200px; min-width: 0; min-height: 32px; padding: 0 11px; border: 0; outline: 0; border-radius: 10px; background: rgba(13,13,13,.05); box-shadow: inset 0 0 0 1px var(--line); font: 12px "IBM Plex Sans", "Noto Sans SC", sans-serif; color: var(--ink); }
+.card-refine input:focus { box-shadow: inset 0 0 0 1.5px var(--ink); }
+.card-refine .model-pick { max-width: 140px; }
+.card-refine button.refine-go { flex: none; min-height: 32px; padding: 0 14px; border-radius: 99px; background: var(--ink); color: var(--lit); font: 500 12px "IBM Plex Sans", "Noto Sans SC", sans-serif; white-space: nowrap; }
+.card-refine button.refine-go:not(:disabled):hover { background: var(--red); color: #fff; }
+.card-refine .refine-err { color: var(--red); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
 .card-note { display: block; color: var(--mute); }
 .card-sizes { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); align-items: center; font: 12px var(--mono); }
 .card-sizes b { color: var(--ink); font-weight: 500; }
@@ -506,10 +544,11 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .btn.chip { min-height: 32px; padding: 0 12px; font: 500 12px var(--mono); }
 
 
-/* ---- 输入 / 时的技能列表，贴在输入框上方 */
+/* ---- 输入 / 或 @ 时的快捷菜单，贴在输入框上方 */
 .skill-hints { list-style: none; margin: 0 14px 8px; padding: 6px; border: 1px solid var(--line); border-radius: 14px; background: var(--white); max-height: 180px; overflow: auto; }
 .skill-hints button { display: flex; gap: 12px; align-items: baseline; width: 100%; padding: 8px 10px; border: 0; border-radius: 9px; background: none; text-align: left; cursor: pointer; color: var(--ink); }
-.skill-hints button:hover, .skill-hints li:first-child button { background: rgba(13,13,13,.06); }
+.skill-hints:not(.mention-hints) li:first-child button, .skill-hints button:hover, .mention-hints li.active button { background: rgba(13,13,13,.07); }
+.mention-hints li.active b { color: var(--red); }
 .skill-hints b { font: 500 12px var(--mono); white-space: nowrap; }
 .skill-hints span { font-size: 12px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -749,6 +788,14 @@ img.dp-av { object-fit: cover; object-position: 50% 15%; }
 .jobs b { flex: none; font-weight: 500; }
 .jobs span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .7; }
 .jobs time { flex: none; font: 11px var(--mono); opacity: .7; }
+.job-done { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.job-done i { animation: none; }
+.job-done.done i { background: #2ECC71; }
+.job-done.failed i { background: var(--red); }
+.job-done button { flex: none; min-height: 24px; padding: 0 10px; border: 0; border-radius: 99px; background: rgba(255,255,255,.14); color: var(--lit); font: 500 11px var(--mono); white-space: nowrap; transition: background .2s; }
+.job-done button:hover { background: rgba(255,255,255,.24); }
+.job-done button.job-x { min-width: 24px; padding: 0; background: none; font-size: 15px; line-height: 1; opacity: .65; }
+.job-done button.job-x:hover { opacity: 1; background: rgba(255,255,255,.12); }
 @media (prefers-reduced-motion: reduce) { .jobs i { animation: none; } }
 .data-list li > div span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .data-list li > div .btn { flex: none; align-self: center; }

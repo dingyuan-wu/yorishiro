@@ -2,7 +2,7 @@
 //! 把确认卡片送过去再把用户的回答带回来，以及系统通知这类和平台有关的事。
 
 use crate::agent::{self, Cancel, FailedTask};
-use crate::background::{Job, Spawn};
+use crate::background::{Job, JobOutcome, Spawn};
 use crate::config::{self, Config};
 use crate::context::{self, ChatMessage};
 use crate::db::{Db, Message, ToolRecord};
@@ -108,20 +108,32 @@ fn model_name(cfg: &Config) -> String {
     cfg.models.iter().find(|m| m.model == cfg.model && m.base_url == cfg.base_url).map_or_else(|| cfg.model.clone(), |m| m.name.clone())
 }
 
-/// 最近几条消息里用过的工具分组：下一轮预先加载
+/// 最近几条消息里用过的工具分组：下一轮预先加载。
+/// 角色通道只看 `in_context` 的消息（绝不感知旁白用过的工具）；旁白通道同时看自己的记录。
+fn recent_tool_groups_filtered(history: &[Message], include_narrator: bool) -> Vec<String> {
+    tool::recent_groups(
+        history.iter().rev().filter(|m| m.in_context || (include_narrator && m.channel == "narrator")).take(6).flat_map(|m| &m.tools),
+    )
+}
+
 fn recent_tool_groups(history: &[Message]) -> Vec<String> {
-    tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools))
+    recent_tool_groups_filtered(history, false)
 }
 
 /// 最近几条消息里有没有读过本机数据、网页（读到的东西还在上下文里，这一轮按读过算），
-/// 和用户给过、结果里出现过的网址（这些之后可以直接去）
-fn recent_taint(history: &[Message]) -> (bool, bool, Vec<String>) {
-    let recent = &history[history.len().saturating_sub(6)..];
+/// 和用户给过、结果里出现过的网址（这些之后可以直接去）。
+/// 角色通道只看 `in_context` 的消息，旁白通道同时看自己的记录。
+fn recent_taint_filtered(history: &[Message], include_narrator: bool) -> (bool, bool, Vec<String>) {
+    let recent: Vec<&Message> = history.iter().rev().filter(|m| m.in_context || (include_narrator && m.channel == "narrator")).take(6).collect();
     let (local, web) = tool::taint(recent.iter().flat_map(|m| &m.tools));
     let mut urls: Vec<String> = recent.iter().filter(|m| m.sender == "user").flat_map(|m| tool::urls_in(&m.content)).collect();
     // 帮手可能读过本机文件，不把它的输出里的网址自动放进白名单
     urls.extend(recent.iter().flat_map(|m| &m.tools).filter(|t| t.status == "ok" && t.name != "delegate").flat_map(|t| tool::urls_in(&t.result)));
     (local, web, urls)
+}
+
+fn recent_taint(history: &[Message]) -> (bool, bool, Vec<String>) {
+    recent_taint_filtered(history, false)
 }
 
 /// 今天的日期，YYYY-MM-DD（本地时间）
@@ -358,8 +370,8 @@ impl Engine {
     /// `budget` 是这次最多带多少 token 的历史原文：正常对话用配置里的，她主动开口时用得少
     fn prepare(&self, db: &Db, cfg: &Config, persona: &role::Persona, thread: i64, history: &[Message], budget: usize) -> Result<(Vec<ChatMessage>, usize), String> {
         let role = &persona.role;
-        // 第几轮：决定这次带哪几句台词做风格锚点
-        let turn = history.iter().filter(|m| m.sender == "user").count();
+        // 第几轮：决定这次带哪几句台词做风格锚点（只算进入角色上下文的消息，旁白指令不影响）
+        let turn = history.iter().filter(|m| m.sender == "user" && m.in_context).count();
         let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
         // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
         let live = context::live(history, upto);
@@ -383,6 +395,78 @@ impl Engine {
         let fixed: usize = context::assemble(&prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>() + self.definitions_size(cfg, history);
         let budget = context::fit_budget(budget, cfg.context_limit, fixed);
         Ok((context::assemble(&prompt, live, budget, &extras), budget))
+    }
+
+    /// 为 `@旁白` 或「画这一段」组装上下文（非角色扮演）：系统提示词 + 角色外貌设定 + 记忆索引 + 最近的剧情消息。
+    /// - `up_to_message_id` 给出时截断到该条消息为止（让「画这一段」严格还原当时的场景与衣着）；
+    /// - `include_narrator` 为真时带上最近的旁白指令与回复，便于连续微调。
+    /// 返回 `(消息列表, 角色外貌设定, 长期记忆索引)`。
+    fn prepare_narrator_context(
+        &self,
+        cfg: &Config,
+        persona: &role::Persona,
+        history: &[Message],
+        up_to_message_id: Option<i64>,
+        include_narrator: bool,
+    ) -> (Vec<ChatMessage>, String, String) {
+        let role = &persona.role;
+        let looks = agent::section(&role.prompt, "Pictures");
+        let mem_idx = memory::index(&memory::dir(&self.dir, &role.slug));
+        let mut sys = format!(
+            "{}\n\nCurrent local time: {}\nCharacter in this story: {}",
+            agent::NARRATOR_SPEAK_PROMPT,
+            context::now_local(),
+            role.name
+        );
+        if !looks.is_empty() {
+            sys.push_str(&format!("\n\nCharacter appearance (for pictures/descriptions involving {}):\n{looks}", role.name));
+        }
+        if !mem_idx.is_empty() {
+            sys.push_str(&format!("\n\nMemory index (includes drawing rules if any):\n{mem_idx}"));
+        }
+        if include_narrator {
+            sys.push_str("\n\nMessages prefixed with [旁白指令] / [旁白] are direct out-of-character exchanges with you; other messages are the in-story dialogue between the user and the character.");
+        }
+        let filtered: Vec<&Message> = history
+            .iter()
+            .filter(|m| up_to_message_id.is_none_or(|upto| m.id <= upto))
+            .filter(|m| m.in_context || (include_narrator && m.channel == "narrator") || Some(m.id) == up_to_message_id)
+            .collect();
+        let fixed = context::estimate_tokens(&sys) + 1200;
+        let budget = context::fit_budget(cfg.history_budget.min(6000), cfg.context_limit, fixed);
+        let mut used = 0usize;
+        let mut kept: Vec<&Message> = vec![];
+        for &m in filtered.iter().rev() {
+            let cost = context::estimate_tokens(&m.content) + 16;
+            if !kept.is_empty() && used + cost > budget {
+                break;
+            }
+            used += cost;
+            kept.push(m);
+        }
+        kept.reverse();
+        let latest_img_id = kept.iter().rev().find(|m| m.sender == "user" && !m.images.is_empty()).map(|m| m.id);
+        let mut msgs = Vec::with_capacity(kept.len() + 1);
+        msgs.push(ChatMessage::new("system", sys));
+        for m in kept {
+            let role_tag = if m.sender == "user" { "user" } else { "assistant" };
+            let content = if m.channel == "narrator" {
+                if m.sender == "user" {
+                    format!("[旁白指令] {}", m.content)
+                } else {
+                    format!("[旁白] {}", m.content)
+                }
+            } else {
+                m.content.clone()
+            };
+            let mut cm = ChatMessage::new(role_tag, content);
+            cm.id = Some(m.id);
+            if Some(m.id) == latest_img_id {
+                cm.images = m.images.iter().filter(|p| Path::new(p).is_file()).cloned().collect();
+            }
+            msgs.push(cm);
+        }
+        (msgs, looks, mem_idx)
     }
 
     pub fn context_usage(&self, role: &str) -> Result<ContextUsage, String> {
@@ -647,8 +731,179 @@ impl Engine {
         Ok(Some((message, after)))
     }
 
+    /// `@旁白` 通道：用户直接指挥场外旁白（角色完全无感），可用于画图、写旁白/镜头描写、查资料或调用任意工具。
+    /// 写入的消息标记为 `channel = "narrator", in_context = false`，绝不进入角色上下文、记忆、摘要或情绪判定。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn direct_narrator<A: Approver>(
+        &self,
+        key: &str,
+        slug: &str,
+        text: &str,
+        model: Option<&str>,
+        images: &[String],
+        thinking: Option<bool>,
+        approver: &A,
+        spawner: &dyn Spawn,
+        on_event: impl FnMut(agent::Event),
+    ) -> Result<Option<Message>, String> {
+        let persona = role::persona(&self.dir, slug).map_err(err)?;
+        let role = &persona.role;
+        if images.len() > library::MAX_UPLOADS {
+            return Err(format!("一次最多发 {} 张图片", library::MAX_UPLOADS));
+        }
+        let (cancel, _running) = self.hold(&role.slug, key.to_string())?;
+        let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let mcp_tools = {
+            use futures_util::future::{select, Either};
+            use std::pin::pin;
+            match select(pin!(mcp::catalog(&cfg.mcp, false)), pin!(cancel.cancelled())).await {
+                Either::Left(((tools, _), _)) => tools,
+                Either::Right(_) => return Ok(None),
+            }
+        };
+        let _turn = self.turn.lock().await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
+        let cfg = cfg.with_thinking(thinking.filter(|_| switchable));
+
+        let (thread, messages, looks, mem_idx, attached, preload, taint) = {
+            let db = self.db.lock().map_err(err)?;
+            let thread = db.main_thread(&role.slug).map_err(err)?;
+            let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n)).collect::<crate::Result<Vec<_>>>().map_err(err)?;
+            let sent = db.append_with(thread, "user", text, "narrator", false).map_err(err)?;
+            if !paths.is_empty() {
+                db.set_images(sent.id, &paths).map_err(err)?;
+            }
+            let history = db.history(thread).map_err(err)?;
+            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, None, true);
+            let attached = history
+                .iter()
+                .rev()
+                .find(|m| (m.in_context || m.channel == "narrator") && m.sender == "user" && !m.images.is_empty())
+                .map(|m| m.images.clone())
+                .unwrap_or_default();
+            let preload = recent_tool_groups_filtered(&history, true);
+            (thread, messages, looks, mem_idx, attached, preload, recent_taint_filtered(&history, true))
+        };
+
+        let tools = Tools::new(&cfg, &self.images, approver, &self.dir)
+            .for_role(&role.slug)
+            .in_background(spawner)
+            .with_mcp(&mcp_tools)
+            .with_attached(&attached)
+            .lazy(&preload)
+            .tainted(taint.0, taint.1)
+            .seen_urls(taint.2);
+        let definitions = tools.definitions();
+        let outcome = agent::respond_narrator(&cfg, &role.name, &looks, &mem_idx, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
+        if outcome.text.is_empty() {
+            if !outcome.calls.is_empty() {
+                let db = self.db.lock().map_err(err)?;
+                let message = db.append_with(thread, "assistant", "（停止了）", "narrator", false).map_err(err)?;
+                db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
+                db.set_steps(message.id, &outcome.steps).map_err(err)?;
+            }
+            return Ok(None);
+        }
+
+        let message = {
+            let db = self.db.lock().map_err(err)?;
+            let mut message = db.append_with(thread, "assistant", &outcome.text, "narrator", false).map_err(err)?;
+            db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
+            message.model = model.map_or_else(|| model_name(&cfg), String::from);
+            db.set_model(message.id, &message.model).map_err(err)?;
+            message.tools = outcome.calls;
+            db.set_steps(message.id, &outcome.steps).map_err(err)?;
+            message.steps = outcome.steps;
+            if !outcome.thinking.is_empty() {
+                db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
+                message.thinking = outcome.thinking;
+            }
+            message
+        };
+        Ok(Some(message))
+    }
+
+    /// 「画这一段」：针对历史里的某条消息，由场外旁白提取截至该条的画面上下文并直接发出画图确认卡片，
+    /// 不往对话里插入额外消息，画完后直接原地挂在该条消息下面（角色无感）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn draw_message<A: Approver>(
+        &self,
+        key: &str,
+        slug: &str,
+        message_id: i64,
+        model: Option<&str>,
+        approver: &A,
+        spawner: &dyn Spawn,
+        on_event: impl FnMut(agent::Event),
+    ) -> Result<(), String> {
+        let persona = role::persona(&self.dir, slug).map_err(err)?;
+        let role = &persona.role;
+        let (cancel, _running) = self.hold(&role.slug, key.to_string())?;
+        let _turn = self.turn.lock().await;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let (messages, looks, mem_idx, attached) = {
+            let db = self.db.lock().map_err(err)?;
+            let thread = db.main_thread(&role.slug).map_err(err)?;
+            let history = db.history(thread).map_err(err)?;
+            if !history.iter().any(|m| m.id == message_id) {
+                return Err("找不到要画的那条消息".into());
+            }
+            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, Some(message_id), false);
+            let attached = history
+                .iter()
+                .rev()
+                .find(|m| m.id <= message_id && m.in_context && m.sender == "user" && !m.images.is_empty())
+                .map(|m| m.images.clone())
+                .unwrap_or_default();
+            (messages, looks, mem_idx, attached)
+        };
+        // generate_image 是核心工具，无需联网查 MCP 或展开其他分组
+        let tools = Tools::new(&cfg, &self.images, approver, &self.dir)
+            .for_role(&role.slug)
+            .in_background(spawner)
+            .with_attached(&attached)
+            .with_anchor(Some(message_id))
+            .lazy(&[]);
+        let definitions = tools.definitions();
+        agent::draw_scene(&cfg, &role.name, &looks, &mem_idx, messages, message_id, &definitions, &cancel, tools, on_event).await.map_err(err)?;
+        Ok(())
+    }
+
+    /// 在画图确认卡片里按用户的自然语言补充要求，让模型改写/丰富英文提示词并同步中文说明。
+    /// 不占聊天队列 `turn`（本机串行由 `llm::stream` 内部控制），不写入对话历史。
+    pub async fn refine_image_prompt(
+        &self,
+        slug: &str,
+        current_prompt: &str,
+        current_zh: &str,
+        instruction: &str,
+        model: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if current_prompt.trim().is_empty() {
+            return Err("当前提示词为空，无法补充".into());
+        }
+        if instruction.trim().is_empty() {
+            return Err("请先写一点想补充或修改的内容".into());
+        }
+        let persona = role::persona(&self.dir, slug).map_err(err)?;
+        let role = &persona.role;
+        let cfg = config::load(&self.dir).and_then(|c| c.with_model(model.filter(|m| !m.trim().is_empty()))).map_err(err)?;
+        let looks = agent::section(&role.prompt, "Pictures");
+        let mem_idx = memory::index(&memory::dir(&self.dir, &role.slug));
+        let words = image::prompt_words(cfg.image.active_model());
+        agent::refine_image_prompt(&cfg, &role.name, &looks, &mem_idx, current_prompt, current_zh, instruction, words).await
+    }
+
     /// 用户手动重试一个之前失败/被拒的编排任务：不改动 config.yaml，也不写入伪造用户消息；
     /// 可临时指定本次重试使用的办事模型（`worker_model`）和修改后的任务说明，再由当前主模型如实开口。
+    /// `narrator` 为真时走旁白通道（角色无感、不触发情绪/猜下一句）；`anchor_message_id` 给出时画图结果挂回指定消息。
     #[allow(clippy::too_many_arguments)]
     pub async fn retry_task<A: Approver>(
         &self,
@@ -660,10 +915,12 @@ impl Engine {
         thinking: Option<bool>,
         source_message_id: Option<i64>,
         source_step_index: Option<usize>,
+        narrator: bool,
+        anchor_message_id: Option<i64>,
         approver: &A,
         spawner: &dyn Spawn,
         on_event: impl FnMut(agent::Event),
-    ) -> Result<Option<(Message, AfterReply)>, String> {
+    ) -> Result<Option<(Message, Option<AfterReply>)>, String> {
         if task.task.trim().is_empty() {
             return Err("任务说明不能为空".into());
         }
@@ -694,14 +951,31 @@ impl Engine {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
             let history = db.history(thread).map_err(err)?;
-            let (messages, _) = self.prepare(&db, &speak_cfg, &persona, thread, &history, speak_cfg.history_budget)?;
-            let attached = history.iter().rev().find(|m| m.in_context && m.sender == "user" && !m.images.is_empty()).map(|m| m.images.clone()).unwrap_or_default();
-            let preload = recent_tool_groups(&history);
-            let last_user = history.iter().rev().find(|m| m.sender == "user").map(|m| m.content.clone()).unwrap_or_default();
-            (thread, messages, attached, preload, recent_taint(&history), last_user)
+            let messages = if narrator {
+                self.prepare_narrator_context(&speak_cfg, &persona, &history, anchor_message_id, true).0
+            } else {
+                self.prepare(&db, &speak_cfg, &persona, thread, &history, speak_cfg.history_budget)?.0
+            };
+            let attached = history
+                .iter()
+                .rev()
+                .find(|m| (m.in_context || (narrator && m.channel == "narrator")) && m.sender == "user" && !m.images.is_empty())
+                .map(|m| m.images.clone())
+                .unwrap_or_default();
+            let preload = recent_tool_groups_filtered(&history, narrator);
+            let last_user = history.iter().rev().find(|m| m.sender == "user" && m.in_context).map(|m| m.content.clone()).unwrap_or_default();
+            (thread, messages, attached, preload, recent_taint_filtered(&history, narrator), last_user)
         };
 
-        let tools = Tools::new(&speak_cfg, &self.images, approver, &self.dir).for_role(&role.slug).in_background(spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload).tainted(taint.0, taint.1).seen_urls(taint.2);
+        let tools = Tools::new(&speak_cfg, &self.images, approver, &self.dir)
+            .for_role(&role.slug)
+            .in_background(spawner)
+            .with_mcp(&mcp_tools)
+            .with_attached(&attached)
+            .with_anchor(anchor_message_id)
+            .lazy(&preload)
+            .tainted(taint.0, taint.1)
+            .seen_urls(taint.2);
         let definitions = tools.definitions();
         let outcome = agent::run_task(&worker_cfg, &speak_cfg, messages, &task, &worker_label, &definitions, &cancel, tools, on_event).await.map_err(err)?;
         // 非取消情况下把原历史消息里对应的失败步骤标为已重试，避免原条一直挂着红警告
@@ -717,10 +991,11 @@ impl Engine {
                 }
             }
         }
+        let (channel, in_context) = if narrator { ("narrator", false) } else { ("role", true) };
         if outcome.text.is_empty() {
             if !outcome.calls.is_empty() {
                 let db = self.db.lock().map_err(err)?;
-                let message = db.append(thread, "assistant", "（停止了）").map_err(err)?;
+                let message = db.append_with(thread, "assistant", "（停止了）", channel, in_context).map_err(err)?;
                 db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
                 db.set_steps(message.id, &outcome.steps).map_err(err)?;
             }
@@ -729,7 +1004,7 @@ impl Engine {
 
         let message = {
             let db = self.db.lock().map_err(err)?;
-            let mut message = db.append(thread, "assistant", &outcome.text).map_err(err)?;
+            let mut message = db.append_with(thread, "assistant", &outcome.text, channel, in_context).map_err(err)?;
             db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
             message.model = main_model.map_or_else(|| model_name(&speak_cfg), String::from);
             db.set_model(message.id, &message.model).map_err(err)?;
@@ -742,15 +1017,19 @@ impl Engine {
             }
             message
         };
-        let after = AfterReply {
-            history: if speak_cfg.suggest { Some(self.db.lock().map_err(err)?.history(thread).map_err(err)?) } else { None },
-            tidy_thread: None,
-            slug: role.slug.clone(),
-            name: role.name.clone(),
-            id: message.id,
-            text: last_user,
-            reply: message.content.clone(),
-            cfg: speak_cfg,
+        let after = if narrator {
+            None
+        } else {
+            Some(AfterReply {
+                history: if speak_cfg.suggest { Some(self.db.lock().map_err(err)?.history(thread).map_err(err)?) } else { None },
+                tidy_thread: None,
+                slug: role.slug.clone(),
+                name: role.name.clone(),
+                id: message.id,
+                text: last_user,
+                reply: message.content.clone(),
+                cfg: speak_cfg,
+            })
         };
         Ok(Some((message, after)))
     }
@@ -766,6 +1045,7 @@ impl Engine {
         resolution: Option<String>,
         with_me: bool,
         use_attached: bool,
+        anchor_message_id: Option<i64>,
     ) -> Result<Job, String> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -784,7 +1064,7 @@ impl Engine {
             history
                 .iter()
                 .rev()
-                .find(|m| m.in_context && m.sender == "user" && !m.images.is_empty())
+                .find(|m| (m.in_context || m.channel == "narrator") && m.sender == "user" && !m.images.is_empty())
                 .map(|m| m.images.iter().filter(|p| Path::new(p).is_file()).cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         } else {
@@ -835,6 +1115,7 @@ impl Engine {
             refs,
             confirm: Some(card),
             orig_prompt: prompt.to_string(),
+            anchor_message_id,
         })
     }
 
@@ -850,57 +1131,81 @@ impl Engine {
         db.resolve_tool_error(message_id, tool_index, note).map_err(err)
     }
 
-    /// 在后台做一件事（画图、查资料），做完让她用自己的口吻告诉用户。
-    pub async fn run_job(&self, slug: &str, model: Option<&str>, job: &Job) -> Result<(), String> {
+    /// 在后台做一件事：
+    /// - 画图（`Job::Image`）：不调 LLM 插话、不往对话末尾插入新消息，而是原地把成品图/报错回挂到发起它的原消息下，由界面轻量提醒；
+    /// - 帮手（`Job::Task`）：产出文字报告，做完后仍由角色用自己的口吻转述给用户。
+    pub async fn run_job(&self, slug: &str, model: Option<&str>, job: &Job) -> Result<JobOutcome, String> {
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
-        let (result, image) = match job {
-            Job::Image { prompt, size, refs, resolution, .. } => {
+        match job {
+            Job::Image { prompt, size, refs, resolution, orig_prompt, anchor_message_id, .. } => {
                 let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone(), resolution: resolution.clone() };
-                match image::generate(&self.images, &cfg.image, &req, slug).await.map(|v| v.into_iter().next()) {
+                let (result, image) = match image::generate(&self.images, &cfg.image, &req, slug).await.map(|v| v.into_iter().next()) {
                     Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
                     Ok(None) => (Err("the image service returned no image.".to_string()), None),
                     Err(e) => (Err(e.to_string()), None),
+                };
+                let record = job.record(&result, image.clone());
+                let settle_once = || -> Result<Option<i64>, String> {
+                    let db = self.db.lock().map_err(err)?;
+                    let thread = db.main_thread(slug).map_err(err)?;
+                    db.settle_image(thread, Some(orig_prompt.as_str()), *anchor_message_id, &record).map_err(err)
+                };
+                let mut message_id = settle_once()?;
+                // 极速失败时可能比发起它的 `reply()` 落库还早：此时才等一次 `turn` 锁再匹配，平时完全不抢聊天锁
+                if message_id.is_none() && anchor_message_id.is_none() {
+                    let _turn = self.turn.lock().await;
+                    message_id = settle_once()?;
                 }
+                if let Err(e) = &result {
+                    self.log_error(&format!("后台画图失败（{slug}）：{e}"));
+                }
+                Ok(JobOutcome { message_id, image, error: result.err() })
             }
             Job::Task { task } => {
                 // 帮手和对话在同一个模型服务上（没配办事模型，或者办事模型也在本机）时排进队里，不跟对话抢；
                 // 加超时防止子代理长时间卡住导致全局队锁死锁
                 let local = cfg.worker().is_none_or(|w| w.base_url == cfg.base_url);
                 let _turn = if local { Some(self.turn.lock().await) } else { None };
-                let out = match tokio::time::timeout(std::time::Duration::from_secs(600), subagent::run(&cfg, &self.images, &self.dir, task)).await {
+                let result = match tokio::time::timeout(std::time::Duration::from_secs(600), subagent::run(&cfg, &self.images, &self.dir, task)).await {
                     Ok(r) => r.map_err(err),
                     Err(_) => Err("帮手 600 秒没有做完".into()),
                 };
-                (out, None)
+                let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
+                let outcome = match &result {
+                    Ok(_) => "done".to_string(),
+                    Err(e) => format!("failed: {}", e.chars().take(200).collect::<String>()),
+                };
+                self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, None)], fallback, None, None, Some(("delegate", None, outcome))).await?;
+                Ok(JobOutcome { message_id: None, image: None, error: result.err() })
             }
-        };
-        let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
-        // 当初那条「已在后台开始 / 已发给用户确认」的记录补上结局：放到 `speak` 拿到 `turn` 锁之后再写，
-        // 免得后台任务完成或失败太快，比发起它的 `reply()` 落库还早而命中不到。
-        // 画图失败不再自动重画（不给工具）：通知里让她照实说失败原因、问用户要不要重画，用户说要走正常一轮弹卡片。
-        let tool = if matches!(job, Job::Image { .. }) { "generate_image" } else { "delegate" };
-        let orig = match job {
-            Job::Image { orig_prompt, .. } => Some(orig_prompt.as_str()),
-            Job::Task { .. } => None,
-        };
-        let outcome = match &result {
-            Ok(_) => "done".to_string(),
-            Err(e) => format!("failed: {}", e.chars().take(200).collect::<String>()),
-        };
-        self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, None, None, Some((tool, orig, outcome))).await?;
-        result.map(drop)
+        }
     }
 
-    /// 用户在后台画图卡片上点了取消（或清空/删角色结案）：等发起那一轮落库后再给对应记录补上结局
-    pub async fn settle_declined(&self, slug: &str, job: &Job) {
-        let _turn = self.turn.lock().await;
-        let tool = if matches!(job, Job::Image { .. }) { "generate_image" } else { "delegate" };
-        let orig = match job {
-            Job::Image { orig_prompt, .. } => Some(orig_prompt.as_str()),
-            Job::Task { .. } => None,
-        };
-        if let Ok(db) = self.db.lock() {
-            let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, orig, "declined by the user"));
+    /// 用户在后台画图卡片上点了取消（或清空/删角色结案）：把原消息上的占位记录标为 cancelled，返回所属 `message_id`
+    pub async fn settle_declined(&self, slug: &str, job: &Job) -> Option<i64> {
+        match job {
+            Job::Image { orig_prompt, anchor_message_id: None, .. } => {
+                let decline_once = || {
+                    self.db
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.main_thread(slug).and_then(|t| db.settle_image_declined(t, Some(orig_prompt.as_str()))).ok())
+                        .flatten()
+                };
+                if let Some(mid) = decline_once() {
+                    return Some(mid);
+                }
+                let _turn = self.turn.lock().await;
+                decline_once()
+            }
+            Job::Image { anchor_message_id: Some(_), .. } => None,
+            Job::Task { .. } => {
+                let _turn = self.turn.lock().await;
+                if let Ok(db) = self.db.lock() {
+                    let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, "delegate", None, "declined by the user"));
+                }
+                None
+            }
         }
     }
 
@@ -1323,7 +1628,7 @@ mod tests {
         )
         .unwrap();
         let engine = Engine::new(home.clone()).unwrap();
-        let job = engine.build_image_job("2b", "2B portrait in soft light", "", None, None, true, false).unwrap();
+        let job = engine.build_image_job("2b", "2B portrait in soft light", "", None, None, true, false, None).unwrap();
         match job {
             Job::Image { prompt, refs, confirm, .. } => {
                 assert_eq!(prompt, "2B portrait in soft light");
@@ -1338,6 +1643,170 @@ mod tests {
             }
             other => panic!("unexpected job: {other:?}"),
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn run_job_image_attaches_in_place_without_speaking() {
+        use crate::llm::tests::block_on;
+        let home = std::env::temp_dir().join(format!("yori-image-in-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        role::create(&home, "2b", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())]).unwrap();
+        std::fs::write(
+            home.join("config.yaml"),
+            "default_model: m\nmodels:\n  - name: m\n    base_url: http://127.0.0.1:9/v1\n    model: m\nimage:\n  model: local\n  url: http://127.0.0.1:9\n  autostart: false\n",
+        )
+        .unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let spoke_count = Arc::new(Mutex::new(0usize));
+        let sc = spoke_count.clone();
+        engine.on_event(move |ev| {
+            if matches!(ev, Event::Spoke { .. }) {
+                *sc.lock().unwrap() += 1;
+            }
+        });
+        let (thread, origin_id) = {
+            let db = engine.db.lock().unwrap();
+            let thread = db.main_thread("2b").unwrap();
+            let m = db.append(thread, "assistant", "确认卡片发过去了。").unwrap();
+            db.add_tool_calls(
+                m.id,
+                &[ToolRecord {
+                    name: "generate_image".into(),
+                    args: serde_json::json!({"prompt": "orig prompt", "prompt_zh": "原图"}).to_string(),
+                    result: "Sent to the user for confirmation; it will be drawn in the background.".into(),
+                    status: "ok".into(),
+                    image: None,
+                    confirmed: false,
+                }],
+            )
+            .unwrap();
+            // 后续继续聊天
+            db.append(thread, "user", "继续聊").unwrap();
+            db.append(thread, "assistant", "好。").unwrap();
+            (thread, m.id)
+        };
+
+        let job = Job::Image {
+            prompt: "orig prompt".into(),
+            prompt_zh: "原图".into(),
+            size: Some("1024x1024".into()),
+            resolution: None,
+            refs: vec![],
+            confirm: None,
+            orig_prompt: "orig prompt".into(),
+            anchor_message_id: None,
+        };
+        let out = block_on(engine.run_job("2b", None, &job)).unwrap();
+        assert_eq!(out.message_id, Some(origin_id), "结果必须回挂到发起它的原消息");
+        assert!(out.error.is_some(), "未启动生图服务应返回错误而非吞掉");
+        assert_eq!(*spoke_count.lock().unwrap(), 0, "画图结束绝不再触发 Spoke 插话");
+        let h = engine.db.lock().unwrap().history(thread).unwrap();
+        assert_eq!(h.len(), 3, "对话条数不变，不往末尾插入新消息");
+        assert_eq!(h[0].tools[0].status, "error", "原消息上的 tool_call 已原地更新为 error");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn narrator_messages_are_invisible_to_role_prepare_and_taint() {
+        let home = std::env::temp_dir().join(format!("yori-narrator-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())]).unwrap();
+        std::fs::write(
+            home.join("config.yaml"),
+            "default_model: m\nmodels:\n  - name: m\n    base_url: http://127.0.0.1:8000/v1\n    model: m\n",
+        )
+        .unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let cfg = config::load(&home).unwrap();
+        let persona = role::persona(&home, "2b").unwrap();
+
+        let db = engine.db.lock().unwrap();
+        let thread = db.main_thread("2b").unwrap();
+        db.append(thread, "user", "今天真冷。").unwrap();
+        db.append(thread, "assistant", "进屋吧。").unwrap();
+        // 旁白通道消息：带隐私网址和工具记录，但对角色必须完全不可见
+        let nu = db.append_with(thread, "user", "帮我查 https://secret.example.com", "narrator", false).unwrap();
+        let na = db.append_with(thread, "assistant", "查好了。", "narrator", false).unwrap();
+        db.add_tool_calls(
+            na.id,
+            &[ToolRecord {
+                name: "read_file".into(),
+                args: r#"{"path":"/tmp/x"}"#.into(),
+                result: "secret".into(),
+                status: "ok".into(),
+                image: None,
+                confirmed: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(nu.channel, "narrator");
+
+        let history = db.history(thread).unwrap();
+        let (role_msgs, _) = engine.prepare(&db, &cfg, &persona, thread, &history, cfg.history_budget).unwrap();
+        let joined = role_msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("今天真冷。") && joined.contains("进屋吧。"));
+        assert!(!joined.contains("secret.example.com") && !joined.contains("查好了。"), "角色上下文绝不能包含旁白消息：{joined}");
+
+        let (local, web, urls) = recent_taint(&history);
+        assert!((!local && !web && urls.is_empty()), "角色 taint 不应受旁白通道污染");
+        assert!(recent_tool_groups(&history).is_empty(), "角色预加载工具分组不应受旁白通道影响");
+        let (n_local, _, n_urls) = recent_taint_filtered(&history, true);
+        assert!(n_local && n_urls.iter().any(|u| u.contains("secret.example.com")), "旁白通道自身仍应保留 taint 与白名单跟踪");
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn draw_message_anchors_image_job_without_inserting_chat() {
+        use crate::llm::tests::{block_on, fake_server};
+        struct Rec(Mutex<Vec<Job>>);
+        impl Spawn for Rec {
+            fn spawn(&self, job: Job) {
+                self.0.lock().unwrap().push(job);
+            }
+        }
+        let home = std::env::temp_dir().join(format!("yori-draw-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())]).unwrap();
+        let text = |content: &str| serde_json::json!({"content": content});
+        let long_prompt = "2B with silver bob hair and delicate pale skin standing quietly beside a misty rain-streaked apartment window during blue twilight hour, wearing a dark fitted high-collar dress with fine fabric folds, soft cool daylight diffusing across her profile and collarbone, tiny water droplets glowing on the glass pane, warm dim interior shadows behind her, quiet candid waist-up 35mm film photograph with natural skin texture, shallow depth of field, subtle grain, atmospheric mood, realistic lighting and reflections";
+        let tool_call = serde_json::json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"generate_image","arguments": serde_json::json!({"prompt": long_prompt, "prompt_zh": "雾雨窗边的 2B"}).to_string()}}]});
+        let (url, _rx) = fake_server(
+            vec![
+                vec![text(r#"{"task":"Draw 2B standing by a misty rain window.","private":true,"her":true,"refs":[]}"#)],
+                vec![tool_call],
+                vec![text("Sent for confirmation.")],
+            ],
+            false,
+        );
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("default_model: m\nmodels:\n  - name: m\n    base_url: {url}\n    model: m\n"),
+        )
+        .unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let (thread, target_id) = {
+            let db = engine.db.lock().unwrap();
+            let thread = db.main_thread("2b").unwrap();
+            db.append(thread, "user", "你在看窗外吗？").unwrap();
+            let m = db.append(thread, "assistant", "她安静地望着雾蒙蒙的雨窗。").unwrap();
+            db.append(thread, "user", "后面又聊了别的").unwrap();
+            (thread, m.id)
+        };
+        let spawner = Rec(Mutex::new(vec![]));
+        block_on(engine.draw_message("draw-1", "2b", target_id, None, &NoApprover, &spawner, |_| {})).unwrap();
+        let jobs = spawner.0.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        match &jobs[0] {
+            Job::Image { anchor_message_id, confirm, .. } => {
+                assert_eq!(*anchor_message_id, Some(target_id), "「画这一段」必须把画图任务锚定到原消息");
+                assert!(confirm.is_some(), "应带确认卡片");
+            }
+            other => panic!("unexpected job: {other:?}"),
+        }
+        let h = engine.db.lock().unwrap().history(thread).unwrap();
+        assert_eq!(h.len(), 3, "「画这一段」不往对话里插入任何额外消息");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

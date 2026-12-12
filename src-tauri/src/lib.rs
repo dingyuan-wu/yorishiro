@@ -529,6 +529,12 @@ struct Background {
     detail: String,
     /// waiting / running / done / failed / cancelled
     state: &'static str,
+    /// 画图回挂到的原消息 id（供前端局部刷新与「跳到原对话」）
+    message_id: Option<i64>,
+    /// 画图成功时的图片路径（供前端直接「看大图」）
+    image: Option<String>,
+    /// 失败时的错误原因
+    error: Option<String>,
 }
 
 /// 后台任务发来的确认卡片（如画图），作为全局事件 `confirm` 发给界面
@@ -558,32 +564,37 @@ impl Spawn for Spawner {
         let (handle, role, model) = (self.handle.clone(), self.role.clone(), self.model.clone());
         tauri::async_runtime::spawn(async move {
             let id = handle.state::<App>().jobs.fetch_add(1, Ordering::SeqCst) + 1;
-            let emit_bg = |job: &Job, state: &'static str| {
-                let _ = handle.emit("background", Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state });
+            let emit_bg = |job: &Job, state: &'static str, message_id: Option<i64>, image: Option<String>, error: Option<String>| {
+                let _ = handle.emit(
+                    "background",
+                    Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state, message_id, image, error },
+                );
             };
             if let Job::Image { confirm: Some(card), .. } = &job {
                 let card = card.clone();
                 let (cid, rx) = handle.state::<App>().pending.register_for(Some(&role));
-                emit_bg(&job, "waiting");
+                emit_bg(&job, "waiting", job.anchor_message_id(), None, None);
                 let _ = handle.emit("confirm", ConfirmEvent { id: cid, role: role.clone(), card });
                 if rx.await.unwrap_or(Decision::Deny) == Decision::Deny {
-                    handle.state::<App>().settle_declined(&role, &job).await;
-                    emit_bg(&job, "cancelled");
+                    let mid = handle.state::<App>().settle_declined(&role, &job).await.or_else(|| job.anchor_message_id());
+                    emit_bg(&job, "cancelled", mid, None, None);
                     return;
                 }
                 let edit = handle.state::<App>().pending.take_edit(cid);
                 let default_size = config::load(&handle.state::<App>().dir).map(|c| c.image.size).unwrap_or_default();
                 job.apply_edit(edit.as_ref(), &default_size);
             }
-            emit_bg(&job, "running");
-            let ok = match handle.state::<App>().run_job(&role, model.as_deref(), &job).await {
-                Ok(()) => true,
+            emit_bg(&job, "running", job.anchor_message_id(), None, None);
+            match handle.state::<App>().run_job(&role, model.as_deref(), &job).await {
+                Ok(out) => {
+                    let state = if out.error.is_none() { "done" } else { "failed" };
+                    emit_bg(&job, state, out.message_id, out.image, out.error);
+                }
                 Err(e) => {
                     handle.state::<App>().log_error(&format!("后台任务失败（{role} / {}）：{e}", job.kind()));
-                    false
+                    emit_bg(&job, "failed", None, None, Some(e));
                 }
-            };
-            emit_bg(&job, if ok { "done" } else { "failed" });
+            }
         });
     }
 }
@@ -690,6 +701,64 @@ async fn send(
     Ok(())
 }
 
+/// `@旁白` 通道：直接指挥场外旁白（角色完全无感），不触发角色情绪/猜下一句/记忆消化
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn send_narrator(
+    handle: AppHandle,
+    app: State<'_, App>,
+    key: String,
+    role: String,
+    text: String,
+    model: Option<String>,
+    images: Vec<String>,
+    thinking: Option<bool>,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
+    let reply = app.direct_narrator(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| emit_agent_event(&on_event, event));
+    let Some(message) = reply.await? else { return Ok(()) };
+    on_event.send(StreamEvent::Done { message }).map_err(err)?;
+    Ok(())
+}
+
+/// 「画这一段」：由场外旁白读取截至指定消息的场景并直接发出画图确认卡片（锚定到该消息，不产生多余聊天消息）
+#[tauri::command]
+async fn draw_message(
+    handle: AppHandle,
+    app: State<'_, App>,
+    key: String,
+    role: String,
+    message_id: i64,
+    model: Option<String>,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
+    app.draw_message(&key, &role, message_id, model.as_deref(), &ask, &spawner, |event| emit_agent_event(&on_event, event)).await
+}
+
+#[derive(Serialize)]
+struct RefinedPrompt {
+    prompt: String,
+    prompt_zh: String,
+}
+
+/// 在画图确认卡片里按用户的补充要求，用模型进一步丰富英文提示词并同步中文说明
+#[tauri::command]
+async fn refine_image_prompt(
+    app: State<'_, App>,
+    role: String,
+    prompt: String,
+    prompt_zh: String,
+    instruction: String,
+    model: Option<String>,
+) -> Result<RefinedPrompt, String> {
+    let (prompt, prompt_zh) = app.refine_image_prompt(&role, &prompt, &prompt_zh, &instruction, model.as_deref()).await?;
+    Ok(RefinedPrompt { prompt, prompt_zh })
+}
+
 /// 用户主动重试一个失败/被拒的任务：支持改写任务说明、仅本次换用另一个已配置模型（不改 config.yaml）
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -704,6 +773,8 @@ async fn retry_task(
     thinking: Option<bool>,
     source_message_id: Option<i64>,
     source_step_index: Option<usize>,
+    narrator: Option<bool>,
+    anchor_message_id: Option<i64>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
@@ -717,13 +788,17 @@ async fn retry_task(
         thinking,
         source_message_id,
         source_step_index,
+        narrator.unwrap_or(false),
+        anchor_message_id,
         &ask,
         &spawner,
         |event| emit_agent_event(&on_event, event),
     );
     let Some((message, after)) = reply.await? else { return Ok(()) };
-    let handle = handle.clone();
-    tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
+    if let Some(after) = after {
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
+    }
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
     Ok(())
 }
@@ -746,7 +821,7 @@ async fn queue_image_task(
     source_step_index: Option<usize>,
     source_tool_index: Option<usize>,
 ) -> Result<(), String> {
-    let job = app.build_image_job(&role, &prompt, prompt_zh.as_deref().unwrap_or(""), size, resolution, with_me, use_attached)?;
+    let job = app.build_image_job(&role, &prompt, prompt_zh.as_deref().unwrap_or(""), size, resolution, with_me, use_attached, source_message_id)?;
     Spawner { handle, role, model }.spawn(job);
     if let (Some(mid), Some(idx)) = (source_message_id, source_step_index) {
         let _ = app.resolve_failed_step(mid, idx, "已跳过模型直接送画图");
@@ -845,6 +920,9 @@ pub fn run() {
             cancel_schedule,
             compact,
             send,
+            send_narrator,
+            draw_message,
+            refine_image_prompt,
             cancel,
             new_window,
             reset_role,

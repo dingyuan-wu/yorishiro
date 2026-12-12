@@ -21,10 +21,11 @@ const MAX_PASTED = 4;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 type PastedImg = { id: number; n: number; src: string };
 /** 对话流底部展示的失败决策卡片（按角色保留，直到重试、直画或忽略） */
-type FailedItem = FailedTask & { id: number; role: string; workerModel: string; sourceMessageId?: number; stepIndex: number; turnToken?: string };
+type FailedItem = FailedTask & { id: number; role: string; workerModel: string; sourceMessageId?: number; stepIndex: number; turnToken?: string; narrator?: boolean; anchorMessageId?: number };
 type ParsedFailedStep = FailedTask & { stepIndex: number; resolved?: string };
 /** 排着队、还没发出去的一句话。模型和思考开关按发出时的算 */
-type Queued = { key: number; role: string; text: string; images: string[]; model?: string; think?: boolean };
+type Queued = { key: number; role: string; text: string; images: string[]; model?: string; think?: boolean; narrator?: boolean };
+type ConfirmItem = { id: number; card: Card; role?: string; bg?: boolean; decision?: Decision; edit?: CardEdit; refineText?: string; refineModel?: string; refining?: boolean; refineErr?: string };
 const imageTag = (n: number) => `[图片 #${n}]`;
 const jobLabel = (j: { kind: string }) => (j.kind === "image" ? "后台画图" : "帮手");
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
@@ -100,10 +101,18 @@ export default function App() {
     setPasted(next.pasted);
     pasteNo.current = Math.max(0, ...next.pasted.map((p) => p.n));
     recall.current = undefined;
+    setMentionIdx(0);
+    setMentionDismissed(false);
     // 报错是上一个角色的，不带过来
     setError(undefined);
   }, [slug]);
   const [skills, setSkills] = useState<{ name: string; description: string }[]>([]);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  /** 正在执行「画这一段」的历史消息 id */
+  const [drawingMsgId, setDrawingMsgId] = useState<number>();
+  /** 当前正在流式回复的是否为 `@旁白` 通道（角色无感） */
+  const [replyNarrator, setReplyNarrator] = useState(false);
   /** 发出了、还没轮到的话，按发出的先后。一次只跑一轮（后端也排队），跑完一轮取下一条 */
   const [queue, setQueue] = useState<Queued[]>([]);
   /** 给读屏的：她刚说完的那一句 */
@@ -128,7 +137,7 @@ export default function App() {
   /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  const [confirms, setConfirms] = useState<{ id: number; card: Card; role?: string; bg?: boolean; decision?: Decision; edit?: CardEdit }[]>([]);
+  const [confirms, setConfirms] = useState<ConfirmItem[]>([]);
   /** 办事模型 0 工具拒答/未执行的失败任务卡片（按角色常驻对话流底部，等待用户决策或重试） */
   const [failedTasks, setFailedTasks] = useState<FailedItem[]>([]);
   const failedId = useRef(0);
@@ -353,18 +362,38 @@ export default function App() {
     stick.current = true;
   }, [slug]);
 
-  // 后台任务：开始/等确认时挂一条进度，结束/取消时去掉；后台确认卡片独立于本轮回复保留；做完后她主动说的话接到对话后面
+  // 后台任务：进行中挂进度条；画图完成/失败后原地回挂原消息并留一条可关闭的轻量提醒，不再插入新聊天；帮手任务做完仍由她转述
   useEffect(() => {
     let active = true;
+    const patchMessage = (role: string, messageId: number) => {
+      api.history(role).then((hist) => {
+        if (!active || slugRef.current !== role) return;
+        const updated = hist.find((x) => x.id === messageId);
+        if (!updated) return;
+        setMessages((cur) => cur.map((m) => (m.id === messageId ? updated : m)));
+      }).catch(() => {});
+    };
     const offJob = api.onBackground((job) => {
       if (!active) return;
       const on = job.state === "waiting" || job.state === "running";
+      const keepDone = job.kind === "image" && (job.state === "done" || job.state === "failed");
       setJobs((l) => {
         const prev = l.find((j) => j.id === job.id);
         const since = prev && prev.state === "running" && job.state === "running" ? prev.since : Date.now();
-        return [...l.filter((j) => j.id !== job.id), ...(on ? [{ ...job, since }] : [])];
+        return [...l.filter((j) => j.id !== job.id), ...(on || keepDone ? [{ ...job, since }] : [])];
       });
-      // 做完了提醒一声：结果随后会由她说出来；失败了也要让人知道；主动取消不打扰
+      if (job.kind === "image" && !on) {
+        setLibVersion((v) => v + 1);
+        if (job.role === slugRef.current) {
+          if (job.message_id) patchMessage(job.role, job.message_id);
+        } else if (job.state !== "cancelled") {
+          setUnread((u) => (u.includes(job.role) ? u : [...u, job.role]));
+          const name = rolesRef.current.find((r) => r.slug === job.role)?.name ?? job.role;
+          flash(`${name}的图${job.state === "done" ? "画好了" : "没画成"}：${job.title}`);
+        }
+        return;
+      }
+      // 帮手任务做完了提醒一声：结果随后会由她说出来；失败了也要让人知道；主动取消不打扰
       if (!on && job.state !== "cancelled") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
     });
     const offConfirm = api.onConfirm(({ id, role, card }) => {
@@ -518,6 +547,30 @@ export default function App() {
 
   // 输入以 / 开头、还没打空格时，列出名字对得上的技能
   const skillHints = /^\/[a-z0-9-]*$/.test(draft) ? skills.filter((s) => s.name.startsWith(draft.slice(1))) : [];
+  // 输入以 @ 开头、还没打空格时，弹出快捷选择菜单（@旁白 置顶，其次当前角色）
+  const mentionHints = useMemo(() => {
+    if (mentionDismissed || !/^@[^\s]*$/.test(draft)) return [];
+    const q = draft.slice(1).toLowerCase();
+    const list: { handle: string; aliases: string[]; desc: string; narrator?: boolean }[] = [
+      { handle: "旁白", aliases: ["旁白", "pb", "pangbai", "narrator", "dm", "导演"], desc: "直接指挥场外旁白（角色无感：画图、描写、查资料）", narrator: true },
+    ];
+    if (current) {
+      list.push({
+        handle: current.name,
+        aliases: [current.name.toLowerCase(), current.slug.toLowerCase()],
+        desc: `点名由${current.name}来做（角色感知）`,
+      });
+    }
+    return list.filter((x) => !q || x.handle.toLowerCase().includes(q) || x.aliases.some((a) => a.includes(q)));
+  }, [draft, mentionDismissed, current]);
+  const activeMention = mentionHints.length ? Math.min(mentionIdx, mentionHints.length - 1) : 0;
+  const isNarratorDraft = /^@旁白(?:\s|$)/.test(draft);
+  const pickMention = (handle: string) => {
+    setDraft(`@${handle} `);
+    setMentionIdx(0);
+    setMentionDismissed(false);
+    input.current?.focus();
+  };
 
   /** 粘贴板里有图片就收下，等着随下一句发出去。文字照常粘贴 */
   function onPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
@@ -575,18 +628,37 @@ export default function App() {
       flash("图片还在读，稍等一下再发");
       return;
     }
-    const text = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
+    const rawText = kept.reduce((t, p) => t.replace(imageTag(p.n), ""), draft).trim();
     const images = kept.map((p) => p.src);
-    if ((!text && !images.length) || !slug) return;
+    if ((!rawText && !images.length) || !slug) return;
+    let narrator = false;
+    let text = rawText;
+    if (/^@旁白(?:\s+|$)/.test(rawText)) {
+      narrator = true;
+      text = rawText.replace(/^@旁白\s*/, "").trim();
+      if (!text && !images.length) {
+        flash("请在 @旁白 后面写上想让旁白做的事");
+        return;
+      }
+    } else if (current) {
+      const escaped = current.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`^@${escaped}(?:\\s+|$)`);
+      if (re.test(rawText)) {
+        text = rawText.replace(re, "").trim();
+        if (!text && !images.length) return;
+      }
+    }
     stick.current = true;
     setDraft("");
     setPasted([]);
     pasteNo.current = 0;
+    setMentionIdx(0);
+    setMentionDismissed(false);
     setSuggestion(undefined);
     recall.current = undefined;
     setError(undefined);
     // 模型和思考开关按发出时的算
-    setQueue((q) => [...q, { key: Date.now() + Math.random(), role: slug, text, images, model, think: canThink ? think : undefined }]);
+    setQueue((q) => [...q, { key: Date.now() + Math.random(), role: slug, text, images, model, think: canThink ? think : undefined, narrator }]);
   }
 
   // 空闲了就取队首的那条去跑。取出和标成忙在同一次渲染里，不会取两次
@@ -607,7 +679,7 @@ export default function App() {
     (
       role: string,
       task: FailedTask,
-      opts: { preferredModel?: string; sourceMessageId?: number; stepIndex?: number; turnToken?: string } = {},
+      opts: { preferredModel?: string; sourceMessageId?: number; stepIndex?: number; turnToken?: string; narrator?: boolean; anchorMessageId?: number } = {},
     ) => {
       const chosen = opts.preferredModel || modelRef.current || modelsRef.current[0]?.name || "";
       const stepIndex = opts.stepIndex ?? task.step_index ?? 0;
@@ -615,43 +687,69 @@ export default function App() {
         if (
           opts.sourceMessageId !== undefined
             ? l.some((x) => x.sourceMessageId === opts.sourceMessageId && x.stepIndex === stepIndex)
-            : l.some((x) => x.role === role && x.task === task.task && x.who === task.who && x.turnToken === opts.turnToken)
+            : l.some((x) => x.role === role && x.task === task.task && x.who === task.who && x.turnToken === opts.turnToken && x.anchorMessageId === opts.anchorMessageId)
         ) {
           return l;
         }
-        return [...l, { ...task, id: ++failedId.current, role, workerModel: chosen, sourceMessageId: opts.sourceMessageId, stepIndex, turnToken: opts.turnToken }];
+        return [
+          ...l,
+          {
+            ...task,
+            id: ++failedId.current,
+            role,
+            workerModel: chosen,
+            sourceMessageId: opts.sourceMessageId,
+            stepIndex,
+            turnToken: opts.turnToken,
+            narrator: opts.narrator,
+            anchorMessageId: opts.anchorMessageId,
+          },
+        ];
       });
     },
     [],
   );
 
   /** 处理一轮回复或重试过程中的流式事件 */
-  function makeStreamHandler(target: string, name: string, usedModel: string | undefined, turnToken: string, onTalking: () => void) {
+  function makeStreamHandler(
+    target: string,
+    name: string,
+    usedModel: string | undefined,
+    turnToken: string,
+    onTalking: () => void,
+    opts: { narrator?: boolean; anchorMessageId?: number } = {},
+  ) {
     const here = () => slugRef.current === target;
     return (ev: StreamEvent) => {
       if (ev.type === "delta") {
         onTalking();
-        if (here()) setMood("talk");
+        if (here() && !opts.narrator) setMood("talk");
         setStreaming((s) => (s ?? "") + ev.text);
       } else if (ev.type === "thinking") {
         setLiveThinking((t) => t + ev.text);
       } else if (ev.type === "tool") {
         setActivity(ev.status === "start" ? ev.name : undefined);
-        if (ev.args && here()) {
+        if (ev.args && here() && !opts.narrator) {
           try {
             setPlan(String(JSON.parse(ev.args).steps ?? "").split("\n").map((l) => l.trim().replace(/^- /, "")).filter((l) => /^\[[ xX]\]/.test(l)));
           } catch {
             // 参数不是合法的 JSON 时后端已经报错给模型了，这里不用管
           }
         }
-        if (ev.status === "start" && here()) setMood("think");
+        if (ev.status === "start" && here() && !opts.narrator) setMood("think");
       } else if (ev.type === "image") {
         setLiveImages((l) => [...l, ev.b64]);
       } else if (ev.type === "confirm") {
-        setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
+        setConfirms((l) => [...l, { id: ev.id, card: ev.card, role: target }]);
         if (!here()) flash(`${name}在等你确认，切回去看看`);
       } else if (ev.type === "task_failed") {
-        pushFailedTask(target, ev.task, { preferredModel: usedModel, stepIndex: ev.task.step_index ?? 0, turnToken });
+        pushFailedTask(target, ev.task, {
+          preferredModel: usedModel,
+          stepIndex: ev.task.step_index ?? 0,
+          turnToken,
+          narrator: opts.narrator,
+          anchorMessageId: opts.anchorMessageId,
+        });
         if (!here()) flash(`${name}有任务没执行成功，切回去处理`);
       } else {
         // 本轮结束拿到真实 message.id 后，回填到本轮产生的失败卡片上，之后重试/直画/忽略才能同步改写该条历史状态
@@ -660,10 +758,10 @@ export default function App() {
         if (here()) {
           ++historySeq.current;
           setMessages((m) => [...m, ev.message]);
-          setSaid(`${name}：${ev.message.content}`);
+          setSaid(`${opts.narrator ? "旁白" : name}：${ev.message.content}`);
         } else {
           setUnread((u) => (u.includes(target) ? u : [...u, target]));
-          flash(`${name}回复了`);
+          flash(`${opts.narrator ? "旁白" : name}回复了`);
         }
       }
     };
@@ -681,33 +779,51 @@ export default function App() {
     }
   }, []);
 
-  async function run({ key, role: target, text, images, model: turnModel, think: turnThink }: Queued) {
+  async function run({ key, role: target, text, images, model: turnModel, think: turnThink, narrator }: Queued) {
     // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
     const here = () => slugRef.current === target;
     const name = rolesRef.current.find((r) => r.slug === target)?.name ?? target;
     setReplying(target);
+    setReplyNarrator(!!narrator);
     turnKey.current = String(key);
     setStreaming("");
     setLiveThinking("");
     if (here()) {
       ++historySeq.current;
-      setMood("think");
+      if (!narrator) setMood("think");
       setMessages((m) => [
         ...m,
-        { id: -Date.now(), sender: "user", content: text, in_context: true, created_at: Date.now() / 1000, tools: [], images, thinking: "", model: "", steps: "" },
+        {
+          id: -Date.now(),
+          sender: "user",
+          content: text,
+          in_context: !narrator,
+          channel: narrator ? "narrator" : "role",
+          created_at: Date.now() / 1000,
+          tools: [],
+          images,
+          thinking: "",
+          model: "",
+          steps: "",
+        },
       ]);
     }
     let talking = false;
     let failed = false;
     try {
-      await api.send(String(key), target, text, turnModel, images, turnThink, makeStreamHandler(target, name, turnModel, String(key), () => { talking = true; }));
-      // 一个字都没收到就被停止时，直接回到平静
-      if (here()) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
+      const handler = makeStreamHandler(target, name, turnModel, String(key), () => { talking = true; }, { narrator });
+      if (narrator) {
+        await api.sendNarrator(String(key), target, text, turnModel, images, turnThink, handler);
+      } else {
+        await api.send(String(key), target, text, turnModel, images, turnThink, handler);
+      }
+      // 一个字都没收到就被停止时，直接回到平静；旁白通道不动角色立绘情绪
+      if (here() && !narrator) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
     } catch (e) {
       failed = true;
       if (here()) setError(String(e));
-      else flash(`${name}没回复成：${e}`);
-      setMood("idle");
+      else flash(`${narrator ? "旁白" : name}没回复成：${e}`);
+      if (!narrator) setMood("idle");
     } finally {
       // 等库里的历史同步完再释放 busy，避免队列下一轮的乐观消息被旧 history 快照冲掉
       if (here()) {
@@ -724,12 +840,14 @@ export default function App() {
         const restored = images.map((src, idx) => ({ id: ++pasteId.current, n: idx + 1, src }));
         pasteNo.current = restored.length;
         const prefix = restored.map((p) => imageTag(p.n)).join("");
+        const body = prefix ? (text ? `${prefix} ${text}` : prefix) : text;
         setPasted(restored);
-        setDraft(prefix ? (text ? `${prefix} ${text}` : prefix) : text);
+        setDraft(narrator ? `@旁白 ${body}` : body);
       }
       turnKey.current = undefined;
       setStreaming(null);
       setReplying(undefined);
+      setReplyNarrator(false);
       setActivity(undefined);
       setLiveImages([]);
       setLiveThinking("");
@@ -751,10 +869,11 @@ export default function App() {
     setError(undefined);
     stick.current = true;
     setReplying(target);
+    setReplyNarrator(!!item.narrator);
     turnKey.current = key;
     setStreaming("");
     setLiveThinking("");
-    if (here()) setMood("think");
+    if (here() && !item.narrator) setMood("think");
     let talking = false;
     try {
       const payload: FailedTask = { task: item.task.trim(), who: item.who, reason: item.reason, her: item.her, private: item.private, refs: item.refs };
@@ -765,16 +884,16 @@ export default function App() {
         chosenWorker,
         model,
         canThink ? think : undefined,
-        makeStreamHandler(target, name, chosenWorker, key, () => { talking = true; }),
-        { messageId: item.sourceMessageId, stepIndex: item.stepIndex },
+        makeStreamHandler(target, name, chosenWorker, key, () => { talking = true; }, { narrator: item.narrator, anchorMessageId: item.anchorMessageId }),
+        { messageId: item.sourceMessageId, stepIndex: item.stepIndex, narrator: item.narrator, anchorMessageId: item.anchorMessageId },
       );
-      if (here()) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
+      if (here() && !item.narrator) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
     } catch (e) {
       // 传输/配置报错时把卡片还给用户，保留编辑过的任务说明
       setFailedTasks((l) => [...l, item]);
       if (here()) setError(String(e));
       else flash(`${name}重试失败：${e}`);
-      setMood("idle");
+      if (!item.narrator) setMood("idle");
     } finally {
       if (here()) {
         const seq = ++historySeq.current;
@@ -788,6 +907,7 @@ export default function App() {
       turnKey.current = undefined;
       setStreaming(null);
       setReplying(undefined);
+      setReplyNarrator(false);
       setActivity(undefined);
       setLiveImages([]);
       setLiveThinking("");
@@ -804,13 +924,73 @@ export default function App() {
       await api.queueImageTask(item.role, item.task.trim(), {
         withMe: item.her,
         model,
-        sourceMessageId: item.sourceMessageId,
-        sourceStepIndex: item.stepIndex,
+        sourceMessageId: item.anchorMessageId ?? item.sourceMessageId,
+        sourceStepIndex: item.sourceMessageId !== undefined ? item.stepIndex : undefined,
       });
       setFailedTasks((l) => l.filter((x) => x.id !== item.id));
       if (item.sourceMessageId !== undefined) await refreshHistory(item.role);
     } catch (e) {
       flash(String(e));
+    }
+  }
+
+  /** 「画这一段」：由旁白读取截至该条消息的场景并直接发出锚定到该消息的画图确认卡片（角色无感、不新增聊天消息） */
+  const drawMessageScene = useCallback(async (messageId: number) => {
+    const target = slugRef.current;
+    if (!target || busyRef.current) return;
+    const key = `draw-${Date.now()}-${Math.random()}`;
+    const usedModel = modelRef.current;
+    setDrawingMsgId(messageId);
+    try {
+      await api.drawMessage(key, target, messageId, usedModel, (ev) => {
+        if (ev.type === "task_failed") {
+          stick.current = true;
+          pushFailedTask(target, ev.task, {
+            preferredModel: usedModel,
+            stepIndex: ev.task.step_index ?? 0,
+            turnToken: key,
+            narrator: true,
+            anchorMessageId: messageId,
+          });
+        }
+      });
+    } catch (e) {
+      flash(String(e));
+    } finally {
+      setDrawingMsgId((cur) => (cur === messageId ? undefined : cur));
+    }
+  }, [flash, pushFailedTask]);
+
+  /** 在画图确认卡片内按用户补充要求，让模型进一步完善英文提示词并同步中文说明 */
+  async function refineCard(id: number) {
+    const item = confirms.find((c) => c.id === id);
+    if (!item || item.refining || item.decision) return;
+    const instruction = (item.refineText ?? "").trim();
+    if (!instruction) return;
+    const targetRole = item.role ?? slugRef.current;
+    if (!targetRole) return;
+    const currentPrompt = item.edit?.prompt ?? item.card.lines[0]?.[1] ?? "";
+    const zhLine = item.card.lines.find(([k]) => k === "中文")?.[1] ?? "";
+    const currentZh = item.edit?.prompt_zh ?? zhLine;
+    const chosenModel = item.refineModel ?? modelRef.current;
+    setConfirms((l) => l.map((c) => (c.id === id ? { ...c, refining: true, refineErr: undefined } : c)));
+    try {
+      const res = await api.refineImagePrompt(targetRole, currentPrompt, currentZh, instruction, chosenModel);
+      setConfirms((l) =>
+        l.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                refining: false,
+                refineText: "",
+                refineErr: undefined,
+                edit: { ...c.edit, prompt: res.prompt, prompt_zh: res.prompt_zh || undefined },
+              }
+            : c,
+        ),
+      );
+    } catch (e) {
+      setConfirms((l) => l.map((c) => (c.id === id ? { ...c, refining: false, refineErr: String(e) } : c)));
     }
   }
 
@@ -825,11 +1005,11 @@ export default function App() {
   }
 
   /** 对历史消息里被拒/未执行的步骤打开决策卡片 */
-  const openFailedFromHistory = useCallback((messageId: number, fs: ParsedFailedStep) => {
+  const openFailedFromHistory = useCallback((messageId: number, fs: ParsedFailedStep, narrator?: boolean) => {
     const role = slugRef.current;
     if (!role) return;
     stick.current = true;
-    pushFailedTask(role, fs, { sourceMessageId: messageId, stepIndex: fs.stepIndex });
+    pushFailedTask(role, fs, { sourceMessageId: messageId, stepIndex: fs.stepIndex, narrator });
   }, [pushFailedTask]);
 
   /** 对历史消息里失败的 generate_image 记录一键重新发起画图确认，并更新该条历史状态 */
@@ -880,12 +1060,12 @@ export default function App() {
     api.resolveConfirm(id, decision, edit).catch((e) => flash(String(e)));
   }
 
-  /** 「不像她」：这条回复保留，但不再发给模型；再点一次撤销 */
+  /** 「不像她」/「同步进剧情」：切换消息是否进入角色上下文 */
   const toggleContext = useCallback(async (m: Message) => {
     try {
       await api.setInContext(m.id, !m.in_context);
       setMessages((all) => all.map((x) => (x.id === m.id ? { ...x, in_context: !m.in_context } : x)));
-      if (m.in_context) setMood("poke", 1900);
+      if (m.channel !== "narrator" && m.in_context) setMood("poke", 1900);
     } catch (e) {
       flash(String(e));
     }
@@ -898,9 +1078,11 @@ export default function App() {
     setPlan([]);
     setSuggestion(undefined);
     setFailedTasks((l) => l.filter((x) => x.role !== slugRef.current));
+    setJobs((l) => l.filter((j) => j.role !== slugRef.current || j.state === "waiting" || j.state === "running"));
     setLibVersion((v) => v + 1);
   }, []);
   const handleJump = useCallback((id: number) => {
+    stick.current = false;
     const el = document.getElementById(`m${id}`);
     el?.scrollIntoView({ block: "center", behavior: "smooth" });
     el?.classList.remove("found");
@@ -908,17 +1090,32 @@ export default function App() {
     el?.classList.add("found");
   }, []);
 
-  // 以前发过的话，最近的在前，连着重复的只留一条
+  // 以前发过的话，最近的在前，连着重复的只留一条；旁白指令自动带 @旁白 前缀
   const sent = useMemo(
-    () => messages.filter((m) => m.sender === "user" && m.content).map((m) => m.content).reverse().filter((c, i, all) => c !== all[i - 1]),
+    () =>
+      messages
+        .filter((m) => m.sender === "user" && m.content)
+        .map((m) => (m.channel === "narrator" ? `@旁白 ${m.content}` : m.content))
+        .reverse()
+        .filter((c, i, all) => c !== all[i - 1]),
     [messages],
   );
   const lastReply = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].sender === "assistant") return messages[i].id;
+      if (messages[i].sender === "assistant" && messages[i].channel !== "narrator") return messages[i].id;
     }
     return undefined;
   }, [messages]);
+  // 锚定到具体历史消息的进行中后台画图（如「画这一段」或「跳过模型直画」）
+  const pendingDrawByMsg = useMemo(() => {
+    const map = new Map<number, "waiting" | "running">();
+    for (const j of jobs) {
+      if (j.role === slug && j.kind === "image" && j.message_id != null && (j.state === "waiting" || j.state === "running")) {
+        map.set(j.message_id, j.state);
+      }
+    }
+    return map;
+  }, [jobs, slug]);
   // 猜的下一句只在它接着的那条回复还是最新一条、而且没在生成时才显示
   const hint = !busy && suggestion && suggestion.after === lastReply ? suggestion.text : "";
   const title = (slug ?? "").toUpperCase();
@@ -943,8 +1140,8 @@ export default function App() {
           <ul>
             {roles.map((r) => {
               const on = r.slug === slug;
-              // 当前角色用界面上的消息，比后端的预览新
-              const last = on && messages.length ? messages[messages.length - 1] : previews[r.slug];
+              // 当前角色用界面上的非旁白消息，比后端的预览新
+              const last = on && messages.length ? ([...messages].reverse().find((m) => m.channel !== "narrator") ?? previews[r.slug]) : previews[r.slug];
               const text = busy && r.slug === replying ? "正在输入…" : queue.some((q) => q.role === r.slug) ? "排队中…" : last ? (last.content.replace(/旁白\s*[:：]\s*/g, "").replace(/\s+/g, " ").trim() || "[图片]") : r.description;
               return (
                 <li key={r.slug}>
@@ -1106,23 +1303,39 @@ export default function App() {
                 isLast={m.id === lastReply}
                 roleName={current?.name ?? "她"}
                 busy={busy}
+                drawing={drawingMsgId === m.id}
+                drawDisabled={busy || drawingMsgId !== undefined}
+                pendingDraw={pendingDrawByMsg.get(m.id)}
                 foldImages={prefs.foldImages}
                 onZoom={setZoom}
                 onToggleContext={toggleContext}
                 onOpenFailed={openFailedFromHistory}
                 onRetryImage={retryFailedImage}
+                onDrawMessage={drawMessageScene}
               />
             ))}
             {live && liveThinking && <Thought text={liveThinking} live />}
-            {live && streaming && <Reply text={streaming} />}
+            {live && streaming && (
+              replyNarrator ? (
+                <div className="turn narr-turn">
+                  <div className="narr-tag"><i aria-hidden="true" />旁白 · {current?.name ?? "角色"}无感</div>
+                  <Reply text={streaming} />
+                </div>
+              ) : (
+                <Reply text={streaming} />
+              )
+            )}
             {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行；只受本轮阻塞卡片影响 */}
             {live && !activity && !confirms.some((c) => !c.decision && !c.bg) && (
-              <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
+              <div className={replyNarrator ? "msg her typing narr-typing" : "msg her typing"} role="status" aria-label={replyNarrator ? "旁白正在处理" : `${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
             )}
             {live && liveImages.map((b64, i) => <Fold key={i} on={prefs.foldImages}><span className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span></Fold>)}
             {queue.filter((q) => q.role === slug).map((q) => (
               <div className="queued" key={q.key}>
-                <div className="msg me">{q.text}{q.images.length > 0 && `${q.text ? " " : ""}[图片×${q.images.length}]`}</div>
+                <div className={q.narrator ? "msg me to-narr" : "msg me"}>
+                  {q.narrator && <span className="to-tag">@旁白</span>}
+                  {q.text}{q.images.length > 0 && `${q.text ? " " : ""}[图片×${q.images.length}]`}
+                </div>
                 <small>
                   {busy && replying !== slug ? `排队中，等${roles.find((r) => r.slug === replying)?.name ?? "别人"}说完` : "排队中"}
                   <button type="button" onClick={() => setQueue((l) => l.filter((x) => x.key !== q.key))}>撤回</button>
@@ -1142,27 +1355,77 @@ export default function App() {
             )}
             {live && activity && !confirms.some((c) => !c.decision && !c.bg) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {/* 答过的卡片收起来；后台画图卡片按角色固定留在对话流底部，未点前继续发消息也一直可见 */}
-            {confirms.filter((c) => !c.decision && (c.bg ? c.role === slug : live)).map(({ id, card, decision, edit }) => (
+            {confirms.filter((c) => !c.decision && (c.bg ? c.role === slug : live)).map(({ id, card, decision, edit, refineText, refineModel, refining, refineErr }) => {
+              const hasZhLine = card.lines.some(([k]) => k === "中文");
+              return (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
                 <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
                 <strong>{card.title}</strong>
                 {card.lines.map(([label, value], n) =>
                   card.editable && n === 0 ? (
-                    <label key={label} className="card-edit">
-                      <b>{label}</b>
-                      <textarea
-                        rows={5}
-                        spellCheck={false}
-                        value={edit?.prompt ?? value}
-                        onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: { ...c.edit, prompt: e.target.value } } : c)))}
-                      />
-                    </label>
+                    <Fragment key={label}>
+                      <label className="card-edit">
+                        <b>{label}</b>
+                        <textarea
+                          rows={5}
+                          spellCheck={false}
+                          disabled={!!decision || !!refining}
+                          value={edit?.prompt ?? value}
+                          onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, edit: { ...c.edit, prompt: e.target.value, prompt_zh: undefined } } : c)))}
+                        />
+                      </label>
+                      <div className="card-refine">
+                        <b>AI 补充</b>
+                        <div className="refine-col">
+                          <div className="refine-row">
+                            <input
+                              type="text"
+                              placeholder="想加什么细节、构图、光线或衣着？回车或点「补充」让模型完善"
+                              disabled={!!decision || !!refining}
+                              value={refineText ?? ""}
+                              onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, refineText: e.target.value, refineErr: undefined } : c)))}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                  e.preventDefault();
+                                  void refineCard(id);
+                                }
+                              }}
+                            />
+                            {models.length > 1 && (
+                              <select
+                                className="model-pick"
+                                aria-label="用于补充提示词的模型"
+                                disabled={!!decision || !!refining}
+                                value={refineModel ?? model ?? ""}
+                                onChange={(e) => setConfirms((l) => l.map((c) => (c.id === id ? { ...c, refineModel: e.target.value } : c)))}
+                              >
+                                {models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              className="refine-go"
+                              disabled={!!decision || !!refining || !(refineText ?? "").trim()}
+                              onClick={() => void refineCard(id)}
+                            >
+                              {refining ? "补充中…" : "补充"}
+                            </button>
+                          </div>
+                          {refineErr && <small className="refine-err">{refineErr}</small>}
+                        </div>
+                      </div>
+                      {!hasZhLine && edit?.prompt_zh && (
+                        <p><b>中文</b><span>{edit.prompt_zh}</span></p>
+                      )}
+                    </Fragment>
                   ) : (
                     <p key={label}>
                       <b>{label}</b>
                       <span>
-                        {value}
-                        {card.editable && label === "中文" && edit?.prompt !== undefined && edit.prompt !== card.lines[0][1] && <small className="card-note">英文改过了，这段中文只是原来的意思</small>}
+                        {card.editable && label === "中文" && edit?.prompt_zh ? edit.prompt_zh : value}
+                        {card.editable && label === "中文" && edit?.prompt !== undefined && edit.prompt !== card.lines[0][1] && !edit.prompt_zh && (
+                          <small className="card-note">英文改过了，这段中文只是原来的意思</small>
+                        )}
                       </span>
                     </p>
                   ),
@@ -1188,12 +1451,13 @@ export default function App() {
                 <div className="acts">
                   <button disabled={!!decision} onClick={() => decide(id, "deny")}>{decision === "deny" ? "已取消" : "取消"}</button>
                   {card.can_always && (
-                    <button disabled={!!decision} onClick={() => decide(id, "always")}>{decision === "always" ? "已确认，以后不再问" : "以后不再问"}</button>
+                    <button disabled={!!decision || !!refining} onClick={() => decide(id, "always")}>{decision === "always" ? "已确认，以后不再问" : "以后不再问"}</button>
                   )}
-                  <button data-confirm="" disabled={!!decision} onClick={() => decide(id, "approve")}>{decision === "approve" ? "已确认" : "确认"}</button>
+                  <button data-confirm="" disabled={!!decision || !!refining} onClick={() => decide(id, "approve")}>{decision === "approve" ? "已确认" : "确认"}</button>
                 </div>
               </section>
-            ))}
+              );
+            })}
             {/* 办事模型 0 工具拒答/未执行的失败决策卡片：固定留在本角色对话流底部，支持改写任务、仅本次换模型重试或跳过模型直接画图 */}
             {failedTasks.filter((f) => f.role === slug).map((f) => {
               const imageTask = isImageTask(f);
@@ -1255,6 +1519,17 @@ export default function App() {
             </div>
           </div>
 
+          {mentionHints.length > 0 && (
+            <ul className="skill-hints mention-hints" role="listbox" aria-label="点名对象">
+              {mentionHints.map((m, idx) => (
+                <li key={m.handle} className={idx === activeMention ? "active" : undefined}>
+                  <button type="button" role="option" aria-selected={idx === activeMention} onMouseEnter={() => setMentionIdx(idx)} onClick={() => pickMention(m.handle)}>
+                    <b>@{m.handle}</b><span>{m.desc}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {skillHints.length > 0 && (
             <ul className="skill-hints" aria-label="技能">
               {skillHints.map((s) => (
@@ -1266,26 +1541,69 @@ export default function App() {
               ))}
             </ul>
           )}
-          {/* 这个角色后台正在做的事：固定在输入框上方，不随对话滚走。各角色各看各的 */}
+          {/* 这个角色后台正在做的事 & 刚画完的轻量提醒：固定在输入框上方，不打断对话。各角色各看各的 */}
           {jobs.some((j) => j.role === slug) && (
             <ul className="jobs" role="status" aria-label="后台任务">
               {jobs.filter((j) => j.role === slug).map((j) => (
                 <li key={j.id}>
-                  <details>
-                    <summary title="点开看全部参数">
+                  {j.state === "done" || j.state === "failed" ? (
+                    <div className={`job-done ${j.state}`}>
                       <i aria-hidden="true" />
-                      <b>{jobLabel(j)}{j.state === "waiting" ? "等你确认" : `正在${j.kind === "image" ? "画" : "办"}`}</b>
-                      <span>{j.title}</span>
-                      {j.state !== "waiting" && <Elapsed since={j.since} />}
-                    </summary>
-                    <pre>{j.detail}</pre>
-                  </details>
+                      <b>{j.state === "done" ? "画好了" : "没画成"}</b>
+                      <span title={j.error || j.title}>{j.state === "done" ? j.title : (j.error || j.title)}</span>
+                      {j.state === "done" && j.image && (
+                        <button type="button" onClick={() => setZoom(j.image!)}>看大图</button>
+                      )}
+                      {j.message_id != null && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleJump(j.message_id!);
+                            setJobs((l) => l.filter((x) => x.id !== j.id));
+                          }}
+                        >
+                          {j.state === "done" ? "跳到原对话" : "去重试"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="job-x"
+                        aria-label="关闭提醒"
+                        title="关闭提醒"
+                        onClick={() => setJobs((l) => l.filter((x) => x.id !== j.id))}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ) : (
+                    <details>
+                      <summary title="点开看全部参数">
+                        <i aria-hidden="true" />
+                        <b>{jobLabel(j)}{j.state === "waiting" ? "等你确认" : `正在${j.kind === "image" ? "画" : "办"}`}</b>
+                        <span>{j.title}</span>
+                        {j.state !== "waiting" && <Elapsed since={j.since} />}
+                      </summary>
+                      <pre>{j.detail}</pre>
+                    </details>
+                  )}
                 </li>
               ))}
             </ul>
           )}
-          <form id="composer" onSubmit={send}>
-            <label htmlFor="input">TO {title}</label>
+          <form id="composer" className={isNarratorDraft ? "narr-mode" : undefined} onSubmit={send}>
+            <button
+              type="button"
+              className={isNarratorDraft ? "to-pill narr" : "to-pill"}
+              title={isNarratorDraft ? `发给旁白（${current?.name ?? "角色"}无感），点击切回对${current?.name ?? "她"}说` : "点击一键切到 @旁白（角色无感），或在框内输入 @ 快速选择"}
+              onClick={() => {
+                setMentionIdx(0);
+                setMentionDismissed(false);
+                setDraft((d) => (/^@旁白(?:\s|$)/.test(d) ? d.replace(/^@旁白\s*/, "") : `@旁白 ${d.replace(/^@\S+\s*/, "")}`));
+                input.current?.focus();
+              }}
+            >
+              {isNarratorDraft ? "TO 旁白" : `TO ${title}`}
+            </button>
             <textarea
               id="input"
               ref={input}
@@ -1293,9 +1611,40 @@ export default function App() {
               autoComplete="off"
               rows={1}
               value={draft}
-              placeholder={hint ? `${hint}　　⇥ Tab` : current ? `对${current.name}说点什么` : ""}
+              placeholder={
+                isNarratorDraft
+                  ? "对旁白下指令（角色无感：画图、描写、查资料…）"
+                  : hint
+                    ? `${hint}　　⇥ Tab`
+                    : current
+                      ? `对${current.name}说点什么（输入 @ 可点名旁白）`
+                      : ""
+              }
               onPaste={onPaste}
               onKeyDown={(e) => {
+                // @ 快捷选择菜单开启时，↑↓ 选人、Tab/Enter 补全、Esc 收起
+                if (mentionHints.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIdx((i) => (i + 1) % mentionHints.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIdx((i) => (i - 1 + mentionHints.length) % mentionHints.length);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionDismissed(true);
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229)) {
+                    e.preventDefault();
+                    pickMention(mentionHints[activeMention].handle);
+                    return;
+                  }
+                }
                 // Tab 补全成第一个匹配的技能；框是空的、有猜到的下一句时，填进去
                 if (e.key === "Tab" && skillHints.length) {
                   e.preventDefault();
@@ -1329,10 +1678,13 @@ export default function App() {
                 }
               }}
               onChange={(e) => {
-                setDraft(e.target.value);
+                const next = e.target.value;
+                setDraft(next);
+                setMentionIdx(0);
+                setMentionDismissed(false);
                 // 刚打出 / 时取一次技能列表：技能是磁盘上的文件，随时可能增减
-                if (e.target.value === "/") api.listSkills().then(setSkills).catch(() => {});
-                if (busy) return;
+                if (next === "/") api.listSkills().then(setSkills).catch(() => {});
+                if (busy || /^@旁白(?:\s|$)/.test(next)) return;
                 setMood("listen");
                 later("typing", 1300, () => moodRef.current === "listen" && setMood("idle"));
               }}
@@ -1372,20 +1724,25 @@ export default function App() {
 
 /** 单条历史消息，memo 化避免输入草稿或流式输出时整列重渲染（含 KaTeX）。 */
 const MessageItem = memo(function MessageItem({
-  m, showDay, isLast, roleName, busy, foldImages, onZoom, onToggleContext, onOpenFailed, onRetryImage,
+  m, showDay, isLast, roleName, busy, drawing, drawDisabled, pendingDraw, foldImages, onZoom, onToggleContext, onOpenFailed, onRetryImage, onDrawMessage,
 }: {
   m: Message;
   showDay: boolean;
   isLast: boolean;
   roleName: string;
   busy: boolean;
+  drawing: boolean;
+  drawDisabled: boolean;
+  pendingDraw?: "waiting" | "running";
   foldImages?: boolean;
   onZoom: (path: string) => void;
   onToggleContext: (m: Message) => void;
-  onOpenFailed: (messageId: number, fs: ParsedFailedStep) => void;
+  onOpenFailed: (messageId: number, fs: ParsedFailedStep, narrator?: boolean) => void;
   onRetryImage: (messageId: number, toolIndex: number, t: ToolRecord) => void;
+  onDrawMessage: (messageId: number) => void;
 }) {
   const failedSteps = useMemo(() => (m.sender === "assistant" ? parseFailedSteps(m.steps) : []), [m.sender, m.steps]);
+  const isNarrator = m.channel === "narrator";
   return (
     <Fragment>
       {showDay && <div className="day">{day(m.created_at)}</div>}
@@ -1396,32 +1753,71 @@ const MessageItem = memo(function MessageItem({
               {m.images.map((p, idx) => <ToolImage key={`${m.id}-${idx}`} path={p} onZoom={onZoom} fold={foldImages} />)}
             </div>
           )}
-          {m.content && <div className="msg me">{m.content}</div>}
+          {m.content && (
+            <div className={isNarrator ? "msg me to-narr" : "msg me"}>
+              {isNarrator && <span className="to-tag">@旁白</span>}
+              {m.content}
+            </div>
+          )}
         </>
       ) : (
-        <div className={isLast ? "turn last" : "turn"} title={m.model ? `模型：${m.model}` : undefined}>
+        <div
+          className={[
+            "turn",
+            isLast ? "last" : "",
+            isNarrator ? "narr-turn" : "",
+            isNarrator && m.in_context ? "synced" : "",
+            drawing ? "drawing" : "",
+          ].filter(Boolean).join(" ")}
+          title={m.model ? `模型：${m.model}` : undefined}
+        >
+          {isNarrator && (
+            <div className="narr-tag">
+              <i aria-hidden="true" />
+              旁白 · {m.in_context ? `已同步给${roleName}` : `${roleName}无感`}
+            </div>
+          )}
           {m.thinking && <Thought text={m.thinking} />}
-          <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
+          <Reply text={m.content} id={`m${m.id}`} out={!isNarrator && !m.in_context} />
           {failedSteps.map((fs) =>
             fs.resolved ? (
               <div key={fs.stepIndex} className="fail-strip resolved" role="status">
                 <i aria-hidden="true" />
                 <span><b>{fs.resolved}</b>（原 {fs.who} 未执行）</span>
-                <button type="button" onClick={() => onOpenFailed(m.id, fs)}>再次重试</button>
+                <button type="button" onClick={() => onOpenFailed(m.id, fs, isNarrator)}>再次重试</button>
               </div>
             ) : (
               <div key={fs.stepIndex} className="fail-strip" role="status">
                 <i aria-hidden="true" />
                 <span><b>任务未执行</b>（{fs.who} · 0 次工具）：{fs.reason.length > 140 ? `${fs.reason.slice(0, 140)}…` : fs.reason}</span>
-                <button type="button" onClick={() => onOpenFailed(m.id, fs)}>查看并重试</button>
+                <button type="button" onClick={() => onOpenFailed(m.id, fs, isNarrator)}>查看并重试</button>
               </div>
             ),
           )}
           <Tools messageId={m.id} tools={m.tools} onZoom={onZoom} fold={foldImages} onRetryImage={onRetryImage} />
+          {pendingDraw && (
+            <div className="img-pending" role="status">
+              <i aria-hidden="true" />
+              <span>{pendingDraw === "waiting" ? "已发画图确认卡片，确认后图片会显示在这里" : "后台画图中，完成后会直接显示在这里…"}</span>
+            </div>
+          )}
           {m.steps && <Thought text={m.steps} label="编排过程" />}
-          <button className="unlike" disabled={busy} onClick={() => onToggleContext(m)}>
-            {m.in_context ? `这句不像${roleName}` : "已标记，不再发给模型 · 撤销"}
-          </button>
+          <div className="turn-acts">
+            {!isNarrator && (
+              <button type="button" className="unlike act-draw" disabled={drawDisabled} onClick={() => onDrawMessage(m.id)}>
+                {drawing ? "构思画面中…" : "画这一段"}
+              </button>
+            )}
+            <button type="button" className="unlike" disabled={busy} onClick={() => onToggleContext(m)}>
+              {isNarrator
+                ? m.in_context
+                  ? "已同步进剧情 · 撤销"
+                  : "同步进剧情"
+                : m.in_context
+                  ? `这句不像${roleName}`
+                  : "已标记，不再发给模型 · 撤销"}
+            </button>
+          </div>
         </div>
       )}
     </Fragment>
@@ -1507,9 +1903,23 @@ function Tools({
 }) {
   if (!tools.length) return null;
   const errors = tools.map((t, idx) => ({ t, idx })).filter(({ t }) => t.status === "error");
+  const pendingImages = tools.filter(
+    (t) =>
+      t.name === "generate_image" &&
+      !t.image &&
+      t.status === "ok" &&
+      !t.result.includes("[Finished later:") &&
+      (t.result.startsWith("Sent to the user for confirmation") || t.result.startsWith("Started in the background")),
+  );
   return (
     <>
       {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} onZoom={onZoom} fold={fold} />)}
+      {pendingImages.map((t, i) => (
+        <div key={`pending-${i}`} className="img-pending" role="status">
+          <i aria-hidden="true" />
+          <span>{t.result.startsWith("Sent to") ? "已发画图确认卡片，确认后图片会显示在这里" : "后台画图中，完成后会直接显示在这里…"}</span>
+        </div>
+      ))}
       {errors.map(({ t, idx }) => {
         const { body, resolved } = splitResolvedFooter(t.result);
         return resolved ? (

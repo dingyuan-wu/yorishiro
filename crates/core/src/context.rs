@@ -311,6 +311,7 @@ mod tests {
             thinking: String::new(),
             model: String::new(),
             steps: String::new(),
+            channel: "role".into(),
         }
     }
 

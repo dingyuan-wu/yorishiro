@@ -250,8 +250,8 @@ fn slow_tools_are_handed_to_the_background() {
     let spawned: Vec<Job> = spawner.0.lock().unwrap().drain(..).collect();
     assert_eq!(spawned.len(), 2);
     match &spawned[0] {
-        Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, orig_prompt } => {
-            assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str()), (cat, "黄昏时坐在木窗台上的黑猫", cat));
+        Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, orig_prompt, anchor_message_id } => {
+            assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str(), *anchor_message_id), (cat, "黄昏时坐在木窗台上的黑猫", cat, None));
             assert_eq!((size.as_deref(), resolution.as_deref(), refs.is_empty()), (Some("1024x1024"), None, true));
             let card = confirm.as_ref().expect("正常对话后台画图应附带确认卡片");
             assert!(card.editable && !card.can_always && card.lines[0].0 == "提示词" && card.lines[1] == ("中文".to_string(), "黄昏时坐在木窗台上的黑猫".to_string()));

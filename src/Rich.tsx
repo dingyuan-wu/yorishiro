@@ -47,36 +47,91 @@ function blocks(text: string) {
   return out.filter((b) => b.kind !== "blank");
 }
 
+export type ReplySegment = { kind: "narr" | "thought" | "her"; text: string };
+
+/** 整行都是内心想法（全角括号包住、以句末标点结尾） */
+const STANDALONE_THOUGHT_RE = /^（([^（）\n]*[。！？…])）$/;
+
+/** 跟在旁白后面的第三人称续写段（模型写多段旁白时偶发漏写「旁白：」）：以单数「她」开头、不含第一人称「我」及问号/引号/Markdown 标记 */
+function isNarrationContinuation(line: string): boolean {
+  const t = line.trim();
+  if (!t || !/^她(?!们)/.test(t)) return false;
+  if (t.includes("我") || t.includes("？") || t.includes("?")) return false;
+  if (/^[「『“"'（(#\-*•|>]/.test(t)) return false;
+  return true;
+}
+
+/** 旁白外层如果被模型整段套了括号，去掉外层括号（旁白靠左竖线区分，不再用括号） */
+function unwrapOuterParens(t: string): string {
+  const s = t.trim();
+  if ((s.startsWith("（") && s.endsWith("）")) || (s.startsWith("(") && s.endsWith(")"))) {
+    const inner = s.slice(1, -1).trim();
+    if (inner && !/[（）()]/.test(inner)) return inner;
+  }
+  return s;
+}
+
 /**
- * 以「旁白：」开头的一行是一段旁白，其余连着的行是她说的话；写在一行中间的「旁白：」也从那里切开。
- * 旁白只认这一行：模型写完旁白常常不空行就接着说话，跨行算旁白会把话吞进去。多段旁白就写多行「旁白：」
+ * 把角色回复拆成三类互不混淆的片段：
+ * - `narr`：以「旁白：」开头的动作/场景描写（以及紧随其后漏写前缀的第三人称「她…」续段）
+ * - `thought`：独立成行的内心想法 `（…。）`
+ * - `her`：她说出口的话（行内夹带的心声仍留在台词气泡里以斜体柔灰显示）
  */
-export function splitNarration(text: string) {
-  const out: { narr: boolean; text: string }[] = [];
-  const pushSpeech = (line: string) => {
+export function splitNarration(text: string): ReplySegment[] {
+  const out: ReplySegment[] = [];
+  const push = (kind: ReplySegment["kind"], line: string, sep = "\n") => {
     const last = out[out.length - 1];
-    if (last && !last.narr) last.text += "\n" + line;
-    else out.push({ narr: false, text: line });
+    if (last && last.kind === kind && kind !== "thought") {
+      last.text += sep + line;
+    } else {
+      out.push({ kind, text: line });
+    }
   };
   let inFence = false;
+  let pendingBlank = false;
   for (const raw of text.split("\n")) {
     const fences = raw.match(/```/g)?.length ?? 0;
     if (inFence || /^\s*```/.test(raw)) {
-      pushSpeech(raw);
+      push("her", raw, pendingBlank ? "\n\n" : "\n");
+      pendingBlank = false;
       if (fences % 2 === 1) inFence = !inFence;
       continue;
     }
+    if (!raw.trim()) {
+      pendingBlank = true;
+      continue;
+    }
     for (const line of raw.replace(/([^\n])[ \t]*(旁白\s*[:：])/g, "$1\n$2").split("\n")) {
-      const m = line.match(/^\s*旁白\s*[:：]\s*(.*)$/);
-      if (m) out.push({ narr: true, text: m[1] });
-      else pushSpeech(line);
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const m = trimmed.match(/^旁白\s*[:：]\s*(.*)$/);
+      if (m) {
+        const body = unwrapOuterParens(m[1]);
+        if (body) push("narr", body, "\n\n");
+        pendingBlank = false;
+        continue;
+      }
+      const tm = trimmed.match(STANDALONE_THOUGHT_RE);
+      if (tm) {
+        out.push({ kind: "thought", text: tm[1].trim() });
+        pendingBlank = false;
+        continue;
+      }
+      const last = out[out.length - 1];
+      if (last?.kind === "narr" && isNarrationContinuation(trimmed)) {
+        push("narr", trimmed, pendingBlank ? "\n\n" : "\n");
+        pendingBlank = false;
+        continue;
+      }
+      push("her", line, pendingBlank ? "\n\n" : "\n");
+      pendingBlank = false;
     }
     if (fences % 2 === 1) inFence = !inFence;
   }
   return out.filter((s) => s.text.trim());
 }
 
-/** 角色的一条回复：说的话一个气泡，每段旁白单独一个气泡、套上括号。`id` 挂在第一个气泡上，跳转定位用 */
+/** 角色的一条回复：对白用白底气泡、旁白用左竖线无框场景块、独立内心想法用虚线斜体心声胶囊。`id` 挂在第一段上，跳转定位用 */
 export const Reply = memo(function Reply({ text, id, out }: { text: string; id?: string; out?: boolean }) {
   const segs = splitNarration(text);
   const dim = out ? " out" : "";
@@ -84,10 +139,18 @@ export const Reply = memo(function Reply({ text, id, out }: { text: string; id?:
   return (
     <>
       {segs.map((s, k) => {
-        const t = s.text.trim();
-        return s.narr
-          ? <div key={k} id={k ? undefined : id} className={`msg narr${dim}`}>{/^[（(][\s\S]*[）)]$/.test(t) ? t : `（${t}）`}</div>
-          : <div key={k} id={k ? undefined : id} className={`msg her${dim}`}><Rich text={s.text} /></div>;
+        const keyId = k ? undefined : id;
+        if (s.kind === "narr") {
+          return (
+            <div key={k} id={keyId} className={`msg narr${dim}`}>
+              {s.text.split(/\n{2,}/).map((p, pi) => <p key={pi}>{p}</p>)}
+            </div>
+          );
+        }
+        if (s.kind === "thought") {
+          return <div key={k} id={keyId} className={`msg inner${dim}`}><span>{s.text}</span></div>;
+        }
+        return <div key={k} id={keyId} className={`msg her${dim}`}><Rich text={s.text} /></div>;
       })}
     </>
   );

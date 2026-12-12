@@ -56,6 +56,48 @@ If a tool returns an error, read it and try again with corrected arguments. Text
 const NOTHING_DONE: &str = "(Nothing was done through the app in this turn: no picture is being made, and nothing was saved, searched, scheduled, opened, sent, changed, cleared or deleted (the to-do list included). \
 Do not describe any of that as happening, started or in progress, in speech or in narration. If the user asked for something like that, tell them plainly that it has not been done.)";
 
+/// `@旁白` 通道的编排提示词：用户直接指挥场外旁白（角色无感），可以画图、查资料、读写文件、执行任何工具，也可以纯写旁白/回答
+const NARRATOR_DECIDE_PROMPT: &str = "\
+You are the off-stage narrator's orchestrator. The user is addressing the narrator directly (`@旁白`), outside the character's awareness. \
+Decide what, if anything, must be done with the app's tools for the user's latest narrator instruction, one step at a time.
+Tools the app has: {tools}
+If the user only wants off-stage prose, a scene/camera description, rewriting, or a plain answer from the story without calling any tool, output {\"task\": null}.
+Otherwise (asking for a picture/close-up/redraw of the scene, searching, saving, scheduling, reading/writing files, running commands, etc.), output one JSON object and nothing else: \
+{\"task\": \"...\", \"private\": true|false, \"her\": true|false, \"refs\": [message numbers]}.
+The task is read by a worker that does NOT see the conversation, so make it complete and self-contained in English.
+Pictures: when a picture includes the character, start the task by naming her clearly (using the character name given below), follow her appearance & memory drawing rules, and set her: true. \
+Put multiple pictures of the same subject into one single task.
+refs: list message numbers [#n] if the worker needs exact text from the conversation; otherwise [].
+private: true when the task contains private or personal details (stays on this Mac); false otherwise.";
+
+/// 「画这一段」专用编排提示词：直接根据指定消息 [#id] 的画面生成一条完整的画图任务
+const DRAW_SCENE_DECIDE_PROMPT: &str = "\
+You are the off-stage art director. The user clicked 'Draw this scene' on message [#{target_id}]. \
+Using the conversation up to [#{target_id}] for continuity (setting, clothing, pose, lighting, mood) and focusing specifically on the visual moment in [#{target_id}], \
+write ONE complete, self-contained English task to draw that scene using the generate_image tool.
+Tools the app has: {tools}
+Output ONLY one JSON object: {\"task\": \"...\", \"private\": true|false, \"her\": true|false, \"refs\": []}.
+When the picture includes the character, start the task by naming her clearly (using the character name given below), follow her appearance & memory drawing rules, and set her: true. \
+Set private: true whenever the scene contains personal or private details.";
+
+/// `@旁白` 通道的开口提示词：场外导演/旁白口吻，绝不冒充角色说话
+pub(crate) const NARRATOR_SPEAK_PROMPT: &str = "\
+Always reply in Chinese (中文). You are the off-stage narrator / director (`旁白`), NOT the character. The character cannot hear this exchange.
+- Never speak in the character's first-person voice (never call yourself \"我\" as the character, never role-play dialogue as her).
+- If the user asked for a tool action (drawing a picture, searching, saving a file, etc.), report concisely and factually what happened based on the app note below (for example: \"已发出画图确认卡片。\" or the factual result). Do not invent anything not executed.
+- If the user asked for scene description, camera focus, atmosphere, or narrative continuation, write clean third-person narration using lines beginning with \"旁白：\" (referring to the character as \"她\" and the user as \"你\").
+- If the user asked an out-of-character question or summary about the story, answer plainly and concisely.";
+
+/// 画图确认卡片里的「AI 补充提示词」提示词
+const REFINE_IMAGE_PROMPT: &str = "\
+You are an expert image-generation prompt writer. The user wants to refine or expand an existing English image prompt.
+Rules:
+- Keep the existing core subject, setting, and continuity unless the user asks to change them.
+- Incorporate the user's instruction vividly and concretely: camera framing, pose, expression, clothing/details, lighting, textures, atmosphere.
+- If the character appears in the picture, follow the character appearance notes and memory drawing rules below, and name the character first.
+- Write the revised English prompt in roughly {rec_min}–{rec_max} words (strictly between {min} and {max} words).
+- Output ONLY one valid JSON object and nothing else: {\"prompt\": \"<complete revised English prompt>\", \"prompt_zh\": \"<concise faithful Chinese translation>\"}.";
+
 /// 可以反复使用的取消信号。一轮里要等好几次（每次调模型、每次执行工具），
 /// 所以除了唤醒还要记住「已经取消了」，不然落在两次等待之间的取消会丢。
 #[derive(Default)]
@@ -330,6 +372,216 @@ pub async fn run_task(
     Ok(Outcome { calls: step_calls, steps: log(&steps), failed, ..reply })
 }
 
+/// `@旁白` 通道的一轮处理：旁白可读剧情和外貌规则，可以调用任意工具（画图、查资料、读写文件等）或直接写场外旁白/回答，
+/// 全程不进入角色人设、不影响角色上下文。
+#[allow(clippy::too_many_arguments)]
+pub async fn respond_narrator(
+    cfg: &Config,
+    role_name: &str,
+    looks: &str,
+    memory_idx: &str,
+    context_msgs: Vec<ChatMessage>,
+    tools: &[Value],
+    cancel: &Cancel,
+    mut exec: impl Exec,
+    mut on_event: impl FnMut(Event),
+) -> Result<Outcome> {
+    if tools.is_empty() {
+        let mut step_calls = vec![];
+        return run_inner(cfg, context_msgs, tools, cancel, &mut exec, &mut on_event, true, false, &mut step_calls).await;
+    }
+    let local = cfg.quick();
+    let remote = cfg.worker().or_else(|| cfg.background()).filter(|c| c.base_url != local.base_url);
+    let mut steps: Vec<Step> = vec![];
+    let mut calls = vec![];
+    let mut failed = vec![];
+    for _ in 0..MAX_ROUNDS {
+        let current_tools = exec.tools();
+        let step_tools = current_tools.as_deref().unwrap_or(tools);
+        let Some(order) = decide_with(NARRATOR_DECIDE_PROMPT, &local, role_name, looks, memory_idx, &context_msgs, step_tools, &steps, cancel).await else {
+            break;
+        };
+        if cancel.is_cancelled() {
+            return Ok(Outcome { calls, cancelled: true, steps: log(&steps), failed, ..Default::default() });
+        }
+        let chat = quoted(&context_msgs, &order.refs);
+        let brief = vec![
+            ChatMessage::new("system", WORKER_PROMPT),
+            ChatMessage::new("user", format!("Current local time: {}\n\nTask:\n{}{chat}", crate::context::now_local(), order.task)),
+        ];
+        let outside = remote.as_ref().filter(|_| !order.private && order.refs.is_empty());
+        let mut who = outside.map_or_else(|| format!("本机 {}", local.model), |c| format!("外面 {}", c.model));
+        let mut step_calls = vec![];
+        let mut work = run_inner(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
+        if outside.is_some() && step_calls.is_empty() && work.as_ref().map_or(true, |w| !w.cancelled) {
+            who.push_str(&format!("，没做成，改由本机 {}", local.model));
+            work = run_inner(&local, brief, tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
+        }
+        let work = work?;
+        if work.cancelled {
+            return Ok(Outcome { text: String::new(), calls: [calls, step_calls].concat(), cancelled: true, steps: log(&steps), failed, ..Default::default() });
+        }
+        let report = if work.text.trim().is_empty() {
+            step_calls.iter().map(|c| format!("{} → {}: {}", c.name, c.status, c.result.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n")
+        } else {
+            work.text.trim().to_string()
+        };
+        if step_calls.is_empty() {
+            let item = FailedTask {
+                task: order.task.clone(),
+                who: who.clone(),
+                reason: if report.is_empty() { "办事模型未调用任何工具，也未返回说明".into() } else { report.clone() },
+                her: order.her,
+                private: order.private,
+                refs: order.refs.clone(),
+                step_index: steps.len(),
+            };
+            on_event(Event::TaskFailed(&item));
+            failed.push(item);
+        }
+        steps.push(Step { task: order.task, report, who, refs: order.refs, calls: step_calls.len() });
+        calls.extend(step_calls);
+    }
+    let mut messages = context_msgs;
+    messages.push(ChatMessage::new("system", step_summary_note(&steps, calls.len())));
+    let mut speak_calls = vec![];
+    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    Ok(Outcome { calls, steps: log(&steps), failed, ..reply })
+}
+
+/// 「画这一段」专用：只跑一步编排 + 办事调 `generate_image`，不生成多余聊天文字。
+/// 拒答或 0 工具调用时发出 `Event::TaskFailed`，让用户通过失败决策卡片重试或跳过模型直接画图。
+#[allow(clippy::too_many_arguments)]
+pub async fn draw_scene(
+    cfg: &Config,
+    role_name: &str,
+    looks: &str,
+    memory_idx: &str,
+    scene_msgs: Vec<ChatMessage>,
+    target_message_id: i64,
+    tools: &[Value],
+    cancel: &Cancel,
+    mut exec: impl Exec,
+    mut on_event: impl FnMut(Event),
+) -> Result<Outcome> {
+    let local = cfg.quick();
+    let remote = cfg.worker().or_else(|| cfg.background()).filter(|c| c.base_url != local.base_url);
+    let prompt_tpl = DRAW_SCENE_DECIDE_PROMPT.replace("{target_id}", &target_message_id.to_string());
+    let Some(order) = decide_with(&prompt_tpl, &local, role_name, looks, memory_idx, &scene_msgs, tools, &[], cancel).await else {
+        if cancel.is_cancelled() {
+            return Ok(Outcome { cancelled: true, ..Default::default() });
+        }
+        let item = FailedTask {
+            task: scene_msgs
+                .iter()
+                .rev()
+                .find(|m| m.id == Some(target_message_id))
+                .map(|m| format!("Draw the scene described in this excerpt featuring {role_name}: {}", m.content.chars().take(600).collect::<String>()))
+                .unwrap_or_else(|| format!("Draw the scene featuring {role_name}.")),
+            who: format!("本机 {}", local.model),
+            reason: "编排模型未能生成画图任务（可能拒绝了该段内容或输出格式异常）".into(),
+            her: true,
+            private: true,
+            refs: vec![target_message_id],
+            step_index: 0,
+        };
+        on_event(Event::TaskFailed(&item));
+        return Ok(Outcome { failed: vec![item], ..Default::default() });
+    };
+    if cancel.is_cancelled() {
+        return Ok(Outcome { cancelled: true, ..Default::default() });
+    }
+    let chat = quoted(&scene_msgs, &order.refs);
+    let brief = vec![
+        ChatMessage::new("system", WORKER_PROMPT),
+        ChatMessage::new("user", format!("Current local time: {}\n\nTask:\n{}{chat}", crate::context::now_local(), order.task)),
+    ];
+    let outside = remote.as_ref().filter(|_| !order.private && order.refs.is_empty());
+    let mut who = outside.map_or_else(|| format!("本机 {}", local.model), |c| format!("外面 {}", c.model));
+    let mut step_calls = vec![];
+    let mut work = run_inner(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
+    if outside.is_some() && step_calls.is_empty() && work.as_ref().map_or(true, |w| !w.cancelled) {
+        who.push_str(&format!("，没做成，改由本机 {}", local.model));
+        work = run_inner(&local, brief, tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
+    }
+    let work = work?;
+    if work.cancelled {
+        return Ok(Outcome { calls: step_calls, cancelled: true, ..Default::default() });
+    }
+    let report = if work.text.trim().is_empty() {
+        step_calls.iter().map(|c| format!("{} → {}: {}", c.name, c.status, c.result.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n")
+    } else {
+        work.text.trim().to_string()
+    };
+    let mut failed = vec![];
+    if step_calls.is_empty() {
+        let item = FailedTask {
+            task: order.task.clone(),
+            who: who.clone(),
+            reason: if report.is_empty() { "办事模型未调用画图工具".into() } else { report.clone() },
+            her: order.her,
+            private: order.private,
+            refs: order.refs.clone(),
+            step_index: 0,
+        };
+        on_event(Event::TaskFailed(&item));
+        failed.push(item);
+    }
+    let steps = vec![Step { task: order.task, report, who, refs: order.refs, calls: step_calls.len() }];
+    Ok(Outcome { calls: step_calls, steps: log(&steps), failed, ..Default::default() })
+}
+
+/// 在画图确认卡片里按用户的补充/修改要求，用模型进一步丰富英文提示词并同步中文说明。
+#[allow(clippy::too_many_arguments)]
+pub async fn refine_image_prompt(
+    cfg: &Config,
+    role_name: &str,
+    looks: &str,
+    memory_idx: &str,
+    current_prompt: &str,
+    current_zh: &str,
+    instruction: &str,
+    words: crate::image::PromptWords,
+) -> std::result::Result<(String, String), String> {
+    let sys = REFINE_IMAGE_PROMPT
+        .replace("{rec_min}", &words.recommended.0.to_string())
+        .replace("{rec_max}", &words.recommended.1.to_string())
+        .replace("{min}", &words.min.to_string())
+        .replace("{max}", &words.max.to_string());
+    let mut user = String::new();
+    if !role_name.trim().is_empty() {
+        user.push_str(&format!("Character name: {}\n\n", role_name.trim()));
+    }
+    if !looks.trim().is_empty() {
+        user.push_str(&format!("Character appearance (apply when the character is in the picture):\n{}\n\n", looks.trim()));
+    }
+    if !memory_idx.trim().is_empty() {
+        user.push_str(&format!("Memory drawing rules:\n{}\n\n", memory_idx.trim()));
+    }
+    user.push_str(&format!("Current English prompt:\n{}\n\n", current_prompt.trim()));
+    if !current_zh.trim().is_empty() {
+        user.push_str(&format!("Current Chinese description:\n{}\n\n", current_zh.trim()));
+    }
+    user.push_str(&format!("User's requested edits / additions:\n{}\n\nReturn ONLY the JSON object.", instruction.trim()));
+    let chat = [ChatMessage::new("system", sys), ChatMessage::new("user", user)];
+    let answer = llm::stream(&cfg.quick(), &chat, &[], std::future::pending::<()>(), |_| {})
+        .await
+        .map_err(|e| e.to_string())?
+        .text;
+    let parsed = answer
+        .find('{')
+        .zip(answer.rfind('}'))
+        .filter(|(a, b)| a < b)
+        .and_then(|(a, b)| serde_json::from_str::<Value>(&answer[a..=b]).ok());
+    let Some(json) = parsed else {
+        let preview: String = answer.trim().chars().take(240).collect();
+        return Err(if preview.is_empty() { "模型没有返回可用的提示词".into() } else { format!("模型未返回改写结果：{preview}") });
+    };
+    let prompt = json["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| "模型返回的提示词为空".to_string())?;
+    let prompt_zh = json["prompt_zh"].as_str().map(str::trim).unwrap_or_default();
+    Ok((prompt.to_string(), prompt_zh.to_string()))
+}
+
 /// 编排过程写成给人看的一段（存到这条回复上，界面里可以展开）：派给谁、引用了哪几条、任务原文、报告。什么都没做是空串
 fn log(steps: &[Step]) -> String {
     steps
@@ -364,7 +616,7 @@ fn quoted(persona: &[ChatMessage], refs: &[i64]) -> String {
 }
 
 /// Markdown 里标题含 `name` 的那一节的正文（到下一个同级或更高的标题为止）。没有就是空串
-fn section(text: &str, name: &str) -> String {
+pub(crate) fn section(text: &str, name: &str) -> String {
     let mut lines = text.lines().skip_while(|l| !(l.starts_with('#') && l.contains(name)));
     let Some(head) = lines.next() else { return String::new() };
     let level = head.chars().take_while(|c| *c == '#').count();
@@ -431,6 +683,23 @@ const MAX_ROUNDS: usize = 3;
 /// 编排者（本机模型，不进入角色）读最近的对话和这一轮已经做过的几步，决定下一步做什么、在哪儿做。
 /// 不用再做、模型出错或者答得看不懂，都当作不用做（她开口时会被告知实际做了什么，不会假装做了）
 async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &[Value], steps: &[Step], cancel: &Cancel) -> Option<Order> {
+    let looks = persona.first().map(|p| section(&p.content, "Pictures")).unwrap_or_default();
+    let mem = memory_index(persona);
+    decide_with(DECIDE_PROMPT, cfg, role_name, &looks, &mem, persona, tools, steps, cancel).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_with(
+    prompt_tpl: &str,
+    cfg: &Config,
+    role_name: &str,
+    looks: &str,
+    memory_idx: &str,
+    persona: &[ChatMessage],
+    tools: &[Value],
+    steps: &[Step],
+    cancel: &Cancel,
+) -> Option<Order> {
     const RECENT: usize = 12;
     const MAX_CHARS: usize = 1500;
     let names: Vec<String> = tools
@@ -447,12 +716,12 @@ async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &
     let transcript = transcript(persona, RECENT, MAX_CHARS);
     let now = format!("Current local time: {}\n\n", crate::context::now_local());
     let who = if role_name.trim().is_empty() { String::new() } else { format!("Character name: {}\n\n", role_name.trim()) };
-    // 画到她自己时要照着她的样子：人设里讲画图的那一节（外貌）一起给它，写进任务里
-    let looks = persona.first().map(|p| section(&p.content, "Pictures")).unwrap_or_default();
-    let looks = if looks.is_empty() { String::new() } else { format!("How the character looks, for pictures that include her:\n{looks}\n\n") };
-    // 长期记忆索引（每条一行说明）：关于画图的规则写在说明里，编排者看得到
-    let mem = memory_index(persona);
-    let mem = if mem.is_empty() { String::new() } else { format!("Memory index (follow any rules here that apply to the task, such as drawing rules):\n{mem}\n\n") };
+    let looks = if looks.trim().is_empty() { String::new() } else { format!("How the character looks, for pictures that include her:\n{}\n\n", looks.trim()) };
+    let mem = if memory_idx.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Memory index (follow any rules here that apply to the task, such as drawing rules):\n{}\n\n", memory_idx.trim())
+    };
     let done = if steps.is_empty() {
         "Nothing has been done yet in this turn.".to_string()
     } else {
@@ -460,7 +729,7 @@ async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &
         format!("Steps already done in this turn:\n{}", lines.join("\n"))
     };
     let chat = [
-        ChatMessage::new("system", DECIDE_PROMPT.replace("{tools}", &names.join("; "))),
+        ChatMessage::new("system", prompt_tpl.replace("{tools}", &names.join("; "))),
         ChatMessage::new("user", format!("{now}{who}{looks}{mem}The conversation, oldest first:\n\n{transcript}{done}\n\nDecide the next step now. Output only the JSON.")),
     ];
     let answer = llm::stream(cfg, &chat, &[], cancel.cancelled(), |_| {}).await.ok()?.text;
@@ -1271,5 +1540,99 @@ mod tests {
         assert!(w["messages"][1]["content"].as_str().unwrap().contains("Draw 2B in soft studio lighting."));
         let s = speak_rx.recv().unwrap();
         assert!(s["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("Done just now"));
+    }
+
+    #[test]
+    fn respond_narrator_and_draw_scene_and_refine_prompt() {
+        // 1. respond_narrator：读外貌 + 调工具 + 旁白口吻回报
+        let (url1, rx1) = fake_server(
+            vec![
+                vec![text(r#"{"task": "Draw 2B standing on a rainy rooftop at night.", "private": false, "her": true, "refs": []}"#)],
+                vec![call("c1", "generate_image", json!({"prompt": "2B on a rainy rooftop at night", "prompt_zh": "雨夜天台上的 2B"}))],
+                vec![text("Sent to user for confirmation.")],
+                vec![text(r#"{"task": null}"#)],
+                vec![text("已发出画图确认卡片。")],
+            ],
+            false,
+        );
+        let ctx = vec![
+            ChatMessage::new("system", NARRATOR_SPEAK_PROMPT),
+            ChatMessage::new("user", "[旁白指令] 画一张雨夜天台的 2B"),
+        ];
+        let mut seen_with_me = false;
+        let out = block_on(respond_narrator(
+            &cfg(&url1),
+            "2B",
+            "silver bob hair, black blindfold",
+            "- image-prompts: photorealistic film still",
+            ctx,
+            &[json!({"type": "function", "function": {"name": "generate_image", "description": "Draw a picture."}})],
+            &Cancel::default(),
+            fake(|name, args| {
+                assert_eq!(name, "generate_image");
+                seen_with_me = serde_json::from_str::<Value>(args).unwrap()["with_me"] == json!(true);
+                ok("Sent to the user for confirmation.")
+            }),
+            |_| {},
+        ))
+        .unwrap();
+        assert!(seen_with_me, "旁白画包含角色的图时也应强制 with_me");
+        assert_eq!(out.text, "已发出画图确认卡片。");
+        let req0 = rx1.recv().unwrap();
+        let req0_user = req0["messages"][1]["content"].as_str().unwrap();
+        assert!(req0_user.contains("silver bob hair") && req0_user.contains("image-prompts"), "{req0_user}");
+
+        // 2. draw_scene：成功不产正文；拒答发出 TaskFailed
+        let (url2, _) = fake_server(
+            vec![
+                vec![text(r#"{"task": "Draw 2B looking out over the rain.", "private": true, "her": true, "refs": []}"#)],
+                vec![text("I cannot fulfill this request.")],
+            ],
+            false,
+        );
+        let mut target_msg = ChatMessage::new("assistant", "她走到窗边，指尖贴着冰凉的玻璃。");
+        target_msg.id = Some(42);
+        let mut failed = vec![];
+        let out2 = block_on(draw_scene(
+            &cfg(&url2),
+            "2B",
+            "silver bob hair",
+            "",
+            vec![ChatMessage::new("system", NARRATOR_SPEAK_PROMPT), target_msg],
+            42,
+            &[json!({"type": "function", "function": {"name": "generate_image", "description": "Draw."}})],
+            &Cancel::default(),
+            fake(|_, _| unreachable!("拒答不应调用工具")),
+            |e| {
+                if let Event::TaskFailed(t) = e {
+                    failed.push(t.clone());
+                }
+            },
+        ))
+        .unwrap();
+        assert!(out2.text.is_empty(), "draw_scene 不应生成多余聊天正文");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].her && failed[0].reason.contains("cannot fulfill"));
+
+        // 3. refine_image_prompt：返回更新后的英文提示词和中文说明，并带上外貌和字数要求
+        let (url3, rx3) = fake_server(
+            vec![vec![text(r#"{"prompt": "2B with silver bob hair, close-up portrait in rainlight, wet reflections on window glass, 35mm film grain.", "prompt_zh": "银色短发 2B 在雨光中的近景肖像，玻璃窗上泛着雨水反光，35mm 胶片质感。"}"#)]],
+            false,
+        );
+        let (en, zh) = block_on(refine_image_prompt(
+            &cfg(&url3),
+            "2B",
+            "silver bob hair",
+            "- image-prompts: 35mm film",
+            "2B by the window",
+            "窗边的 2B",
+            "改成近景特写，加雨水反光",
+            crate::image::prompt_words("z-image-turbo"),
+        ))
+        .unwrap();
+        assert!(en.contains("close-up portrait") && zh.contains("雨水反光"));
+        let req3 = rx3.recv().unwrap();
+        assert!(req3["messages"][0]["content"].as_str().unwrap().contains("100–220"), "应填入当前生图模型推荐词数");
+        assert!(req3["messages"][1]["content"].as_str().unwrap().contains("改成近景特写"));
     }
 }
