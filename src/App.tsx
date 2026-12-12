@@ -32,6 +32,8 @@ const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
 
 const IMAGE_TASK_RE = /\b(draw|redraw|paint|sketch|picture|photo|photos|image|images|portrait|film still|macro shot|close-up)\b|画图|画一张|出图|生图|照片|特写/i;
 const isImageTask = (t: Pick<FailedTask, "her" | "task">) => t.her || IMAGE_TASK_RE.test(t.task);
+/** 去掉旁白回复正文里残留的 [旁白] / 【旁白】 前缀（上方已有统一「旁白 · 角色无感」标签，保留用于场景排版的「旁白：」） */
+const stripNarratorTag = (text: string) => text.replace(/^(?:\s*(?:\[旁白(?:回复)?\]|【旁白(?:回复)?】)[:：\s]*)+/, "");
 
 /** 拆出结尾的 `\n[已处理：...]` 持久化状态标记 */
 function splitResolvedFooter(text: string): { body: string; resolved?: string } {
@@ -1319,7 +1321,7 @@ export default function App() {
               replyNarrator ? (
                 <div className="turn narr-turn">
                   <div className="narr-tag"><i aria-hidden="true" />旁白 · {current?.name ?? "角色"}无感</div>
-                  <Reply text={streaming} />
+                  <Reply text={stripNarratorTag(streaming)} />
                 </div>
               ) : (
                 <Reply text={streaming} />
@@ -1778,7 +1780,7 @@ const MessageItem = memo(function MessageItem({
             </div>
           )}
           {m.thinking && <Thought text={m.thinking} />}
-          <Reply text={m.content} id={`m${m.id}`} out={!isNarrator && !m.in_context} />
+          <Reply text={isNarrator ? stripNarratorTag(m.content) : m.content} id={`m${m.id}`} out={!isNarrator && !m.in_context} />
           {failedSteps.map((fs) =>
             fs.resolved ? (
               <div key={fs.stepIndex} className="fail-strip resolved" role="status">

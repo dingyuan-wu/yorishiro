@@ -84,9 +84,23 @@ Set private: true whenever the scene contains personal or private details.";
 pub(crate) const NARRATOR_SPEAK_PROMPT: &str = "\
 Always reply in Chinese (中文). You are the off-stage narrator / director (`旁白`), NOT the character. The character cannot hear this exchange.
 - Never speak in the character's first-person voice (never call yourself \"我\" as the character, never role-play dialogue as her).
+- Never prefix your reply with tags like \"[旁白]\", \"【旁白】\", or \"[旁白回复]\" — the app already labels narrator messages.
 - If the user asked for a tool action (drawing a picture, searching, saving a file, etc.), report concisely and factually what happened based on the app note below (for example: \"已发出画图确认卡片。\" or the factual result). Do not invent anything not executed.
 - If the user asked for scene description, camera focus, atmosphere, or narrative continuation, write clean third-person narration using lines beginning with \"旁白：\" (referring to the character as \"她\" and the user as \"你\").
 - If the user asked an out-of-character question or summary about the story, answer plainly and concisely.";
+
+/// 去掉模型偶尔误输出在旁白回复开头的 `[旁白]` / `【旁白】` / `[旁白回复]` 等方括号身份前缀（保留用于场景排版的 `旁白：`）
+pub(crate) fn strip_narrator_prefix(text: &str) -> &str {
+    let mut s = text.trim_start();
+    loop {
+        let rest = ["[旁白回复]", "【旁白回复】", "[旁白]", "【旁白】"]
+            .into_iter()
+            .find_map(|tag| s.strip_prefix(tag));
+        let Some(after) = rest else { break };
+        s = after.trim_start_matches([':', '：', ' ', '\t']);
+    }
+    s
+}
 
 /// 画图确认卡片里的「AI 补充提示词」提示词
 const REFINE_IMAGE_PROMPT: &str = "\
@@ -317,7 +331,8 @@ pub async fn respond(
     let mut messages = persona;
     messages.push(ChatMessage::new("system", step_summary_note(&steps, calls.len())));
     let mut speak_calls = vec![];
-    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    let mut reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    reply.text = strip_narrator_prefix(&reply.text).to_string();
     Ok(Outcome { calls, steps: log(&steps), failed, ..reply })
 }
 
@@ -388,7 +403,9 @@ pub async fn respond_narrator(
 ) -> Result<Outcome> {
     if tools.is_empty() {
         let mut step_calls = vec![];
-        return run_inner(cfg, context_msgs, tools, cancel, &mut exec, &mut on_event, true, false, &mut step_calls).await;
+        let mut out = run_inner(cfg, context_msgs, tools, cancel, &mut exec, &mut on_event, true, false, &mut step_calls).await?;
+        out.text = strip_narrator_prefix(&out.text).to_string();
+        return Ok(out);
     }
     let local = cfg.quick();
     let remote = cfg.worker().or_else(|| cfg.background()).filter(|c| c.base_url != local.base_url);
@@ -445,7 +462,8 @@ pub async fn respond_narrator(
     let mut messages = context_msgs;
     messages.push(ChatMessage::new("system", step_summary_note(&steps, calls.len())));
     let mut speak_calls = vec![];
-    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    let mut reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    reply.text = strip_narrator_prefix(&reply.text).to_string();
     Ok(Outcome { calls, steps: log(&steps), failed, ..reply })
 }
 
@@ -1634,5 +1652,11 @@ mod tests {
         let req3 = rx3.recv().unwrap();
         assert!(req3["messages"][0]["content"].as_str().unwrap().contains("100–220"), "应填入当前生图模型推荐词数");
         assert!(req3["messages"][1]["content"].as_str().unwrap().contains("改成近景特写"));
+
+        // 4. strip_narrator_prefix：清掉方括号身份标签，保留用于场景排版的「旁白：」
+        assert_eq!(strip_narrator_prefix("[旁白] 已发出画图确认卡片。"), "已发出画图确认卡片。");
+        assert_eq!(strip_narrator_prefix("【旁白回复】：抱歉，未生成图片。"), "抱歉，未生成图片。");
+        assert_eq!(strip_narrator_prefix("旁白：她走到窗边。"), "旁白：她走到窗边。");
+        assert_eq!(strip_narrator_prefix("[旁白] 旁白：她走到窗边。"), "旁白：她走到窗边。");
     }
 }

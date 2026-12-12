@@ -425,7 +425,7 @@ impl Engine {
             sys.push_str(&format!("\n\nMemory index (includes drawing rules if any):\n{mem_idx}"));
         }
         if include_narrator {
-            sys.push_str("\n\nMessages prefixed with [旁白指令] / [旁白] are direct out-of-character exchanges with you; other messages are the in-story dialogue between the user and the character.");
+            sys.push_str("\n\nUser messages prefixed with [旁白指令] are direct out-of-character instructions to you (and the assistant reply immediately following one is your own previous reply); all other messages are the in-story dialogue between the user and the character.");
         }
         let filtered: Vec<&Message> = history
             .iter()
@@ -454,7 +454,8 @@ impl Engine {
                 if m.sender == "user" {
                     format!("[旁白指令] {}", m.content)
                 } else {
-                    format!("[旁白] {}", m.content)
+                    // 不给历史 assistant 旁白回复加 [旁白] 前缀，防止模型在下一轮模仿输出重复标签
+                    agent::strip_narrator_prefix(&m.content).to_string()
                 }
             } else {
                 m.content.clone()
@@ -992,7 +993,8 @@ impl Engine {
             }
         }
         let (channel, in_context) = if narrator { ("narrator", false) } else { ("role", true) };
-        if outcome.text.is_empty() {
+        let final_text = if narrator { agent::strip_narrator_prefix(&outcome.text).to_string() } else { outcome.text };
+        if final_text.is_empty() {
             if !outcome.calls.is_empty() {
                 let db = self.db.lock().map_err(err)?;
                 let message = db.append_with(thread, "assistant", "（停止了）", channel, in_context).map_err(err)?;
@@ -1004,7 +1006,7 @@ impl Engine {
 
         let message = {
             let db = self.db.lock().map_err(err)?;
-            let mut message = db.append_with(thread, "assistant", &outcome.text, channel, in_context).map_err(err)?;
+            let mut message = db.append_with(thread, "assistant", &final_text, channel, in_context).map_err(err)?;
             db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
             message.model = main_model.map_or_else(|| model_name(&speak_cfg), String::from);
             db.set_model(message.id, &message.model).map_err(err)?;
