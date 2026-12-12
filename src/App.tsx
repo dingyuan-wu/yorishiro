@@ -1,8 +1,8 @@
-import { ClipboardEvent, CSSProperties, FormEvent, Fragment, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, Message, Role, ToolRecord } from "./api";
+import { ClipboardEvent, CSSProperties, FormEvent, Fragment, memo, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, BackgroundJob, Card, CardEdit, ContextUsage, Decision, FailedTask, Message, Role, StreamEvent, ToolRecord } from "./api";
 import Settings, { Prefs } from "./Settings";
 import { Reply } from "./Rich";
-import Library, { useImage } from "./Library";
+import Library, { useImage, useInView } from "./Library";
 import { useAvatars } from "./avatars";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -18,11 +18,43 @@ const TOOL_NAMES: Record<string, string> = {
 const toolName = (name: string) => TOOL_NAMES[name] ?? name.replace(/^mcp_([^_]+)_(.+)$/, "用 $1 · $2");
 /** 一句话最多带几张图，和后端的上限一致 */
 const MAX_PASTED = 4;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+type PastedImg = { id: number; n: number; src: string };
+/** 对话流底部展示的失败决策卡片（按角色保留，直到重试、直画或忽略） */
+type FailedItem = FailedTask & { id: number; role: string; workerModel: string; sourceMessageId?: number; stepIndex: number; turnToken?: string };
+type ParsedFailedStep = FailedTask & { stepIndex: number; resolved?: string };
 /** 排着队、还没发出去的一句话。模型和思考开关按发出时的算 */
 type Queued = { key: number; role: string; text: string; images: string[]; model?: string; think?: boolean };
 const imageTag = (n: number) => `[图片 #${n}]`;
 const jobLabel = (j: { kind: string }) => (j.kind === "image" ? "后台画图" : "帮手");
 const STATUS = { ok: "完成", error: "出错", cancelled: "已取消" };
+
+const IMAGE_TASK_RE = /\b(draw|redraw|paint|sketch|picture|photo|photos|image|images|portrait|film still|macro shot|close-up)\b|画图|画一张|出图|生图|照片|特写/i;
+const isImageTask = (t: Pick<FailedTask, "her" | "task">) => t.her || IMAGE_TASK_RE.test(t.task);
+
+/** 拆出结尾的 `\n[已处理：...]` 持久化状态标记 */
+function splitResolvedFooter(text: string): { body: string; resolved?: string } {
+  const m = text.trimEnd().match(/([\s\S]*?)\n\[已处理：([^\n]+)\]$/);
+  return m ? { body: m[1].trim(), resolved: m[2].trim() } : { body: text.trim() };
+}
+
+/** 从历史消息的 `steps` 文本里解析出「调了 0 次工具」的失败步骤，保留它在 steps 里的真实索引与已处理状态 */
+function parseFailedSteps(steps: string): ParsedFailedStep[] {
+  if (!steps || !steps.includes("调了 0 次工具")) return [];
+  const out: ParsedFailedStep[] = [];
+  const blocks = steps.split(/\n\n(?=\d+\.\s+交给)/);
+  blocks.forEach((rawBlock, stepIndex) => {
+    const { body, resolved } = splitResolvedFooter(rawBlock);
+    const m = body.match(/^\d+\.\s+交给(.+?)，调了 0 次工具\n(?:引用消息：([^\n]*)\n)?任务：([\s\S]*?)\n结果：([\s\S]*)$/);
+    if (!m) return;
+    const [, who, refStr = "", taskRaw, reasonRaw] = m;
+    const refs = [...refStr.matchAll(/#(\d+)/g)].map((x) => Number(x[1]));
+    const task = taskRaw.trim();
+    const reason = reasonRaw.trim() || "办事模型未调用任何工具";
+    out.push({ task, who: who.trim(), reason, her: IMAGE_TASK_RE.test(task), private: true, refs, stepIndex, resolved });
+  });
+  return out;
+}
 
 const day = (unix: number) =>
   new Date(unix * 1000).toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
@@ -38,19 +70,24 @@ function loadPrefs(): Prefs {
 
 export default function App() {
   const [roles, setRoles] = useState<Role[]>([]);
-  // 多开的窗口在地址里带着要聊的角色；主窗口没有，用第一个
   // 新开的窗口由地址指定角色；否则回到上次退出前在聊的那个
+  const isChildWindow = useRef(!!new URLSearchParams(location.search).get("role"));
   const [slug, setSlug] = useState(() => new URLSearchParams(location.search).get("role") ?? localStorage.getItem("yori.role") ?? undefined);
   useEffect(() => {
-    if (slug) localStorage.setItem("yori.role", slug);
+    if (slug && !isChildWindow.current) localStorage.setItem("yori.role", slug);
   }, [slug]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   /** 粘贴进来、等着随下一句发出去的图片（data URL） */
-  const [pasted, setPasted] = useState<{ n: number; src: string }[]>([]);
+  const [pasted, setPasted] = useState<PastedImg[]>([]);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const pastedRef = useRef(pasted);
+  pastedRef.current = pasted;
   const pasteNo = useRef(0);
+  const pasteId = useRef(0);
   /** 每个角色各留一份没发出去的草稿（连同粘贴的图）：换角色时存下这边的，取出那边的 */
-  const drafts = useRef<Record<string, { draft: string; pasted: { n: number; src: string }[] }>>({});
+  const drafts = useRef<Record<string, { draft: string; pasted: PastedImg[] }>>({});
   const shown = useRef(slug);
   useLayoutEffect(() => {
     const prev = shown.current;
@@ -92,6 +129,9 @@ export default function App() {
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
   const [confirms, setConfirms] = useState<{ id: number; card: Card; role?: string; bg?: boolean; decision?: Decision; edit?: CardEdit }[]>([]);
+  /** 办事模型 0 工具拒答/未执行的失败任务卡片（按角色常驻对话流底部，等待用户决策或重试） */
+  const [failedTasks, setFailedTasks] = useState<FailedItem[]>([]);
+  const failedId = useRef(0);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
   const [toast, setToast] = useState({ text: "", on: false });
@@ -112,8 +152,15 @@ export default function App() {
   /** 还没做完的任务清单，和正在后台做的事 */
   const [plan, setPlan] = useState<string[]>([]);
   const [jobs, setJobs] = useState<(BackgroundJob & { since: number })[]>([]);
-  /** 每秒跳一下，让进行中的任务的用时走起来 */
-  const [, setTick] = useState(0);
+  /** 角色资源版本号：只在关闭设置或重载角色列表时递增，避免打开设置时重复重载立绘与头像 */
+  const [roleAssetVersion, setRoleAssetVersion] = useState(0);
+  const prevSettings = useRef(settings);
+  useEffect(() => {
+    if (prevSettings.current && !settings) setRoleAssetVersion((v) => v + 1);
+    prevSettings.current = settings;
+  }, [settings]);
+  /** 历史消息请求序号：切角色、新开一轮、主动开口或清空对话时递增，拦截晚回来的旧快照 */
+  const historySeq = useRef(0);
   const slugRef = useRef<string>();
   slugRef.current = slug;
   const rolesRef = useRef<Role[]>([]);
@@ -166,8 +213,8 @@ export default function App() {
     if (slug) localStorage.setItem(`yori.skin.${slug}`, id);
     setSkinState(id);
   };
-  // 关掉设置时重新读一遍：可能刚在角色编辑器里换过图
-  const { sprites, skins, background } = useSprites(slug, skin, settings);
+  // 关掉设置或重载角色后重新读一遍：可能刚在角色编辑器里换过图
+  const { sprites, skins, background } = useSprites(slug, skin, roleAssetVersion);
   // 会话列表折叠成只剩头像的一窄条，记在本地
   const [rail, setRailState] = useState(() => localStorage.getItem("yori.roster") === "rail");
   const setRail = (on: boolean) => {
@@ -175,37 +222,46 @@ export default function App() {
     setRailState(on);
   };
   // 会话列表：每个角色的头像和最后一条消息。发完一轮、关掉设置后各刷新一次
-  const avatars = useAvatars(roles, settings);
+  const avatars = useAvatars(roles, roleAssetVersion);
   const [previews, setPreviews] = useState<Record<string, Preview>>({});
   useEffect(() => {
     if (busy) return;
-    api.previews().then((list) => setPreviews(Object.fromEntries(list.map((p) => [p.role, p])))).catch(() => {});
+    let active = true;
+    api.previews().then((list) => active && setPreviews(Object.fromEntries(list.map((p) => [p.role, p])))).catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [roles, busy, settings]);
 
+  useEffect(() => () => {
+    Object.values(timers.current).forEach((id) => clearTimeout(id));
+    timers.current = {};
+  }, []);
+
   /** 同名的定时器只留最后一个 */
-  const later = (name: string, ms: number, fn: () => void) => {
+  const later = useCallback((name: string, ms: number, fn: () => void) => {
     clearTimeout(timers.current[name]);
     timers.current[name] = window.setTimeout(fn, ms);
-  };
-  const flash = (text: string) => {
+  }, []);
+  const flash = useCallback((text: string) => {
     setToast({ text, on: true });
     later("toast", 1800, () => setToast((t) => ({ ...t, on: false })));
-  };
+  }, [later]);
 
   // ---- 视线：-1..1 的方向直接写进 CSS 变量，不经过 React，鼠标移动时不重绘整棵树
-  const look = (x: number, y: number) => {
+  const look = useCallback((x: number, y: number) => {
     stage.current?.style.setProperty("--lx", x.toFixed(3));
     stage.current?.style.setProperty("--ly", y.toFixed(3));
-  };
-  const lookAt = (px: number, py: number) => {
+  }, []);
+  const lookAt = useCallback((px: number, py: number) => {
     const r = portrait.current?.getBoundingClientRect();
     if (!r?.width) return;
     const dx = px - (r.left + r.width / 2), dy = py - (r.top + r.height * 0.4);
     const d = Math.hypot(dx, dy) || 1, k = Math.min(1, d / 280);
     look((dx / d) * k, (dy / d) * k);
-  };
+  }, [look]);
 
-  function setMood(m: Mood, backAfter?: number) {
+  const setMood = useCallback((m: Mood, backAfter?: number) => {
     clearTimeout(timers.current.mood);
     moodRef.current = m;
     setMoodState(m);
@@ -216,39 +272,52 @@ export default function App() {
       lookAt(r.left + r.width / 2, r.top + r.height / 2);
     }
     if (backAfter) later("mood", backAfter, () => setMood("idle"));
-  }
+  }, [later, look, lookAt]);
 
-  function setPrefs(p: Prefs) {
+  const setPrefs = useCallback((p: Prefs) => {
     setPrefsState(p);
     try {
       localStorage.setItem("yori-prefs", JSON.stringify(p));
     } catch {
       // 存不了就只在这次运行里生效
     }
-  }
+  }, []);
   useEffect(() => {
     document.documentElement.style.setProperty("--red", prefs.accent);
   }, [prefs.accent]);
 
-  async function reloadRoles() {
+  const reloadRoles = useCallback(async () => {
     const list = await api.listRoles();
     setRoles(list);
+    setRoleAssetVersion((v) => v + 1);
     // 当前角色被删掉了，就换到第一个
     setSlug((s) => (list.some((r) => r.slug === s) ? s : list[0]?.slug));
-  }
-  useEffect(() => {
-    reloadRoles().catch((e) => setError(String(e)));
   }, []);
   useEffect(() => {
+    reloadRoles().catch((e) => setError(String(e)));
+  }, [reloadRoles]);
+  useEffect(() => {
     if (!slug) return;
+    let active = true;
+    const seq = ++historySeq.current;
     setUnread((u) => u.filter((r) => r !== slug));
     // 连着点了几个角色时，晚回来的旧请求不能盖掉现在这个角色的消息
-    api.history(slug).then((m) => slugRef.current === slug && setMessages(m)).catch((e) => setError(String(e)));
+    api.history(slug)
+      .then((m) => active && slugRef.current === slug && historySeq.current === seq && setMessages(m))
+      .catch((e) => active && slugRef.current === slug && setError(String(e)));
+    return () => {
+      active = false;
+    };
   }, [slug]);
   // 上下文的组成：换角色、消息有变化（包括标记「不像她」）、设置关掉之后都重新算。这个角色正在生成时不算；
   // 别的角色在生成时照算，不然换过来看到的还是那个角色的
   useEffect(() => {
-    if (slug && !settings && (streaming === null || replying !== slug)) api.contextUsage(slug).then((u) => slugRef.current === slug && setUsage(u)).catch(() => {});
+    if (!slug || settings || (streaming !== null && replying === slug)) return;
+    let active = true;
+    api.contextUsage(slug).then((u) => active && slugRef.current === slug && setUsage(u)).catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [slug, messages, settings, streaming === null, replying]);
   // 设置关掉后预算可能变了，CONTEXT 的读数要跟上
   useEffect(() => {
@@ -271,7 +340,7 @@ export default function App() {
     const el = log.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(toBottom, [messages, streaming, error, activity, liveImages, confirms, plan, jobs, liveThinking]);
+  useLayoutEffect(toBottom, [messages, streaming, error, activity, liveImages, confirms, failedTasks, plan, jobs, liveThinking]);
   // 图片是后加载的，加载完才撑开高度，那时没有任何状态变化；所以直接盯着内容的高度
   useEffect(() => {
     if (!logIn.current) return;
@@ -286,54 +355,73 @@ export default function App() {
 
   // 后台任务：开始/等确认时挂一条进度，结束/取消时去掉；后台确认卡片独立于本轮回复保留；做完后她主动说的话接到对话后面
   useEffect(() => {
+    let active = true;
     const offJob = api.onBackground((job) => {
-      const active = job.state === "waiting" || job.state === "running";
-      setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(active ? [{ ...job, since: Date.now() }] : [])]);
+      if (!active) return;
+      const on = job.state === "waiting" || job.state === "running";
+      setJobs((l) => {
+        const prev = l.find((j) => j.id === job.id);
+        const since = prev && prev.state === "running" && job.state === "running" ? prev.since : Date.now();
+        return [...l.filter((j) => j.id !== job.id), ...(on ? [{ ...job, since }] : [])];
+      });
       // 做完了提醒一声：结果随后会由她说出来；失败了也要让人知道；主动取消不打扰
-      if (!active && job.state !== "cancelled") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
+      if (!on && job.state !== "cancelled") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
     });
     const offConfirm = api.onConfirm(({ id, role, card }) => {
+      if (!active) return;
       setConfirms((l) => (l.some((c) => c.id === id) ? l : [...l, { id, card, role, bg: true }]));
       if (role !== slugRef.current) {
         const name = rolesRef.current.find((r) => r.slug === role)?.name ?? role;
         flash(`${name}在等你确认，切回去看看`);
       }
     });
-    const offResolved = api.onConfirmResolved((id) => setConfirms((l) => l.filter((c) => c.id !== id)));
-    const offSuggested = api.onSuggested((s) => s.role === slugRef.current && setSuggestion({ after: s.after, text: s.text }));
+    const offResolved = api.onConfirmResolved((id) => active && setConfirms((l) => l.filter((c) => c.id !== id)));
+    const offSuggested = api.onSuggested((s) => active && s.role === slugRef.current && setSuggestion({ after: s.after, text: s.text }));
     const offSpoke = api.onSpoke((role, message) => {
-      if (role !== slugRef.current) return;
-      setMessages((m) => [...m, message]);
+      if (!active) return;
+      if (role !== slugRef.current) {
+        setUnread((u) => (u.includes(role) ? u : [...u, role]));
+        api.previews().then((list) => active && setPreviews(Object.fromEntries(list.map((p) => [p.role, p])))).catch(() => {});
+        return;
+      }
+      ++historySeq.current;
+      setMessages((m) => (m.some((x) => x.id === message.id) ? m : [...m, message]));
+      setLibVersion((v) => v + 1);
       if (!busyRef.current) setMood("pleased", 1800);
     });
     return () => {
-      void offJob.then((f) => f());
-      void offConfirm.then((f) => f());
-      void offResolved.then((f) => f());
-      void offSuggested.then((f) => f());
-      void offSpoke.then((f) => f());
+      active = false;
+      void offJob.then((f) => f(), () => {});
+      void offConfirm.then((f) => f(), () => {});
+      void offResolved.then((f) => f(), () => {});
+      void offSuggested.then((f) => f(), () => {});
+      void offSpoke.then((f) => f(), () => {});
     };
-  }, []);
-  const runningJobs = jobs.some((j) => j.state === "running");
-  useEffect(() => {
-    if (!runningJobs) return;
-    const t = window.setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
-  }, [runningJobs]);
+  }, [flash, setMood]);
   // 任务清单：换角色、每一轮开始和结束时重新读（做完了的清单后端不再给）。晚回来的旧请求不盖掉现在这个角色的
   useEffect(() => {
-    if (slug) api.plan(slug).then((p) => slugRef.current === slug && setPlan(p)).catch(() => {});
+    if (!slug) return;
+    let active = true;
+    api.plan(slug).then((p) => active && slugRef.current === slug && setPlan(p)).catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [slug, streaming === null]);
 
   // 回复之后判断出的情绪反映到立绘上
   useEffect(() => {
+    let active = true;
     const off = api.onJudged((j) => {
+      if (!active) return;
       // 用户已经在说下一句、她已经在想了，就不打断
       // 判定结果是发给所有窗口的：不是这个窗口里的回复就不动立绘
       if (!busyRef.current && j.mood !== "calm" && messagesRef.current.some((m) => m.id === j.id)) setMood(j.mood === "pleased" ? "pleased" : "poke", 2600);
     });
-    return () => void off.then((f) => f());
-  }, []);
+    return () => {
+      active = false;
+      void off.then((f) => f(), () => {});
+    };
+  }, [setMood]);
 
   // 生成中也可以换去看别的角色：回复绑在发出它的角色上，回复完会提示
   function nextRole() {
@@ -353,38 +441,60 @@ export default function App() {
     void getCurrentWindow().setTitle(current ? `${current.name} · Yorishiro` : "Yorishiro").catch(() => {});
   }, [current?.name]);
 
-  // 每次渲染后重新绑定，回调里用到的都是最新的状态
+  // 全局快捷键与视线跟随只绑定一次，通过 ref 读取最新状态，pointermove 走 rAF 节流
+  const globalRef = useRef({ zoom, settings, library, prefs, nextRole, newWindow });
+  globalRef.current = { zoom, settings, library, prefs, nextRole, newWindow };
   useEffect(() => {
+    let raf = 0;
+    let lastX = 0;
+    let lastY = 0;
     const onKey = (e: KeyboardEvent) => {
+      const g = globalRef.current;
       const mod = e.metaKey || e.ctrlKey;
-      if (e.key === "Escape" && zoom) setZoom(undefined);
-      else if (e.key === "Escape" && settings) setSettings(false);
-      else if (mod && e.key === "l") {
+      const k = e.key.toLowerCase();
+      if (e.key === "Escape" && g.zoom) setZoom(undefined);
+      else if (e.key === "Escape" && g.settings) setSettings(false);
+      else if (mod && k === ",") setSettings(!g.settings);
+      else if (g.settings) return;
+      else if (mod && k === "l") {
         // 侧栏收起时先展开
-        setLibrary(!library || !prefs.portrait);
-        if (!prefs.portrait) setPrefs({ ...prefs, portrait: true });
+        setLibrary(!g.library || !g.prefs.portrait);
+        if (!g.prefs.portrait) setPrefs({ ...g.prefs, portrait: true });
       }
-      else if (mod && e.key === ",") setSettings(!settings);
-      else if (mod && e.key === "\\") setPrefs({ ...prefs, portrait: !prefs.portrait });
-      else if (mod && e.key === "k") nextRole();
-      else if (mod && e.key === "n") newWindow();
+      else if (mod && k === "\\") setPrefs({ ...g.prefs, portrait: !g.prefs.portrait });
+      else if (mod && k === "k") g.nextRole();
+      else if (mod && k === "n") g.newWindow();
       else return;
       e.preventDefault();
     };
     const onMove = (e: PointerEvent) => {
       const m = moodRef.current;
-      if (prefs.gaze && (m === "idle" || m === "pleased" || m === "poke")) lookAt(e.clientX, e.clientY);
+      if (!globalRef.current.prefs.gaze || (m !== "idle" && m !== "pleased" && m !== "poke")) return;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (raf) return;
+      raf = window.requestAnimationFrame(() => {
+        raf = 0;
+        lookAt(lastX, lastY);
+      });
     };
-    const onLeave = () => look(0, 0);
+    const onLeave = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      look(0, 0);
+    };
     window.addEventListener("keydown", onKey);
     window.addEventListener("pointermove", onMove);
     document.addEventListener("pointerleave", onLeave);
     return () => {
+      if (raf) cancelAnimationFrame(raf);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerleave", onLeave);
     };
-  });
+  }, [look, lookAt, setPrefs]);
 
   function poke() {
     if (busy || !prefs.poke) return;
@@ -417,21 +527,42 @@ export default function App() {
     // 图片在框里只占一个「[图片 #n]」的位置，删掉这几个字就是不发这张
     let room = MAX_PASTED - pasted.filter((p) => draft.includes(imageTag(p.n))).length;
     for (const file of files) {
+      if (file.size > MAX_IMAGE_BYTES) {
+        flash("图片超过 10 MB，发不出去");
+        continue;
+      }
       if (room-- <= 0) {
         flash(`一次最多发 ${MAX_PASTED} 张图片`);
         break;
       }
+      const id = ++pasteId.current;
       const n = ++pasteNo.current;
-      document.execCommand("insertText", false, imageTag(n));
+      const tag = imageTag(n);
+      document.execCommand("insertText", false, tag);
       // 先占上位置（还没读完的 src 是空的），读完再填。读完时换了角色，就填进那个角色存着的草稿
       const owner = slug;
-      setPasted((l) => [...l, { n, src: "" }]);
+      setPasted((l) => [...l, { id, n, src: "" }]);
       const reader = new FileReader();
       reader.onload = () => {
-        const fill = (l: { n: number; src: string }[]) => l.map((p) => (p.n === n && !p.src ? { ...p, src: String(reader.result) } : p));
+        const fill = (l: PastedImg[]) => l.map((p) => (p.id === id && !p.src ? { ...p, src: String(reader.result) } : p));
         if (slugRef.current === owner) setPasted(fill);
         else if (owner && drafts.current[owner]) drafts.current[owner] = { ...drafts.current[owner], pasted: fill(drafts.current[owner].pasted) };
       };
+      const dropBroken = () => {
+        const drop = (l: PastedImg[]) => l.filter((p) => p.id !== id);
+        if (slugRef.current === owner) {
+          setPasted(drop);
+          setDraft((d) => d.replace(tag, ""));
+        } else if (owner && drafts.current[owner]) {
+          drafts.current[owner] = {
+            draft: drafts.current[owner].draft.replace(tag, ""),
+            pasted: drop(drafts.current[owner].pasted),
+          };
+        }
+        flash("读取粘贴的图片失败");
+      };
+      reader.onerror = dropBroken;
+      reader.onabort = dropBroken;
       reader.readAsDataURL(file);
     }
   }
@@ -466,15 +597,100 @@ export default function App() {
     void run(next);
   }, [busy, queue]);
 
-  async function run({ key, role: target, text, images, model, think }: Queued) {
+  const modelRef = useRef<string>();
+  modelRef.current = model;
+  const modelsRef = useRef<{ name: string; thinking: boolean }[]>([]);
+  modelsRef.current = models;
+
+  /** 把一个失败任务放进对话流底部的决策/重试卡片区（同一消息同步骤不重复追加） */
+  const pushFailedTask = useCallback(
+    (
+      role: string,
+      task: FailedTask,
+      opts: { preferredModel?: string; sourceMessageId?: number; stepIndex?: number; turnToken?: string } = {},
+    ) => {
+      const chosen = opts.preferredModel || modelRef.current || modelsRef.current[0]?.name || "";
+      const stepIndex = opts.stepIndex ?? task.step_index ?? 0;
+      setFailedTasks((l) => {
+        if (
+          opts.sourceMessageId !== undefined
+            ? l.some((x) => x.sourceMessageId === opts.sourceMessageId && x.stepIndex === stepIndex)
+            : l.some((x) => x.role === role && x.task === task.task && x.who === task.who && x.turnToken === opts.turnToken)
+        ) {
+          return l;
+        }
+        return [...l, { ...task, id: ++failedId.current, role, workerModel: chosen, sourceMessageId: opts.sourceMessageId, stepIndex, turnToken: opts.turnToken }];
+      });
+    },
+    [],
+  );
+
+  /** 处理一轮回复或重试过程中的流式事件 */
+  function makeStreamHandler(target: string, name: string, usedModel: string | undefined, turnToken: string, onTalking: () => void) {
+    const here = () => slugRef.current === target;
+    return (ev: StreamEvent) => {
+      if (ev.type === "delta") {
+        onTalking();
+        if (here()) setMood("talk");
+        setStreaming((s) => (s ?? "") + ev.text);
+      } else if (ev.type === "thinking") {
+        setLiveThinking((t) => t + ev.text);
+      } else if (ev.type === "tool") {
+        setActivity(ev.status === "start" ? ev.name : undefined);
+        if (ev.args && here()) {
+          try {
+            setPlan(String(JSON.parse(ev.args).steps ?? "").split("\n").map((l) => l.trim().replace(/^- /, "")).filter((l) => /^\[[ xX]\]/.test(l)));
+          } catch {
+            // 参数不是合法的 JSON 时后端已经报错给模型了，这里不用管
+          }
+        }
+        if (ev.status === "start" && here()) setMood("think");
+      } else if (ev.type === "image") {
+        setLiveImages((l) => [...l, ev.b64]);
+      } else if (ev.type === "confirm") {
+        setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
+        if (!here()) flash(`${name}在等你确认，切回去看看`);
+      } else if (ev.type === "task_failed") {
+        pushFailedTask(target, ev.task, { preferredModel: usedModel, stepIndex: ev.task.step_index ?? 0, turnToken });
+        if (!here()) flash(`${name}有任务没执行成功，切回去处理`);
+      } else {
+        // 本轮结束拿到真实 message.id 后，回填到本轮产生的失败卡片上，之后重试/直画/忽略才能同步改写该条历史状态
+        const doneId = ev.message.id;
+        setFailedTasks((l) => l.map((x) => (x.turnToken === turnToken ? { ...x, sourceMessageId: doneId, turnToken: undefined } : x)));
+        if (here()) {
+          ++historySeq.current;
+          setMessages((m) => [...m, ev.message]);
+          setSaid(`${name}：${ev.message.content}`);
+        } else {
+          setUnread((u) => (u.includes(target) ? u : [...u, target]));
+          flash(`${name}回复了`);
+        }
+      }
+    };
+  }
+
+  /** 刷新当前角色的历史消息（用于直画/重试回写数据库后同步历史条状态） */
+  const refreshHistory = useCallback(async (target: string) => {
+    if (slugRef.current !== target) return;
+    const seq = ++historySeq.current;
+    try {
+      const hist = await api.history(target);
+      if (slugRef.current === target && historySeq.current === seq) setMessages(hist);
+    } catch {
+      // 忽略刷新失败
+    }
+  }, []);
+
+  async function run({ key, role: target, text, images, model: turnModel, think: turnThink }: Queued) {
     // 这一轮属于发出时的角色。中途换去看别的角色，下面的事件都只认它
     const here = () => slugRef.current === target;
-    const name = roles.find((r) => r.slug === target)?.name ?? target;
+    const name = rolesRef.current.find((r) => r.slug === target)?.name ?? target;
     setReplying(target);
     turnKey.current = String(key);
     setStreaming("");
     setLiveThinking("");
     if (here()) {
+      ++historySeq.current;
       setMood("think");
       setMessages((m) => [
         ...m,
@@ -482,49 +698,35 @@ export default function App() {
       ]);
     }
     let talking = false;
+    let failed = false;
     try {
-      await api.send(String(key), target, text, model, images, think, (ev) => {
-        if (ev.type === "delta") {
-          if (!talking && here()) setMood("talk");
-          talking = true;
-          setStreaming((s) => (s ?? "") + ev.text);
-        } else if (ev.type === "thinking") {
-          setLiveThinking((t) => t + ev.text);
-        } else if (ev.type === "tool") {
-          // 办事的时候她在想，不在说
-          setActivity(ev.status === "start" ? ev.name : undefined);
-          // 任务清单更新了，直接显示新的（清单是按角色的，没在看她就等换回来时再读）
-          if (ev.args && here()) {
-            try {
-              setPlan(String(JSON.parse(ev.args).steps ?? "").split("\n").map((l) => l.trim().replace(/^- /, "")).filter((l) => /^\[[ xX]\]/.test(l)));
-            } catch {
-              // 参数不是合法的 JSON 时后端已经报错给模型了，这里不用管
-            }
-          }
-          if (ev.status === "start" && here()) setMood("think");
-        } else if (ev.type === "image") setLiveImages((l) => [...l, ev.b64]);
-        else if (ev.type === "confirm") {
-          setConfirms((l) => [...l, { id: ev.id, card: ev.card }]);
-          if (!here()) flash(`${name}在等你确认，切回去看看`);
-        } else if (here()) {
-          setMessages((m) => [...m, ev.message]);
-          setSaid(`${name}：${ev.message.content}`);
-        }
-        else {
-          // 没在看她：不往当前对话里接，只提示一声、侧栏标个点。换回去时从后端重新读
-          setUnread((u) => (u.includes(target) ? u : [...u, target]));
-          flash(`${name}回复了`);
-        }
-      });
+      await api.send(String(key), target, text, turnModel, images, turnThink, makeStreamHandler(target, name, turnModel, String(key), () => { talking = true; }));
       // 一个字都没收到就被停止时，直接回到平静
       if (here()) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
     } catch (e) {
+      failed = true;
       if (here()) setError(String(e));
       else flash(`${name}没回复成：${e}`);
       setMood("idle");
     } finally {
-      // 界面上先放的那句话换成库里的：排着队就被停掉的那句没存，也就不再显示
-      if (here()) api.history(target).then((m) => slugRef.current === target && setMessages(m)).catch(() => {});
+      // 等库里的历史同步完再释放 busy，避免队列下一轮的乐观消息被旧 history 快照冲掉
+      if (here()) {
+        const seq = ++historySeq.current;
+        try {
+          const hist = await api.history(target);
+          if (slugRef.current === target && historySeq.current === seq) setMessages(hist);
+        } catch {
+          // 忽略同步失败，保留当前视图
+        }
+      }
+      // 发送失败且尚未收到回复时，若输入框为空则恢复草稿与图片，避免用户输入丢失
+      if (failed && !talking && here() && !draftRef.current && pastedRef.current.length === 0) {
+        const restored = images.map((src, idx) => ({ id: ++pasteId.current, n: idx + 1, src }));
+        pasteNo.current = restored.length;
+        const prefix = restored.map((p) => imageTag(p.n)).join("");
+        setPasted(restored);
+        setDraft(prefix ? (text ? `${prefix} ${text}` : prefix) : text);
+      }
       turnKey.current = undefined;
       setStreaming(null);
       setReplying(undefined);
@@ -537,6 +739,140 @@ export default function App() {
     }
   }
 
+  /** 用用户编辑后的任务说明和临时选定的办事模型重试一次（不修改 config.yaml） */
+  async function retryFailed(item: FailedItem) {
+    if (busy || !item.task.trim()) return;
+    const target = item.role;
+    const here = () => slugRef.current === target;
+    const name = rolesRef.current.find((r) => r.slug === target)?.name ?? target;
+    const key = `retry-${Date.now()}-${Math.random()}`;
+    const chosenWorker = item.workerModel || model;
+    setFailedTasks((l) => l.filter((x) => x.id !== item.id));
+    setError(undefined);
+    stick.current = true;
+    setReplying(target);
+    turnKey.current = key;
+    setStreaming("");
+    setLiveThinking("");
+    if (here()) setMood("think");
+    let talking = false;
+    try {
+      const payload: FailedTask = { task: item.task.trim(), who: item.who, reason: item.reason, her: item.her, private: item.private, refs: item.refs };
+      await api.retryTask(
+        key,
+        target,
+        payload,
+        chosenWorker,
+        model,
+        canThink ? think : undefined,
+        makeStreamHandler(target, name, chosenWorker, key, () => { talking = true; }),
+        { messageId: item.sourceMessageId, stepIndex: item.stepIndex },
+      );
+      if (here()) setMood(talking ? "pleased" : "idle", talking ? 1400 : undefined);
+    } catch (e) {
+      // 传输/配置报错时把卡片还给用户，保留编辑过的任务说明
+      setFailedTasks((l) => [...l, item]);
+      if (here()) setError(String(e));
+      else flash(`${name}重试失败：${e}`);
+      setMood("idle");
+    } finally {
+      if (here()) {
+        const seq = ++historySeq.current;
+        try {
+          const hist = await api.history(target);
+          if (slugRef.current === target && historySeq.current === seq) setMessages(hist);
+        } catch {
+          // 忽略同步失败
+        }
+      }
+      turnKey.current = undefined;
+      setStreaming(null);
+      setReplying(undefined);
+      setActivity(undefined);
+      setLiveImages([]);
+      setLiveThinking("");
+      setConfirms((l) => l.filter((c) => c.bg));
+      setLibVersion((v) => v + 1);
+    }
+  }
+
+  /** 跳过拒答的办事模型，直接把任务说明送入带确认卡片的后台画图流程，并把原历史步骤标为已处理 */
+  async function drawDirectly(item: FailedItem) {
+    if (!item.task.trim()) return;
+    try {
+      stick.current = true;
+      await api.queueImageTask(item.role, item.task.trim(), {
+        withMe: item.her,
+        model,
+        sourceMessageId: item.sourceMessageId,
+        sourceStepIndex: item.stepIndex,
+      });
+      setFailedTasks((l) => l.filter((x) => x.id !== item.id));
+      if (item.sourceMessageId !== undefined) await refreshHistory(item.role);
+    } catch (e) {
+      flash(String(e));
+    }
+  }
+
+  /** 忽略失败卡片，并同步把原历史步骤标为「已忽略」 */
+  function dismissFailed(item: FailedItem) {
+    setFailedTasks((l) => l.filter((x) => x.id !== item.id));
+    if (item.sourceMessageId === undefined) return;
+    const mid = item.sourceMessageId;
+    api.resolveFailedStep(mid, item.stepIndex, "已忽略").then((updated) => {
+      if (updated) setMessages((all) => all.map((m) => (m.id === mid ? { ...m, steps: updated } : m)));
+    }).catch(() => {});
+  }
+
+  /** 对历史消息里被拒/未执行的步骤打开决策卡片 */
+  const openFailedFromHistory = useCallback((messageId: number, fs: ParsedFailedStep) => {
+    const role = slugRef.current;
+    if (!role) return;
+    stick.current = true;
+    pushFailedTask(role, fs, { sourceMessageId: messageId, stepIndex: fs.stepIndex });
+  }, [pushFailedTask]);
+
+  /** 对历史消息里失败的 generate_image 记录一键重新发起画图确认，并更新该条历史状态 */
+  const retryFailedImage = useCallback((messageId: number, toolIndex: number, t: ToolRecord) => {
+    const role = slugRef.current;
+    if (!role) return;
+    let prompt = "";
+    let promptZh = "";
+    let size: string | undefined;
+    let resolution: string | undefined;
+    let withMe = false;
+    let useAttached = false;
+    try {
+      const a = JSON.parse(t.args || "{}");
+      prompt = String(a.prompt ?? "");
+      promptZh = String(a.prompt_zh ?? "");
+      if (typeof a.size === "string" && a.size) size = a.size;
+      if (typeof a.resolution === "string" && a.resolution) resolution = a.resolution;
+      withMe = Boolean(a.with_me);
+      useAttached = Boolean(a.use_attached);
+    } catch {
+      // 忽略畸形参数
+    }
+    if (!prompt.trim()) {
+      flash("这条画图记录里没有可用的提示词");
+      return;
+    }
+    stick.current = true;
+    api
+      .queueImageTask(role, prompt, {
+        promptZh,
+        size,
+        resolution,
+        withMe,
+        useAttached,
+        model: modelRef.current,
+        sourceMessageId: messageId,
+        sourceToolIndex: toolIndex,
+      })
+      .then(() => refreshHistory(role))
+      .catch((e) => flash(String(e)));
+  }, [flash, refreshHistory]);
+
   function decide(id: number, decision: Decision) {
     // 卡片上改过的内容（画图的提示词）随确认一起送回
     const edit = decision === "deny" ? undefined : confirms.find((c) => c.id === id)?.edit;
@@ -545,7 +881,7 @@ export default function App() {
   }
 
   /** 「不像她」：这条回复保留，但不再发给模型；再点一次撤销 */
-  async function toggleContext(m: Message) {
+  const toggleContext = useCallback(async (m: Message) => {
     try {
       await api.setInContext(m.id, !m.in_context);
       setMessages((all) => all.map((x) => (x.id === m.id ? { ...x, in_context: !m.in_context } : x)));
@@ -553,11 +889,36 @@ export default function App() {
     } catch (e) {
       flash(String(e));
     }
-  }
+  }, [flash, setMood]);
+
+  const closeSettings = useCallback(() => setSettings(false), []);
+  const handleReset = useCallback(() => {
+    ++historySeq.current;
+    setMessages([]);
+    setPlan([]);
+    setSuggestion(undefined);
+    setFailedTasks((l) => l.filter((x) => x.role !== slugRef.current));
+    setLibVersion((v) => v + 1);
+  }, []);
+  const handleJump = useCallback((id: number) => {
+    const el = document.getElementById(`m${id}`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    el?.classList.remove("found");
+    void el?.offsetWidth;
+    el?.classList.add("found");
+  }, []);
 
   // 以前发过的话，最近的在前，连着重复的只留一条
-  const sent = messages.filter((m) => m.sender === "user" && m.content).map((m) => m.content).reverse().filter((c, i, all) => c !== all[i - 1]);
-  const lastReply = [...messages].reverse().find((m) => m.sender === "assistant")?.id;
+  const sent = useMemo(
+    () => messages.filter((m) => m.sender === "user" && m.content).map((m) => m.content).reverse().filter((c, i, all) => c !== all[i - 1]),
+    [messages],
+  );
+  const lastReply = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].sender === "assistant") return messages[i].id;
+    }
+    return undefined;
+  }, [messages]);
   // 猜的下一句只在它接着的那条回复还是最新一条、而且没在生成时才显示
   const hint = !busy && suggestion && suggestion.after === lastReply ? suggestion.text : "";
   const title = (slug ?? "").toUpperCase();
@@ -617,13 +978,7 @@ export default function App() {
               open={library && prefs.portrait}
               version={libVersion}
               onZoom={setZoom}
-              onJump={(id) => {
-                const el = document.getElementById(`m${id}`);
-                el?.scrollIntoView({ block: "center", behavior: "smooth" });
-                el?.classList.remove("found");
-                void el?.offsetWidth;
-                el?.classList.add("found");
-              }}
+              onJump={handleJump}
               toast={flash}
             />
             <div className="persona" hidden={library}>
@@ -652,12 +1007,14 @@ export default function App() {
                 usage={usage}
                 busy={busy || compacting}
                 onCompact={async () => {
-                  if (!slug) return;
+                  const target = slug;
+                  if (!target) return;
                   setCompacting(true);
                   try {
-                    const n = await api.compact(slug);
+                    const n = await api.compact(target);
                     flash(n ? `压缩了 ${n} 条，之后靠摘要` : "没有可以压缩的");
-                    setUsage(await api.contextUsage(slug));
+                    const u = await api.contextUsage(target);
+                    if (slugRef.current === target) setUsage(u);
                   } catch (e) {
                     flash(String(e));
                   } finally {
@@ -742,31 +1099,19 @@ export default function App() {
           >
             <div className="log-in" ref={logIn}>
             {messages.map((m, i) => (
-              <Fragment key={m.id}>
-                {(i === 0 || day(messages[i - 1].created_at) !== day(m.created_at)) && (
-                  <div className="day">{day(m.created_at)}</div>
-                )}
-                {m.sender === "user" ? (
-                  <>
-                    {m.images.length > 0 && (
-                      <div id={`m${m.id}`} className="sent-imgs">{m.images.map((p) => <ToolImage key={p} path={p} onZoom={setZoom} fold={prefs.foldImages} />)}</div>
-                    )}
-                    {m.content && <div className="msg me">{m.content}</div>}
-                  </>
-                ) : (
-                  <div className={m.id === lastReply ? "turn last" : "turn"} title={m.model ? `模型：${m.model}` : undefined}>
-                    {m.thinking && <Thought text={m.thinking} />}
-                    <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
-                    <Tools tools={m.tools} onZoom={setZoom} fold={prefs.foldImages} />
-                    {m.steps && <Thought text={m.steps} label="编排过程" />}
-                    <button className="unlike" disabled={busy} onClick={() => toggleContext(m)}>
-                      {m.in_context
-                        ? `这句不像${current?.name ?? "她"}`
-                        : "已标记，不再发给模型 · 撤销"}
-                    </button>
-                  </div>
-                )}
-              </Fragment>
+              <MessageItem
+                key={m.id}
+                m={m}
+                showDay={i === 0 || day(messages[i - 1].created_at) !== day(m.created_at)}
+                isLast={m.id === lastReply}
+                roleName={current?.name ?? "她"}
+                busy={busy}
+                foldImages={prefs.foldImages}
+                onZoom={setZoom}
+                onToggleContext={toggleContext}
+                onOpenFailed={openFailedFromHistory}
+                onRetryImage={retryFailedImage}
+              />
             ))}
             {live && liveThinking && <Thought text={liveThinking} live />}
             {live && streaming && <Reply text={streaming} />}
@@ -849,6 +1194,63 @@ export default function App() {
                 </div>
               </section>
             ))}
+            {/* 办事模型 0 工具拒答/未执行的失败决策卡片：固定留在本角色对话流底部，支持改写任务、仅本次换模型重试或跳过模型直接画图 */}
+            {failedTasks.filter((f) => f.role === slug).map((f) => {
+              const imageTask = isImageTask(f);
+              return (
+                <section className="card card-fail" key={`fail-${f.id}`} aria-label="系统：任务未执行，请决策是否重试">
+                  <header><span>SYSTEM</span><span className="fail-badge">任务未执行 · 0 次工具</span></header>
+                  <strong>办事模型没有执行这次任务</strong>
+                  <p><b>模型</b><span>{f.who}</span></p>
+                  <p className="fail-reason"><b>原因</b><span>{f.reason}</span></p>
+                  <label className="card-edit">
+                    <b>任务说明</b>
+                    <textarea
+                      rows={4}
+                      spellCheck={false}
+                      value={f.task}
+                      onChange={(e) => setFailedTasks((l) => l.map((x) => (x.id === f.id ? { ...x, task: e.target.value } : x)))}
+                    />
+                  </label>
+                  {models.length > 0 && (
+                    <div className="card-sizes">
+                      <b>重试模型</b>
+                      <div className="fail-model">
+                        <select
+                          className="model-pick"
+                          aria-label="本次重试使用的模型"
+                          value={f.workerModel}
+                          onChange={(e) => setFailedTasks((l) => l.map((x) => (x.id === f.id ? { ...x, workerModel: e.target.value } : x)))}
+                        >
+                          {models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
+                        </select>
+                        <small className="card-note">仅本次重试使用，不改设置里的默认模型</small>
+                      </div>
+                    </div>
+                  )}
+                  {imageTask && (
+                    <label className="card-check">
+                      <b>参考图</b>
+                      <span>
+                        <input
+                          type="checkbox"
+                          checked={f.her}
+                          onChange={(e) => setFailedTasks((l) => l.map((x) => (x.id === f.id ? { ...x, her: e.target.checked } : x)))}
+                        />
+                        附带角色参考图（若生图模型支持）
+                      </span>
+                    </label>
+                  )}
+                  <div className="acts">
+                    <button type="button" onClick={() => dismissFailed(f)}>忽略</button>
+                    {imageTask && (
+                      <button type="button" disabled={!f.task.trim()} onClick={() => void drawDirectly(f)}>跳过模型直接画图</button>
+                    )}
+                    <button type="button" data-confirm="" disabled={busy || !f.task.trim()} onClick={() => void retryFailed(f)}>重试任务</button>
+                  </div>
+                </section>
+              );
+            })}
             {error && <div className="err-line">{error}</div>}
             </div>
           </div>
@@ -867,22 +1269,19 @@ export default function App() {
           {/* 这个角色后台正在做的事：固定在输入框上方，不随对话滚走。各角色各看各的 */}
           {jobs.some((j) => j.role === slug) && (
             <ul className="jobs" role="status" aria-label="后台任务">
-              {jobs.filter((j) => j.role === slug).map((j) => {
-                const sec = Math.floor((Date.now() - j.since) / 1000);
-                return (
-                  <li key={j.id}>
-                    <details>
-                      <summary title="点开看全部参数">
-                        <i aria-hidden="true" />
-                        <b>{jobLabel(j)}{j.state === "waiting" ? "等你确认" : `正在${j.kind === "image" ? "画" : "办"}`}</b>
-                        <span>{j.title}</span>
-                        {j.state !== "waiting" && <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>}
-                      </summary>
-                      <pre>{j.detail}</pre>
-                    </details>
-                  </li>
-                );
-              })}
+              {jobs.filter((j) => j.role === slug).map((j) => (
+                <li key={j.id}>
+                  <details>
+                    <summary title="点开看全部参数">
+                      <i aria-hidden="true" />
+                      <b>{jobLabel(j)}{j.state === "waiting" ? "等你确认" : `正在${j.kind === "image" ? "画" : "办"}`}</b>
+                      <span>{j.title}</span>
+                      {j.state !== "waiting" && <Elapsed since={j.since} />}
+                    </summary>
+                    <pre>{j.detail}</pre>
+                  </details>
+                </li>
+              ))}
             </ul>
           )}
           <form id="composer" onSubmit={send}>
@@ -954,19 +1353,15 @@ export default function App() {
 
       <Settings
         open={settings}
-        onClose={() => setSettings(false)}
+        onClose={closeSettings}
         prefs={prefs}
         setPrefs={setPrefs}
         roles={roles}
         slug={slug}
         busy={busy}
+        replying={replying}
         onSwitch={setSlug}
-        onReset={() => {
-          setMessages([]);
-          setPlan([]);
-          setSuggestion(undefined);
-          setLibVersion((v) => v + 1);
-        }}
+        onReset={handleReset}
         reloadRoles={reloadRoles}
         toast={flash}
       />
@@ -975,13 +1370,84 @@ export default function App() {
   );
 }
 
+/** 单条历史消息，memo 化避免输入草稿或流式输出时整列重渲染（含 KaTeX）。 */
+const MessageItem = memo(function MessageItem({
+  m, showDay, isLast, roleName, busy, foldImages, onZoom, onToggleContext, onOpenFailed, onRetryImage,
+}: {
+  m: Message;
+  showDay: boolean;
+  isLast: boolean;
+  roleName: string;
+  busy: boolean;
+  foldImages?: boolean;
+  onZoom: (path: string) => void;
+  onToggleContext: (m: Message) => void;
+  onOpenFailed: (messageId: number, fs: ParsedFailedStep) => void;
+  onRetryImage: (messageId: number, toolIndex: number, t: ToolRecord) => void;
+}) {
+  const failedSteps = useMemo(() => (m.sender === "assistant" ? parseFailedSteps(m.steps) : []), [m.sender, m.steps]);
+  return (
+    <Fragment>
+      {showDay && <div className="day">{day(m.created_at)}</div>}
+      {m.sender === "user" ? (
+        <>
+          {m.images.length > 0 && (
+            <div id={`m${m.id}`} className="sent-imgs">
+              {m.images.map((p, idx) => <ToolImage key={`${m.id}-${idx}`} path={p} onZoom={onZoom} fold={foldImages} />)}
+            </div>
+          )}
+          {m.content && <div className="msg me">{m.content}</div>}
+        </>
+      ) : (
+        <div className={isLast ? "turn last" : "turn"} title={m.model ? `模型：${m.model}` : undefined}>
+          {m.thinking && <Thought text={m.thinking} />}
+          <Reply text={m.content} id={`m${m.id}`} out={!m.in_context} />
+          {failedSteps.map((fs) =>
+            fs.resolved ? (
+              <div key={fs.stepIndex} className="fail-strip resolved" role="status">
+                <i aria-hidden="true" />
+                <span><b>{fs.resolved}</b>（原 {fs.who} 未执行）</span>
+                <button type="button" onClick={() => onOpenFailed(m.id, fs)}>再次重试</button>
+              </div>
+            ) : (
+              <div key={fs.stepIndex} className="fail-strip" role="status">
+                <i aria-hidden="true" />
+                <span><b>任务未执行</b>（{fs.who} · 0 次工具）：{fs.reason.length > 140 ? `${fs.reason.slice(0, 140)}…` : fs.reason}</span>
+                <button type="button" onClick={() => onOpenFailed(m.id, fs)}>查看并重试</button>
+              </div>
+            ),
+          )}
+          <Tools messageId={m.id} tools={m.tools} onZoom={onZoom} fold={foldImages} onRetryImage={onRetryImage} />
+          {m.steps && <Thought text={m.steps} label="编排过程" />}
+          <button className="unlike" disabled={busy} onClick={() => onToggleContext(m)}>
+            {m.in_context ? `这句不像${roleName}` : "已标记，不再发给模型 · 撤销"}
+          </button>
+        </div>
+      )}
+    </Fragment>
+  );
+});
+
+/** 后台任务计时叶组件：独立每秒刷新，避免触发顶层 App 整树重渲染。 */
+function Elapsed({ since }: { since: number }) {
+  const [sec, setSec] = useState(() => Math.max(0, Math.floor((Date.now() - since) / 1000)));
+  useEffect(() => {
+    setSec(Math.max(0, Math.floor((Date.now() - since) / 1000)));
+    const t = window.setInterval(() => setSec(Math.max(0, Math.floor((Date.now() - since) / 1000))), 1000);
+    return () => clearInterval(t);
+  }, [since]);
+  return <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>;
+}
+
 const CONTEXT_COLORS = ["var(--ink)", "#C7791A", "#1F3FE0", "#0A7D4B", "#B5179E", "#9A9A94", "var(--red)"];
 const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 侧栏里的上下文组成：下一次发给模型的内容由哪几部分构成、各占多少。 */
 function Context({ usage, busy, onCompact }: { usage: ContextUsage; busy: boolean; onCompact: () => void }) {
   const total = usage.parts.reduce((n, p) => n + p[1], 0) || 1;
-  const history = usage.parts[usage.parts.length - 1][1];
+  const limit = Math.max(1, usage.limit);
+  const lastPart = usage.parts[usage.parts.length - 1];
+  const history = lastPart ? lastPart[1] : 0;
   const pct = (n: number) => `${Math.round((n / total) * 100)}%`;
   return (
     <section className="ctx" aria-label="上下文">
@@ -993,14 +1459,14 @@ function Context({ usage, busy, onCompact }: { usage: ContextUsage; busy: boolea
         </button>
       </header>
       {/* 条的总长是上限，没用到的部分留空，一眼看得出离上限还有多远 */}
-      <div className="usage" role="img" aria-label={`用了上限的 ${Math.round((total / usage.limit) * 100)}%。${usage.parts.map(([name, n]) => `${name} ${pct(n)}`).join("，")}`}>
-        {usage.parts.map(([name, n], i) => n > 0 && <i key={name} style={{ flexGrow: n, background: CONTEXT_COLORS[i] }} />)}
-        {total < usage.limit && <i style={{ flexGrow: usage.limit - total, background: "none" }} />}
+      <div className="usage" role="img" aria-label={`用了上限的 ${Math.round((total / limit) * 100)}%。${usage.parts.map(([name, n]) => `${name} ${pct(n)}`).join("，")}`}>
+        {usage.parts.map(([name, n], i) => n > 0 && <i key={name} style={{ flexGrow: n, background: CONTEXT_COLORS[i % CONTEXT_COLORS.length] }} />)}
+        {total < limit && <i style={{ flexGrow: limit - total, background: "none" }} />}
       </div>
       <ul>
         {usage.parts.map(([name, n], i) => (
           <li key={name}>
-            <i style={{ background: CONTEXT_COLORS[i] }} />
+            <i style={{ background: CONTEXT_COLORS[i % CONTEXT_COLORS.length] }} />
             <span>{name}</span>
             <span>{tokens(n)}</span>
             <b>{pct(n)}</b>
@@ -1029,12 +1495,37 @@ function Thought({ text, live, label = "思考过程" }: { text: string; live?: 
   );
 }
 
-/** 一条回复下面：生成的图片，和默认收起的工具调用记录。 */
-function Tools({ tools, onZoom, fold }: { tools: ToolRecord[]; onZoom: (path: string) => void; fold?: boolean }) {
+/** 一条回复下面：生成的图片、显式暴露的工具失败条，和默认收起的工具调用记录。 */
+function Tools({
+  messageId, tools, onZoom, fold, onRetryImage,
+}: {
+  messageId: number;
+  tools: ToolRecord[];
+  onZoom: (path: string) => void;
+  fold?: boolean;
+  onRetryImage: (messageId: number, toolIndex: number, t: ToolRecord) => void;
+}) {
   if (!tools.length) return null;
+  const errors = tools.map((t, idx) => ({ t, idx })).filter(({ t }) => t.status === "error");
   return (
     <>
       {tools.map((t, i) => t.image && <ToolImage key={i} path={t.image} onZoom={onZoom} fold={fold} />)}
+      {errors.map(({ t, idx }) => {
+        const { body, resolved } = splitResolvedFooter(t.result);
+        return resolved ? (
+          <div key={`err-${idx}`} className="fail-strip resolved" role="status">
+            <i aria-hidden="true" />
+            <span><b>{resolved}</b>（原{toolName(t.name)}失败：{body.length > 100 ? `${body.slice(0, 100)}…` : body}）</span>
+            {t.name === "generate_image" && <button type="button" onClick={() => onRetryImage(messageId, idx, t)}>再次画图</button>}
+          </div>
+        ) : (
+          <div key={`err-${idx}`} className="fail-strip" role="status">
+            <i aria-hidden="true" />
+            <span><b>{toolName(t.name)}失败</b>：{body.length > 160 ? `${body.slice(0, 160)}…` : body}</span>
+            {t.name === "generate_image" && <button type="button" onClick={() => onRetryImage(messageId, idx, t)}>重新画图</button>}
+          </div>
+        );
+      })}
       <details className="tools">
         <summary>调用了 {tools.length} 次工具</summary>
         <ul>
@@ -1051,14 +1542,26 @@ function Tools({ tools, onZoom, fold }: { tools: ToolRecord[]; onZoom: (path: st
   );
 }
 
-function ToolImage({ path, onZoom, fold }: { path: string; onZoom: (path: string) => void; fold?: boolean }) {
-  const url = useImage(path);
-  // 图片被删了或挪走了就不显示，调用记录里还看得到
+function ToolImageBody({ path, onZoom, onFold }: { path: string; onZoom: (path: string) => void; onFold: () => void }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const inView = useInView(ref);
+  const url = useImage(path, inView);
+  // 还没滚入视口时留一个可观测锚点；图片被删了或挪走了加载失败后就不显示，调用记录里还看得到
+  if (!inView) return <span ref={ref} style={{ display: "inline-block", width: 1, height: 1 }} />;
   return url ? (
-    <Fold on={fold}>
+    <span className="fold">
       <button className="msg-img" aria-label="放大图片" onClick={() => onZoom(path)}><img src={url} alt="生成的图片" /></button>
-    </Fold>
+      <button className="unfold" onClick={onFold}>收起</button>
+    </span>
   ) : null;
+}
+
+function ToolImage({ path, onZoom, fold }: { path: string; onZoom: (path: string) => void; fold?: boolean }) {
+  // 折叠时不挂载 ToolImageBody，避免对历史原图发起 IPC 预加载
+  const [open, setOpen] = useState(!fold);
+  useEffect(() => setOpen(!fold), [fold]);
+  if (!open) return <button className="msg-img folded" onClick={() => setOpen(true)}>图片已折叠 · 点开看</button>;
+  return <ToolImageBody path={path} onZoom={onZoom} onFold={() => setOpen(false)} />;
 }
 
 /** 图片可以在对话里单独展开、收起。`on` 是设置里的默认值：开着就先折叠，改了设置所有图跟着回到默认。 */
@@ -1095,10 +1598,22 @@ interface Skin {
  * 选中的皮肤没有 `idle.png` 时用默认皮肤；默认皮肤也没有就拿 `avatar.png` 当平静那张；都没有时界面显示点阵脸。
  */
 function useSprites(slug: string | undefined, skin: string, refresh: unknown): { sprites: Sprites; skins: Skin[]; background?: string } {
-  const empty = { sprites: {}, skins: [] };
+  const empty = useMemo<{ sprites: Sprites; skins: Skin[]; background?: string }>(() => ({ sprites: {}, skins: [] }), []);
   const [state, setState] = useState<{ sprites: Sprites; skins: Skin[]; background?: string }>(empty);
+  const held = useRef<string[]>([]);
+
+  useEffect(() => () => {
+    held.current.forEach((u) => URL.revokeObjectURL(u));
+    held.current = [];
+  }, []);
+
   useEffect(() => {
-    if (!slug) return setState(empty);
+    if (!slug) {
+      setState(empty);
+      held.current.forEach((u) => URL.revokeObjectURL(u));
+      held.current = [];
+      return;
+    }
     let live = true;
     const urls: string[] = [];
     (async () => {
@@ -1119,20 +1634,33 @@ function useSprites(slug: string | undefined, skin: string, refresh: unknown): {
       const dir = dirOf(ids[at] ?? "");
       const named = SPRITES.filter((n) => files.includes(`${dir}${n}.png`)).map((n) => [n, `${dir}${n}.png`] as const);
       const list = ids.length ? named : files.includes("avatar.png") ? [["idle", "avatar.png"] as const] : [];
+      const loaded = await Promise.all(
+        list.map(async ([name, path]) => [name, await api.readRoleFile(slug, path)] as const),
+      );
+      if (!live) return;
       const sprites: Sprites = {};
-      for (const [name, path] of list) {
-        const url = URL.createObjectURL(new Blob([await api.readRoleFile(slug, path)], { type: "image/png" }));
+      for (const [name, bytes] of loaded) {
+        const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
         urls.push(url);
         sprites[name] = url;
       }
-      if (live) setState({ sprites, skins, background: metas[at]?.background });
-      else urls.forEach((u) => URL.revokeObjectURL(u));
-    })().catch(() => live && setState(empty));
+      const prev = held.current;
+      held.current = urls;
+      setState({ sprites, skins, background: metas[at]?.background });
+      prev.forEach((u) => URL.revokeObjectURL(u));
+    })().catch(() => {
+      urls.forEach((u) => URL.revokeObjectURL(u));
+      if (live) {
+        const prev = held.current;
+        held.current = [];
+        setState(empty);
+        prev.forEach((u) => URL.revokeObjectURL(u));
+      }
+    });
     return () => {
       live = false;
-      urls.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [slug, skin, refresh]);
+  }, [slug, skin, refresh, empty]);
   return state;
 }
 

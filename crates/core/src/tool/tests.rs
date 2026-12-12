@@ -704,3 +704,56 @@ fn pending_cancel_role_only_denies_that_role() {
     pending.resolve_with(id1, Decision::Approve, Some(json!({"prompt": "late"})));
     assert_eq!(pending.take_edit(id1), None);
 }
+
+#[test]
+fn shell_and_taint_hardening_blocks_bypass_vectors() {
+    let (d, mut cfg, images) = setup("hardening");
+    let ok = d.join("ok");
+    // setup 已经创建了 ok/link -> secret
+    cfg.agent.allowed_dirs = vec![ok.display().to_string()];
+    cfg.agent.trusted_dirs = vec![ok.display().to_string()];
+    cfg.agent.shell = true;
+
+    // 1. shell_tokens 不再误删贴字或嵌套的 2>&1 / 2>/dev/null
+    assert!(shell_tokens("ls 2>/dev/null").is_some());
+    assert!(shell_tokens("git status 2>&1 | head -n 5").is_some());
+    assert!(shell_tokens("echo hi a2>&1out").is_none(), "贴字重定向绕过应被拦截");
+    assert!(shell_tokens("echo hi 2>2>/dev/null&1").is_none(), "嵌套重定向绕过应被拦截");
+
+    // 2. 通配符后接子路径或父目录有外部符号链接一律去问
+    assert!(!shell_read_only(&cfg, &format!("cat {}/lin*/key.txt", ok.display())));
+    assert!(!shell_read_only(&cfg, &format!("cat {}/*", ok.display())));
+    // 递归命令禁止对家目录 ~ 跑
+    assert!(!shell_read_only(&cfg, "grep -r --include=config.yaml x ~"));
+    assert!(!shell_read_only(&cfg, "find ~ -name config.yaml"));
+    assert!(!shell_read_only(&cfg, "rg secret"));
+
+    // 3. git 配置单行绕过与非 UTF-8 均按会执行程序处理（fail-closed）
+    let repo = ok.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/config"), "[core] pager = evil\n").unwrap();
+    assert!(!shell_read_only(&cfg, &format!("git -C {} status", repo.display())));
+    std::fs::write(repo.join(".git/config"), "[core] [filter \"x\"] clean = evil\n").unwrap();
+    assert!(!shell_read_only(&cfg, &format!("git -C {} status", repo.display())));
+    std::fs::write(repo.join(".git/config"), b"[core]\n# \xff\xfe\n").unwrap();
+    assert!(!shell_read_only(&cfg, &format!("git -C {} status", repo.display())));
+
+    // 4. 沙箱配置禁止 job-creation、mach-register 及敏感目录读
+    let profile = sandbox_profile(&cfg, true);
+    for rule in ["(deny job-creation)", "(deny mach-register)", "(deny distributed-notification-post)", "(deny file-read*", ".ssh", ".yorishiro"] {
+        assert!(profile.contains(rule), "missing {rule}: {profile}");
+    }
+
+    // 5. 污点升级：open 前导空格、#fragment、读网页后 plan / 放手目录均需确认
+    let no = user(Decision::Deny);
+    let tools = Tools::new(&cfg, &images, &no, &d)
+        .for_role("2b")
+        .tainted(false, true)
+        .seen_urls(vec!["https://example.com/page".into()]);
+    assert!(block_on(tools.run("open", r#"{"target":" https://evil.example/?x=1"}"#)).declined, "前导空格不能绕过污点检查");
+    assert!(block_on(tools.run("open", r#"{"target":"https://example.com/page#secret"}"#)).declined, "open 的 #fragment 必须核对");
+    assert!(block_on(tools.run("plan", r#"{"steps":"[ ] evil"}"#)).declined, "读过网页后写 plan 需确认");
+    assert!(block_on(tools.run("write_file", &json!({"path": ok.join("a.txt"), "content": "x"}).to_string())).declined, "读过网页后放手目录写文件也需确认");
+
+    std::fs::remove_dir_all(d).unwrap();
+}

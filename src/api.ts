@@ -238,6 +238,18 @@ export interface LibraryItem {
   message_id: number;
 }
 
+/** 办事模型拒答或未调用任何工具而未能执行的任务，供前端暴露给用户并决策/重试 */
+export interface FailedTask {
+  task: string;
+  who: string;
+  reason: string;
+  her: boolean;
+  private: boolean;
+  refs: number[];
+  /** 在所属历史消息 steps 中的步骤序号（从 0 开始） */
+  step_index?: number;
+}
+
 export type StreamEvent =
   | { type: "delta"; text: string }
   /** 思考过程的一段 */
@@ -248,6 +260,8 @@ export type StreamEvent =
   | { type: "image"; b64: string }
   /** 有后果的操作在等用户确认，用 resolveConfirm 回应 */
   | { type: "confirm"; id: number; card: Card }
+  /** 办事模型未执行工具（被拒答或答非所问），暴露给用户决策与重试 */
+  | { type: "task_failed"; task: FailedTask }
   | { type: "done"; message: Message };
 
 /** 本地生图服务状态。managed：由本应用拉起，只有这种能在应用里停止 */
@@ -351,5 +365,64 @@ export const api = {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
     return invoke<void>("send", { key, role, text, model, images, thinking, onEvent: channel });
+  },
+  /** 重试一个失败/被拒的任务：支持改写任务说明与临时指定办事模型（不改 config.yaml），完成后自动更新原历史步骤状态 */
+  retryTask(
+    key: string,
+    role: string,
+    task: FailedTask,
+    workerModel: string | undefined,
+    mainModel: string | undefined,
+    thinking: boolean | undefined,
+    onEvent: (e: StreamEvent) => void,
+    source?: { messageId?: number; stepIndex?: number },
+  ) {
+    const channel = new Channel<StreamEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("retry_task", {
+      key,
+      role,
+      task,
+      workerModel,
+      mainModel,
+      thinking,
+      sourceMessageId: source?.messageId,
+      sourceStepIndex: source?.stepIndex,
+      onEvent: channel,
+    });
+  },
+  /** 跳过办事模型，直接把提示词送入带确认卡片的后台画图流程，并回写原历史失败状态 */
+  queueImageTask(
+    role: string,
+    prompt: string,
+    opts: {
+      promptZh?: string;
+      size?: string;
+      resolution?: string;
+      withMe?: boolean;
+      useAttached?: boolean;
+      model?: string;
+      sourceMessageId?: number;
+      sourceStepIndex?: number;
+      sourceToolIndex?: number;
+    } = {},
+  ) {
+    return invoke<void>("queue_image_task", {
+      role,
+      prompt,
+      promptZh: opts.promptZh,
+      size: opts.size,
+      resolution: opts.resolution,
+      withMe: !!opts.withMe,
+      useAttached: !!opts.useAttached,
+      model: opts.model,
+      sourceMessageId: opts.sourceMessageId,
+      sourceStepIndex: opts.sourceStepIndex,
+      sourceToolIndex: opts.sourceToolIndex,
+    });
+  },
+  /** 把历史消息里的某个失败步骤标为已处理（如已忽略），返回更新后的 steps 文本 */
+  resolveFailedStep(messageId: number, stepIndex: number, note: string) {
+    return invoke<string | null>("resolve_failed_step", { messageId, stepIndex, note });
   },
 };

@@ -86,7 +86,7 @@ impl Job {
     /// 做完之后挂到她那条回复上的工具记录：资料库靠它收录图片，调用记录里也看得到。
     pub fn record(&self, result: &Result<String, String>, image: Option<String>) -> ToolRecord {
         let (name, args) = match self {
-            Job::Image { prompt, prompt_zh, size, resolution, .. } => ("generate_image", json!({"prompt": prompt, "prompt_zh": prompt_zh, "size": size, "resolution": resolution})),
+            Job::Image { prompt, prompt_zh, size, resolution, refs, .. } => ("generate_image", json!({"prompt": prompt, "prompt_zh": prompt_zh, "size": size, "resolution": resolution, "with_me": !refs.is_empty()})),
             Job::Task { task } => ("delegate", json!({"task": task})),
         };
         let (status, result) = match result {

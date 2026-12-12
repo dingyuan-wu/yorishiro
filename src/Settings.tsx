@@ -1,4 +1,4 @@
-import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
+import { CSSProperties, memo, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { api, ChronicleEntry, Config, ConfigPatch, DataOverview, McpServer, GeneratedImage, ImageStatus, Model, Role, RoleData } from "./api";
 import { useAvatars } from "./avatars";
 import RoleEditor, { useArmed } from "./RoleEditor";
@@ -21,6 +21,8 @@ interface Props {
   roles: Role[];
   slug?: string;
   busy: boolean;
+  /** 正在回复中的角色，用于精确禁用对应角色的清空/重置按钮 */
+  replying?: string;
   onSwitch: (slug: string) => void;
   /** 当前角色的对话被清空了 */
   onReset: () => void;
@@ -68,19 +70,22 @@ const Keys = ({ keys }: { keys: string[] }) => (
   <span className="keys">{keys.map((k) => <span className="key" key={k}>{k}</span>)}</span>
 );
 
-export default function Settings({ open, onClose, prefs, setPrefs, toast, onReset, ...roleProps }: Props) {
+const Settings = memo(function Settings({ open, onClose, prefs, setPrefs, toast, onReset, replying, ...roleProps }: Props) {
   const [pane, setPane] = useState<Pane>("model");
   const [cfg, setCfg] = useState<Config>();
-  const fail = (e: unknown) => toast(String(e));
+  const fail = useCallback((e: unknown) => toast(String(e)), [toast]);
 
   // 每次打开都重读：配置文件可能在外面被改过。焦点移进设置里，不然还停在下面的输入框，接着打字回车就发出去了
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (open) {
-      api.getConfig().then(setCfg).catch(fail);
-      dialog.current?.focus();
-    }
-  }, [open]);
+    if (!open) return;
+    let active = true;
+    api.getConfig().then((c) => active && setCfg(c)).catch((e) => active && fail(e));
+    dialog.current?.focus();
+    return () => {
+      active = false;
+    };
+  }, [open, fail]);
 
   /** 保存成功返回 true；失败时提示原因并返回 false，调用方据此决定要不要收起表单 */
   const save = (patch: ConfigPatch) =>
@@ -153,7 +158,7 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
 
           {pane === "image" && cfg && <ImagePane cfg={cfg} save={save} active={open} />}
 
-          {pane === "mcp" && cfg && <McpPane cfg={cfg} save={save} fail={fail} />}
+          {pane === "mcp" && cfg && <McpPane cfg={cfg} save={save} fail={fail} active={open} />}
 
           {pane === "keys" && (
             <section className="pane">
@@ -165,14 +170,16 @@ export default function Settings({ open, onClose, prefs, setPrefs, toast, onRese
             </section>
           )}
 
-          {pane === "me" && <MePane fail={fail} toast={toast} />}
+          {pane === "me" && <MePane fail={fail} toast={toast} active={open} />}
 
-          {pane === "data" && <DataPane fail={fail} current={roleProps.slug} busy={roleProps.busy} onReset={onReset} toast={toast} />}
+          {pane === "data" && <DataPane fail={fail} current={roleProps.slug} replying={replying} onReset={onReset} toast={toast} active={open} />}
         </div>
       </div>
     </div>
   );
-}
+});
+
+export default Settings;
 
 type Save = (patch: ConfigPatch) => Promise<boolean>;
 const TOOL_LABELS: Record<string, string> = { write_file: "写文件", open: "打开网址或应用" };
@@ -198,11 +205,20 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
   const [reveal, setReveal] = useState(false);
   const [test, setTest] = useState<{ state: "idle" | "busy" | "ok" | "fail"; text: string }>({ state: "idle", text: "还没测过" });
   const [budget, setBudget] = useState(cfg.history_budget);
+  const [allowedDirs, setAllowedDirs] = useState(cfg.agent.allowed_dirs.join("\n"));
+  const [trustedDirs, setTrustedDirs] = useState(cfg.agent.trusted_dirs.join("\n"));
   const [armed, arm] = useArmed();
-  // 别处保存了设置（同一页的开关、滑块）时，正在编辑的那一行不跟着重置，不然没保存的改动就没了
+  // 别处保存了设置（同一页的开关、滑块）或外部重读配置时，同步未处于编辑态的列表与输入项
   useEffect(() => {
     if (open === null) setDraft(cfg.models);
-  }, [cfg]);
+  }, [cfg, open]);
+  useEffect(() => {
+    setBudget(cfg.history_budget);
+  }, [cfg.history_budget]);
+  const allowedKey = cfg.agent.allowed_dirs.join("\n");
+  const trustedKey = cfg.agent.trusted_dirs.join("\n");
+  useEffect(() => setAllowedDirs(allowedKey), [allowedKey]);
+  useEffect(() => setTrustedDirs(trustedKey), [trustedKey]);
 
   const frac = (v: number) => Math.min(1, Math.max(0, (v - BUDGET.min) / (BUDGET.max - BUDGET.min)));
   const commitBudget = (v = budget) => v !== cfg.history_budget && save({ history_budget: v });
@@ -274,7 +290,7 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
                   <button
                     className={armed === `m${i}` ? "btn warn" : "btn"}
                     disabled={cfg.models.length < 2}
-                    onClick={() => arm(`m${i}`, () => save({ models: cfg.models.filter((_, k) => k !== i) }).then(() => setOpen(null)))}
+                    onClick={() => arm(`m${i}`, () => save({ models: cfg.models.filter((_, k) => k !== i) }).then((ok) => ok && setOpen(null)))}
                   >
                     {armed === `m${i}` ? "确认删除" : "删除"}
                   </button>
@@ -412,11 +428,12 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             id="g-dirs"
             rows={3}
             spellCheck={false}
-            defaultValue={cfg.agent.allowed_dirs.join("\n")}
+            value={allowedDirs}
             placeholder={"留空则角色不能读写任何文件\n~/Documents/notes"}
+            onChange={(e) => setAllowedDirs(e.target.value)}
             onBlur={(e) => {
               const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
-              if (dirs.join("\n") !== cfg.agent.allowed_dirs.join("\n")) save({ agent_allowed_dirs: dirs });
+              if (dirs.join("\n") !== allowedKey) save({ agent_allowed_dirs: dirs });
             }}
           />
         </div>
@@ -426,11 +443,12 @@ function ModelPane({ cfg, save }: { cfg: Config; save: Save }) {
             id="g-trust"
             rows={3}
             spellCheck={false}
-            defaultValue={cfg.agent.trusted_dirs.join("\n")}
+            value={trustedDirs}
             placeholder={"在这些目录里写文件不再问；cd 进去跑的命令也不问，但放在沙箱里跑：不能联网，只能写这些目录\n~/code/some-project"}
+            onChange={(e) => setTrustedDirs(e.target.value)}
             onBlur={(e) => {
               const dirs = e.target.value.split("\n").map((l) => l.trim()).filter(Boolean);
-              if (dirs.join("\n") !== cfg.agent.trusted_dirs.join("\n")) save({ agent_trusted_dirs: dirs });
+              if (dirs.join("\n") !== trustedKey) save({ agent_trusted_dirs: dirs });
             }}
           />
         </div>
@@ -478,16 +496,39 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
   const [image, setImage] = useState<GeneratedImage>();
   const [error, setError] = useState<string>();
   const [showKey, setShowKey] = useState(false);
+  const [localUrl, setLocalUrl] = useState(cfg.image.url);
+  const [apiKey, setApiKey] = useState(cfg.image.api_key);
+  const [apiUrl, setApiUrl] = useState(cfg.image.api_url);
+  useEffect(() => setLocalUrl(cfg.image.url), [cfg.image.url]);
+  useEffect(() => setApiKey(cfg.image.api_key), [cfg.image.api_key]);
+  useEffect(() => setApiUrl(cfg.image.api_url), [cfg.image.api_url]);
   const cloud = API_IMAGE_MODELS.find((m) => m[0] === cfg.image.model);
   const local = IMAGE_MODELS.find((m) => m[0] === cfg.image.local_model);
 
-  // 只在这一页开着的时候轮询状态
+  // 只在这一页开着的时候串行轮询状态，避免慢请求堆积
   useEffect(() => {
     if (!active) return;
-    const refresh = () => api.imageStatus().then(setStatus, (e) => setError(String(e)));
-    refresh();
-    const t = setInterval(refresh, 2000);
-    return () => clearInterval(t);
+    let live = true;
+    let timer = 0;
+    const poll = () => {
+      api.imageStatus().then(
+        (s) => {
+          if (!live) return;
+          setStatus(s);
+          setError(undefined);
+        },
+        (e) => {
+          if (live) setError(String(e));
+        },
+      ).finally(() => {
+        if (live) timer = window.setTimeout(poll, 2000);
+      });
+    };
+    poll();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
   }, [active]);
 
   const hasKey = cfg.image.api_key.trim() !== "";
@@ -571,7 +612,7 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
         <div className="field">
           <label htmlFor="a-img">URL</label>
           <div className="in">
-            <input id="a-img" defaultValue={cfg.image.url} spellCheck={false} onBlur={(e) => e.target.value !== cfg.image.url && save({ image_url: e.target.value })} />
+            <input id="a-img" value={localUrl} spellCheck={false} onChange={(e) => setLocalUrl(e.target.value)} onBlur={(e) => e.target.value !== cfg.image.url && save({ image_url: e.target.value })} />
           </div>
         </div>
       </div>
@@ -588,9 +629,10 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
             <input
               id="a-img-key"
               type={showKey ? "text" : "password"}
-              defaultValue={cfg.image.api_key}
+              value={apiKey}
               placeholder="sk-..."
               spellCheck={false}
+              onChange={(e) => setApiKey(e.target.value)}
               onBlur={(e) => e.target.value.trim() !== cfg.image.api_key && save({ image_api_key: e.target.value.trim() })}
             />
             <button type="button" onClick={() => setShowKey((v) => !v)}>{showKey ? "隐藏" : "显示"}</button>
@@ -599,7 +641,7 @@ function ImagePane({ cfg, save, active }: { cfg: Config; save: Save; active: boo
         <div className="field">
           <label htmlFor="a-img-api">接口地址</label>
           <div className="in">
-            <input id="a-img-api" defaultValue={cfg.image.api_url} spellCheck={false} onBlur={(e) => e.target.value.trim() !== cfg.image.api_url && save({ image_api_url: e.target.value.trim() })} />
+            <input id="a-img-api" value={apiUrl} spellCheck={false} onChange={(e) => setApiUrl(e.target.value)} onBlur={(e) => e.target.value.trim() !== cfg.image.api_url && save({ image_api_url: e.target.value.trim() })} />
           </div>
         </div>
       </div>
@@ -627,12 +669,23 @@ const PART_COLORS = ["var(--ink)", "var(--red)", "#1F3FE0", "#0A7D4B", "#B5179E"
 
 /** 数据页：数据目录里有什么、各占多少，记忆和技能的内容。每次打开重新读。 */
 /** 用户档案：一段自己写的话，所有角色每轮都能看到 */
-function MePane({ fail, toast }: { fail: (e: unknown) => void; toast: (text: string) => void }) {
+function MePane({ fail, toast, active }: { fail: (e: unknown) => void; toast: (text: string) => void; active: boolean }) {
   const [text, setText] = useState("");
   const [saved, setSaved] = useState("");
+  const dirtyRef = useRef(false);
+  dirtyRef.current = text !== saved;
   useEffect(() => {
-    api.userProfile().then((t) => (setText(t), setSaved(t))).catch(fail);
-  }, []);
+    if (!active) return;
+    let live = true;
+    api.userProfile().then((t) => {
+      if (!live) return;
+      setSaved(t);
+      if (!dirtyRef.current) setText(t);
+    }).catch((e) => live && fail(e));
+    return () => {
+      live = false;
+    };
+  }, [active, fail]);
   return (
     <section className="pane">
       <header><h2 className="h">YOU</h2><p>写下你是谁：怎么称呼你、长什么样、做什么、喜欢什么。所有角色共用，每一轮都会整份发给模型，所以别太长，也别写不想发出去的东西。</p></header>
@@ -664,20 +717,28 @@ const Pct = ({ done, total }: { done: number; total: number }) => {
 };
 
 /** 数据页。第一层是全局的汇总和每个角色一行；点一行进到这个角色的摘要、完整记录、日子、记忆和定时任务 */
-function DataPane({ fail, current, busy, onReset, toast }: { fail: (e: unknown) => void; current?: string; busy: boolean; onReset: () => void; toast: (text: string) => void }) {
+function DataPane({ fail, current, replying, onReset, toast, active }: { fail: (e: unknown) => void; current?: string; replying?: string; onReset: () => void; toast: (text: string) => void; active: boolean }) {
   const [data, setData] = useState<DataOverview>();
   const [jobs, setJobs] = useState<Schedules>([]);
   const [drill, setDrill] = useState<string>();
   // 还没读到时给同一个空数组：每次给新的，头像就会一直重读
   const avatars = useAvatars(data?.roles ?? NO_ROLES, data);
-  function load() {
+  const load = useCallback(() => {
     api.dataOverview().then(setData).catch(fail);
     api.schedules().then(setJobs).catch(fail);
-  }
-  useEffect(load, []);
+  }, [fail]);
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    api.dataOverview().then((d) => live && setData(d)).catch((e) => live && fail(e));
+    api.schedules().then((j) => live && setJobs(j)).catch((e) => live && fail(e));
+    return () => {
+      live = false;
+    };
+  }, [active, fail]);
   const role = data?.roles.find((r) => r.slug === drill);
   if (role) {
-    return <RoleDetail role={role} avatar={avatars[role.slug]} current={current} busy={busy} jobs={jobs} setJobs={setJobs} back={() => (setDrill(undefined), load())} onReset={onReset} fail={fail} toast={toast} />;
+    return <RoleDetail role={role} avatar={avatars[role.slug]} current={current} replying={replying} jobs={jobs} setJobs={setJobs} back={() => (setDrill(undefined), load())} onChanged={load} onReset={onReset} fail={fail} toast={toast} />;
   }
   const total = data?.parts.reduce((n, p) => n + p[1], 0) ?? 0;
   const images = data?.parts.find((p) => p[0] === "图片")?.[2] ?? 0;
@@ -697,11 +758,11 @@ function DataPane({ fail, current, busy, onReset, toast }: { fail: (e: unknown) 
             <button className="btn" onClick={() => api.openDataDir().catch(fail)}>在访达中显示</button>
           </Row>
           <div className="usage" role="img" aria-label={data.parts.map(([name, bytes]) => `${name} ${size(bytes)}`).join("，")}>
-            {data.parts.map(([name, bytes], i) => bytes > 0 && <i key={name} style={{ flexGrow: bytes, background: PART_COLORS[i] }} />)}
+            {data.parts.map(([name, bytes], i) => bytes > 0 && <i key={name} style={{ flexGrow: bytes, background: PART_COLORS[i % PART_COLORS.length] }} />)}
           </div>
           <ul className="usage-key">
             {data.parts.map(([name, bytes], i) => (
-              <li key={name}><i style={{ background: PART_COLORS[i] }} />{name}<span>{size(bytes)}</span></li>
+              <li key={name}><i style={{ background: PART_COLORS[i % PART_COLORS.length] }} />{name}<span>{size(bytes)}</span></li>
             ))}
           </ul>
 
@@ -737,26 +798,31 @@ function DataPane({ fail, current, busy, onReset, toast }: { fail: (e: unknown) 
 }
 
 /** 数据页里一个角色的详情：每类数据一个折叠条，收起时一行写着概况 */
-function RoleDetail({ role, avatar, current, busy, jobs, setJobs, back, onReset, fail, toast }: {
-  role: DataOverview["roles"][number]; avatar?: string; current?: string; busy: boolean; jobs: Schedules; setJobs: (f: (l: Schedules) => Schedules) => void;
-  back: () => void; onReset: () => void; fail: (e: unknown) => void; toast: (text: string) => void;
+function RoleDetail({ role, avatar, current, replying, jobs, setJobs, back, onChanged, onReset, fail, toast }: {
+  role: DataOverview["roles"][number]; avatar?: string; current?: string; replying?: string; jobs: Schedules; setJobs: (f: (l: Schedules) => Schedules) => void;
+  back: () => void; onChanged: () => void; onReset: () => void; fail: (e: unknown) => void; toast: (text: string) => void;
 }) {
   const [rd, setRd] = useState<RoleData>();
   const [open, setOpen] = useState<Record<string, boolean>>({ summary: true });
-  const reload = () => api.roleData(role.slug).then(setRd).catch(fail);
+  const reload = useCallback(() => api.roleData(role.slug).then(setRd).catch(fail), [role.slug, fail]);
   useEffect(() => {
-    reload();
-  }, [role.slug]);
+    let live = true;
+    api.roleData(role.slug).then((d) => live && setRd(d)).catch((e) => live && fail(e));
+    return () => {
+      live = false;
+    };
+  }, [role.slug, fail]);
   const [armed, arm] = useArmed();
   const who = role.name;
-  // 只有当前正在聊的角色，前端知道她忙不忙；别的角色在忙时由后端拒绝
   const isCurrent = role.slug === current;
+  const isReplying = role.slug === replying;
   const mine = jobs.filter((j) => j.role === role.slug);
   async function reset(memory: boolean) {
     try {
       const n = await api.resetRole(role.slug, memory);
       if (isCurrent) onReset();
       await reload();
+      onChanged();
       toast(memory ? `和${who}的对话和记忆都清空了` : `清空了 ${n} 条消息`);
     } catch (e) {
       fail(e);
@@ -855,8 +921,8 @@ function RoleDetail({ role, avatar, current, busy, jobs, setJobs, back, onReset,
       )}
       <div className="dp-danger">
         <div><b>清空和{who}的对话</b><small>清空对话只删消息、摘要和任务清单，她还记得长期记忆和完整记录里的事；全部重置连记忆、完整记录、她的日子和心情一起删，像刚认识一样。删了找不回来</small></div>
-        <button className={armed === "clear" ? "btn warn" : "btn"} disabled={busy && isCurrent} onClick={() => arm("clear", () => reset(false))}>{armed === "clear" ? "再点一次确认" : "清空对话"}</button>
-        <button className={armed === "reset" ? "btn warn" : "btn"} disabled={busy && isCurrent} onClick={() => arm("reset", () => reset(true))}>{armed === "reset" ? "再点一次确认" : "全部重置"}</button>
+        <button className={armed === "clear" ? "btn warn" : "btn"} disabled={isReplying} onClick={() => arm("clear", () => reset(false))}>{armed === "clear" ? "再点一次确认" : "清空对话"}</button>
+        <button className={armed === "reset" ? "btn warn" : "btn"} disabled={isReplying} onClick={() => arm("reset", () => reset(true))}>{armed === "reset" ? "再点一次确认" : "全部重置"}</button>
       </div>
     </section>
   );
@@ -929,7 +995,7 @@ const fromDraft = (d: McpDraft, base?: McpServer): McpServer => ({
 });
 
 /** 外部工具服务（MCP）：加、改、删、开关、试连。 */
-function McpPane({ cfg, save, fail }: { cfg: Config; save: (p: ConfigPatch) => Promise<boolean>; fail: (e: unknown) => void }) {
+function McpPane({ cfg, save, fail, active }: { cfg: Config; save: (p: ConfigPatch) => Promise<boolean>; fail: (e: unknown) => void; active: boolean }) {
   const servers = cfg.mcp ?? [];
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.mcpStatus>>>([]);
   const [connecting, setConnecting] = useState(false);
@@ -939,12 +1005,21 @@ function McpPane({ cfg, save, fail }: { cfg: Config; save: (p: ConfigPatch) => P
   const [test, setTest] = useState<{ state: "idle" | "busy" | "ok" | "fail"; text: string }>({ state: "idle", text: "还没测过" });
   const [armed, arm] = useArmed();
 
-  const refresh = (again: boolean) => {
+  const refresh = useCallback((again: boolean) => {
     setConnecting(true);
     api.mcpStatus(again).then(setStatus).catch(fail).finally(() => setConnecting(false));
-  };
-  // 配置变了（保存、开关、删除）就重新看一遍状态
-  useEffect(() => refresh(false), [JSON.stringify(servers)]);
+  }, [fail]);
+  // 配置变了（保存、开关、删除）或重新打开设置就重新看一遍状态
+  const serversKey = JSON.stringify(servers);
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    setConnecting(true);
+    api.mcpStatus(false).then((s) => live && setStatus(s)).catch((e) => live && fail(e)).finally(() => live && setConnecting(false));
+    return () => {
+      live = false;
+    };
+  }, [active, serversKey, fail]);
 
   const edit = (i: number | null) => {
     setOpen(i);

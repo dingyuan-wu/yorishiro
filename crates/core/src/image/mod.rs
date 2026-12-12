@@ -197,7 +197,12 @@ fn request_body(model: &str, req: &ImageRequest) -> serde_json::Value {
 }
 
 fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// 进程组里是不是还有任意进程活着（避免组长 uv 先退、python 子进程还在推理时漏发 SIGKILL）
+fn group_alive(pgid: i32) -> bool {
+    pgid > 0 && unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 pub struct ImageServer {
@@ -209,6 +214,8 @@ pub struct ImageServer {
     pid: Mutex<Option<i32>>,
     /// 管理的进程意外退出的说明
     exit_error: Mutex<Option<String>>,
+    /// 串行化 start()，防并发 autostart 同时拉起两个生图进程留下孤儿
+    starting: tokio::sync::Mutex<()>,
 }
 
 impl ImageServer {
@@ -228,6 +235,7 @@ impl ImageServer {
             images_dir: dir.join("images"),
             pid: Mutex::new(adopted),
             exit_error: Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -261,6 +269,7 @@ impl ImageServer {
 
     /// 拉起服务，不等就绪。已经在跑（无论是不是本应用拉起的）就什么都不做。
     pub async fn start(&self, cfg: &ImageConfig) -> Result<()> {
+        let _lock = self.starting.lock().await;
         if self.managed_pid().is_some() || health(cfg).await.is_some() {
             return Ok(());
         }
@@ -310,45 +319,54 @@ impl ImageServer {
         }
     }
 
-    /// 停止本应用拉起的服务：先 SIGTERM 整个进程组，3 秒没退再 SIGKILL。
+    /// 停止本应用拉起的服务：先核对确实是 mflux-server 再 SIGTERM 整个进程组，3 秒仍有组内进程存活再 SIGKILL。
     /// 不是本应用拉起的服务不处理。
     pub fn stop(&self) {
         let Some(pid) = self.managed_pid() else { return };
-        unsafe { libc::killpg(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if alive(pid) {
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
-        }
+        // 先清记录，并再次确认 PID 未被操作系统复用给别的进程
         if let Ok(mut g) = self.pid.lock() {
-            *g = None;
+            if *g == Some(pid) {
+                *g = None;
+            }
         }
         let _ = std::fs::remove_file(&self.pid_file);
+        if !is_server_process(pid) {
+            return;
+        }
+        unsafe { libc::killpg(pid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while group_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if group_alive(pid) {
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
     }
 }
 
-/// 防止 pid 被别的进程复用后误杀：认回前确认命令行确实是 mflux-server。
+/// 防止 pid 被别的进程复用后误杀：认回和停止前确认命令行确实是 mflux-server/server.py。
 fn is_server_process(pid: i32) -> bool {
-    Command::new("ps")
+    if pid <= 0 {
+        return false;
+    }
+    Command::new("/bin/ps")
         .args(["-o", "command=", "-p", &pid.to_string()])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("server.py"))
+        .map(|o| {
+            let cmd = String::from_utf8_lossy(&o.stdout);
+            cmd.contains("mflux-server") && cmd.contains("server.py")
+        })
         .unwrap_or(false)
 }
 
 /// 服务就绪时返回模型是否已加载；连不上返回 None。
 async fn health(cfg: &ImageConfig) -> Option<bool> {
-    let v: serde_json::Value = reqwest::Client::new()
-        .get(format!("{}/health", cfg.url.trim_end_matches('/')))
-        .timeout(Duration::from_secs(1))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(1)).build().ok()?;
+    let resp = client.get(format!("{}/health", cfg.url.trim_end_matches('/'))).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
     (v["status"] == "ok").then(|| v["model_loaded"].as_bool().unwrap_or(false))
 }
 
@@ -360,6 +378,9 @@ pub static LOCAL_BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageRequest, role: &str) -> Result<Vec<Image>> {
     if req.prompt.trim().is_empty() {
         return Err(Error::Msg("提示词不能为空".into()));
+    }
+    if !role.is_empty() && !role.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(Error::Msg("角色目录名不对".into()));
     }
     let dir = server.images_dir.join(role);
     if is_api(&cfg.model) {
@@ -374,33 +395,43 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     }
 
     let _busy = LOCAL_BUSY.lock().await;
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(600)).build()?;
+    let resp = client
         .post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/')))
-        .timeout(Duration::from_secs(600))
         .json(&request_body(cfg.active_model(), req))
         .send()
         .await?;
     let status = resp.status();
-    let v: serde_json::Value = resp.json().await?;
+    let v: serde_json::Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
         let msg = v["error"]["message"].as_str().unwrap_or("未知错误");
         return Err(Error::Msg(format!("生图失败（{status}）：{msg}")));
     }
     let mut images: Vec<Image> = serde_json::from_value(v["data"].clone())?;
     for img in &mut images {
-        move_into(img, &dir)?;
+        move_into(img, &server.images_dir, &dir)?;
     }
     Ok(images)
 }
 
 /// 本地服务把图存在它自己的输出目录（`images/`）里，挪进这个角色的目录。
-fn move_into(img: &mut Image, dir: &Path) -> Result<()> {
+/// 校验源路径确实是 `images_root` 下的常规文件，避免不可信服务返回外部路径导致误移
+fn move_into(img: &mut Image, images_root: &Path, dir: &Path) -> Result<()> {
     let from = PathBuf::from(&img.path);
     let Some(name) = from.file_name() else { return Ok(()) };
+    let meta = std::fs::symlink_metadata(&from)?;
+    if !meta.file_type().is_file() {
+        return Err(Error::Msg("生图服务返回的路径不是常规文件".into()));
+    }
+    let real_root = images_root.canonicalize()?;
+    let real_from = from.canonicalize()?;
+    if !real_from.starts_with(&real_root) {
+        return Err(Error::Msg("生图服务返回的路径不在图片目录内".into()));
+    }
     let to = dir.join(name);
     if from != to {
         std::fs::create_dir_all(dir)?;
-        std::fs::rename(&from, &to).or_else(|_| std::fs::copy(&from, &to).and_then(|_| std::fs::remove_file(&from)))?;
+        std::fs::rename(&real_from, &to).or_else(|_| std::fs::copy(&real_from, &to).and_then(|_| std::fs::remove_file(&real_from)))?;
         img.path = to.display().to_string();
     }
     Ok(())
@@ -438,9 +469,16 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("a.png"), "x").unwrap();
         let mut img = Image { path: home.join("a.png").display().to_string(), seed: 0, b64: String::new() };
-        move_into(&mut img, &home.join("claude")).unwrap();
+        move_into(&mut img, &home, &home.join("claude")).unwrap();
         assert_eq!(img.path, home.join("claude/a.png").display().to_string());
         assert!(Path::new(&img.path).exists() && !home.join("a.png").exists());
+        // 图片根目录外的文件不允许挪进来
+        let outside = std::env::temp_dir().join(format!("yori-outside-{}.png", std::process::id()));
+        std::fs::write(&outside, b"secret").unwrap();
+        let mut bad = Image { path: outside.display().to_string(), seed: 0, b64: String::new() };
+        assert!(move_into(&mut bad, &home, &home.join("claude")).is_err());
+        assert!(outside.exists());
+        std::fs::remove_file(outside).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
 

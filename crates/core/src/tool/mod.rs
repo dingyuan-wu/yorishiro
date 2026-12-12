@@ -36,7 +36,7 @@ use drawing::STARTED;
 pub(crate) use files::expand;
 use plan::write_plan;
 pub use plan::{clear_plan, open_plan, plan_file};
-pub(crate) use web::fetch_url;
+pub(crate) use web::{fetch_bytes_public, fetch_url};
 
 /// 返回给模型的内容超过这么多字符就截断
 const MAX_OUTPUT_CHARS: usize = 4000;
@@ -262,7 +262,7 @@ pub fn taint<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -
     records.into_iter().filter(|r| r.status == "ok").fold((false, false), |(local, web), r| {
         let n = r.name.as_str();
         (
-            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search"),
+            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "schedule_list" | "feishu_chats" | "feishu_messages" | "feishu_search" | "delegate"),
             web || matches!(n, "fetch_url" | "web_search" | "delegate") || n.starts_with("mcp_"),
         )
     })
@@ -381,9 +381,12 @@ impl<'a, A: Approver> Tools<'a, A> {
         }
     }
 
-    /// 这个网址是不是用户给过、之前的结果里出现过的。末尾的 / 和 # 后面的不算
-    fn seen(&self, url: &str) -> bool {
-        let norm = |u: &str| u.split('#').next().unwrap_or_default().trim_end_matches('/').to_string();
+    /// 这个网址是不是用户给过、之前的结果里出现过的。`keep_fragment` 为真时保留 `#...`（浏览器 `open` 页面的 JS 可读 `location.hash`）
+    fn seen(&self, url: &str, keep_fragment: bool) -> bool {
+        let norm = |u: &str| {
+            let base = if keep_fragment { u } else { u.split('#').next().unwrap_or_default() };
+            base.trim_end_matches('/').to_string()
+        };
         let url = norm(url.trim());
         self.seen.lock().is_ok_and(|seen| seen.iter().any(|u| norm(u) == url))
     }
@@ -490,16 +493,15 @@ impl<'a, A: Approver> Tools<'a, A> {
             return Output::err(format!("the service `{}` is no longer configured.", tool.server));
         };
         // 服务声明只读的直接调；别的都当作会改东西，先问，可以选以后不再问。
-        // 读过本机数据之后，往外发的任何调用都要问（参数里可能带着本机的内容）
-        let risk = if self.read_local.load(Ordering::SeqCst) { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
+        // 读过本机数据或网页之后，往外发的任何外部工具调用都要问（参数里可能带着本机内容或受网页指令诱导）
+        let tainted = self.read_local.load(Ordering::SeqCst) || self.read_web.load(Ordering::SeqCst);
+        let risk = if tainted { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
         let skip = risk == Risk::Write && !self.unattended && self.cfg.agent.auto_approve.contains(&tool.name);
-        // 外部服务的输出和网页一样，可能藏着给模型的指令
-        self.read_web.store(true, Ordering::SeqCst);
         if risk != Risk::Read && !skip {
             let shown: String = args.to_string().chars().take(400).collect();
             let mut lines = vec![("服务".to_string(), tool.server.clone()), ("工具".to_string(), tool.remote.clone()), ("参数".to_string(), shown)];
             if risk == Risk::External {
-                lines.push(("为什么问".into(), "这一轮里已经读过本机的数据，往外发之前需要你确认".into()));
+                lines.push(("为什么问".into(), "这一轮里已经读过本机数据或网页，调用外部工具前需要你确认".into()));
             }
             let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write, editable: false, sizes: vec![], size: String::new(), resolutions: vec![], resolution: String::new() };
             if self.approver.ask(card).await == Decision::Deny {
@@ -508,6 +510,8 @@ impl<'a, A: Approver> Tools<'a, A> {
         }
         let mut out = match tokio::time::timeout(Duration::from_secs(90), crate::mcp::call(server, &tool.remote, &args)).await {
             Ok(Ok(text)) => {
+                // 外部服务的输出和网页一样，可能藏着给模型的指令
+                self.read_web.store(true, Ordering::SeqCst);
                 self.remember_urls(&text);
                 Output::ok(truncate(text))
             }
@@ -550,35 +554,38 @@ impl<'a, A: Approver> Tools<'a, A> {
         let s = |k: &str| args[k].as_str().unwrap_or_default();
 
         // 要不要先问用户。等用户的时间不算进工具的超时
-        let read_only_shell = name == "run_shell" && shell_read_only(self.cfg, s("command"));
-        // 完全放手的目录里的命令不问，但放进沙箱跑；模型说要出沙箱（联网、写别处）就照常问
-        let sandboxed = name == "run_shell" && !read_only_shell && !self.unattended && !args["outside_sandbox"].as_bool().unwrap_or(false) && shell_in_trusted(self.cfg, s("command"));
         let (local, web) = (self.read_local.load(Ordering::SeqCst), self.read_web.load(Ordering::SeqCst));
+        let read_only_shell = name == "run_shell" && shell_read_only(self.cfg, s("command"));
+        // 完全放手的目录里的命令不问，但放进沙箱跑；读过网页之后或模型说要出沙箱（联网、写别处）就照常问
+        let sandboxed = name == "run_shell" && !read_only_shell && !self.unattended && !web && !args["outside_sandbox"].as_bool().unwrap_or(false) && shell_in_trusted(self.cfg, s("command"));
         let url = match name {
-            "fetch_url" => Some(s("url")),
-            "open" if is_url(s("target")) => Some(s("target")),
+            "fetch_url" => Some((s("url").trim(), false)),
+            "open" if is_url(s("target").trim()) => Some((s("target").trim(), true)),
             _ => None,
         };
         // 因为读过什么才要问的：这种卡片不给「以后不再问」，免得点一次这道防线就没了
         let escalated = if (local && (matches!(name, "fetch_url" | "web_search" | "delegate") || url.is_some()))
-            // 读过网页之后，网址只能去用户给过的、之前的结果里出现过的：网页让她自己拼出来的网址里可能带着上下文里的私事。
+            // 读过网页之后，网址只能去用户给过的、之前的结果里出现过的（open 还要核对 #fragment）：网页让她自己拼出来的网址里可能带着上下文里的私事。
             // 交给帮手的任务同理（帮手会联网）。搜索词只发给搜索服务，不发给网页的主人，照常
-            || (web && (name == "delegate" || url.is_some_and(|u| !self.seen(u))))
+            || (web && (name == "delegate" || url.is_some_and(|(u, keep_frag)| !self.seen(u, keep_frag))))
         {
             Some(Risk::External)
-        } else if ((local || web || self.unattended) && matches!(name, "memory_write" | "chronicle_write" | "schedule_add")) || (self.unattended && matches!(name, "schedule_cancel" | "delegate")) {
+        } else if ((local || web || self.unattended) && matches!(name, "memory_write" | "chronicle_write" | "schedule_add" | "plan"))
+            || ((web || self.unattended) && name == "schedule_cancel")
+            || (self.unattended && name == "delegate")
+        {
             // 读过本机数据、网页（文件、飞书、日历邀请里都可能藏着指令）之后，长期留下来的东西先问：
-            // 记忆每轮都带，定时任务到点会自己去做。没人看着的时候这些都不做，免得到点的任务再给自己续上
+            // 记忆和任务清单每轮都带，定时任务到点会自己去做。没人看着的时候这些都不做，免得到点的任务再给自己续上
             Some(Risk::Write)
         } else {
             None
         };
-        let risk = escalated.unwrap_or(if read_only_shell || sandboxed || (name == "write_file" && !self.unattended && trusted(self.cfg, s("path"))) {
+        let risk = escalated.unwrap_or(if read_only_shell || sandboxed || (name == "write_file" && !self.unattended && !web && trusted(self.cfg, s("path"))) {
             Risk::Read
         } else {
             spec.risk
         });
-        let skip = risk == Risk::Write && escalated.is_none() && !self.unattended && self.cfg.agent.auto_approve.iter().any(|n| n == name);
+        let skip = risk == Risk::Write && escalated.is_none() && !self.unattended && !web && self.cfg.agent.auto_approve.iter().any(|n| n == name);
         // 正常对话且有后台时，画图不在这一轮里阻塞等用户确认：这里仍先跑 card() 校验词数与中文，
         // 通过后把卡片交给后台任务发全局事件等用户点。主动开口（unattended）不走这里，继续走 Allow 直接画
         let deferred_image = name == "generate_image" && self.background.is_some() && !self.unattended;
@@ -637,7 +644,7 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "web_search" => web_search(&self.cfg.agent.search_url, &self.cfg.agent.search_key, s("query")).await,
                 "schedule_add" => crate::schedule::add(self.home, self.role, s("when"), s("repeat"), s("text"), unix_now()),
                 "schedule_list" => Ok(crate::schedule::describe(self.home, self.role)),
-                "schedule_cancel" => crate::schedule::cancel(self.home, args["id"].as_u64().unwrap_or(0)),
+                "schedule_cancel" => crate::schedule::cancel(self.home, Some(self.role), args["id"].as_u64().unwrap_or(0)),
                 "calendar_events" => calendar(self.home, &["events", s("from"), s("to")]).await,
                 "calendar_add" => calendar(self.home, &["add-event", s("title"), s("start"), s("end")]).await,
                 "todo_list" => calendar(self.home, &["todos"]).await,
@@ -674,14 +681,16 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(out) => out,
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
-        // 记忆、完整记录里是用户的私事，读过它也算读过本机数据
-        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "feishu_chats" | "feishu_messages" | "feishu_search") {
+        // 记忆、完整记录、帮手（能读本机文件）都可能带出用户的私事，读过它们都算读过本机数据
+        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "schedule_list" | "feishu_chats" | "feishu_messages" | "feishu_search" | "delegate") {
             self.read_local.store(true, Ordering::SeqCst);
         }
         if out.ok && matches!(name, "fetch_url" | "web_search" | "delegate") {
             self.read_web.store(true, Ordering::SeqCst);
-            // 结果里的网址之后可以直接去（搜到的、页面上链接的）
-            self.remember_urls(&out.text);
+            // 结果里的网址之后可以直接去（搜到的、页面上链接的）；帮手可能读过本机文件，不把它的输出自动放进白名单
+            if name != "delegate" {
+                self.remember_urls(&out.text);
+            }
         }
         // 技能的说明要完整给到模型，不受输出长度的限制
         if name != "skill" {

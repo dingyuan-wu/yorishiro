@@ -15,8 +15,10 @@ enum Event {
     Text(String),
     /// 思考过程的一段（会思考的模型在正文之前给出）
     Thinking(String),
-    /// 工具调用的一个分片：第几个调用，以及这一片带来的 id / 名字 / 参数片段
-    Tool { index: usize, id: String, name: String, args: String },
+    /// 工具调用的一个分片：第几个调用（有的服务不带 index），以及这一片带来的 id / 名字 / 参数片段
+    Tool { index: Option<usize>, id: String, name: String, args: String },
+    /// 服务端在 HTTP 200 SSE 流里返回的错误帧
+    Error(String),
     Done,
 }
 
@@ -42,6 +44,11 @@ fn drain_lines(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
     lines
 }
 
+/// 单次回复最多接受多少个工具调用分片下标，防异常大 index 溢出或 OOM
+const MAX_TOOL_CALLS: usize = 64;
+/// 流式读取相邻两个分片之间的最长等待时间，防连接半开永久卡住全局队锁
+const READ_TIMEOUT: Duration = Duration::from_secs(240);
+
 /// 一行 SSE 里可能同时有文字和多个工具调用分片。
 fn parse_line(line: &str) -> Vec<Event> {
     let Some(data) = line.strip_prefix("data:").map(str::trim_start) else { return vec![] };
@@ -49,6 +56,10 @@ fn parse_line(line: &str) -> Vec<Event> {
         return vec![Event::Done];
     }
     let Ok(v) = serde_json::from_str::<Value>(data) else { return vec![] };
+    if !v["error"].is_null() {
+        let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v["error"].to_string());
+        return vec![Event::Error(msg)];
+    }
     let delta = &v["choices"][0]["delta"];
     let mut out = vec![];
     // 各家的字段名不一样：oMLX / vLLM / DeepSeek 用 reasoning_content，有的用 reasoning
@@ -60,9 +71,9 @@ fn parse_line(line: &str) -> Vec<Event> {
     }
     for (i, call) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let index = call["index"].as_u64().and_then(|n| usize::try_from(n).ok()).or_else(|| (i > 0).then_some(i));
         out.push(Event::Tool {
-            // 有的服务不带 index，就按它在这一片里的位置算
-            index: call["index"].as_u64().map_or(i, |n| n as usize),
+            index,
             id: s(&call["id"]),
             name: s(&call["function"]["name"]),
             args: s(&call["function"]["arguments"]),
@@ -72,11 +83,26 @@ fn parse_line(line: &str) -> Vec<Event> {
 }
 
 /// 把分片并进第 `index` 个调用：id 和名字只在第一片出现，参数是一段段拼起来的。
-fn merge(calls: &mut Vec<ToolCall>, index: usize, id: String, name: String, args: String) {
-    if calls.len() <= index {
-        calls.resize_with(index + 1, ToolCall::default);
+fn merge(calls: &mut Vec<ToolCall>, index: Option<usize>, id: String, name: String, args: String) {
+    let idx = match index {
+        Some(n) if n < MAX_TOOL_CALLS => n,
+        Some(_) => return,
+        None => {
+            // 服务端省略 index 时：新分片带着不同的非空 id 就当作新调用，否则续接最后一条
+            if !id.is_empty() && calls.last().is_some_and(|c| !c.id.is_empty() && c.id != id) {
+                if calls.len() >= MAX_TOOL_CALLS {
+                    return;
+                }
+                calls.len()
+            } else {
+                calls.len().saturating_sub(1)
+            }
+        }
+    };
+    if calls.len() <= idx {
+        calls.resize_with(idx + 1, ToolCall::default);
     }
-    let call = &mut calls[index];
+    let call = &mut calls[idx];
     if !id.is_empty() {
         call.id = id;
     }
@@ -84,20 +110,34 @@ fn merge(calls: &mut Vec<ToolCall>, index: usize, id: String, name: String, args
     call.arguments.push_str(&args);
 }
 
+fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"))
+}
+
 fn request(cfg: &Config, mut body: Value) -> Result<reqwest::RequestBuilder> {
     if cfg.model.is_empty() {
         return Err(Error::Msg("还没配置模型：请在设置里填模型名".into()));
     }
-    // 这个模型配的额外参数原样并进请求体（比如关掉思考的开关）
+    // 这个模型配的额外参数原样并进请求体（比如关掉思考的开关），但不允许覆写核心控制字段
     if let (Some(body), Ok(Value::Object(extra))) = (body.as_object_mut(), serde_json::to_value(&cfg.extra)) {
-        body.extend(extra);
+        for (k, v) in extra {
+            if !matches!(k.as_str(), "model" | "messages" | "stream" | "tools") {
+                body.insert(k, v);
+            }
+        }
     }
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()?
-        .post(format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')))
-        .bearer_auth(&cfg.api_key)
-        .json(&body))
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(READ_TIMEOUT);
+    if is_loopback(&cfg.base_url) {
+        builder = builder.no_proxy();
+    }
+    let mut req = builder.build()?.post(format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(cfg.api_key.trim());
+    }
+    Ok(req)
 }
 
 async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -105,8 +145,16 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
         return Ok(resp);
     }
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    Err(Error::Msg(format!("模型接口返回 {status}：{body}")))
+    let mut buf = vec![];
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let left = 4096usize.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..chunk.len().min(left)]);
+        if buf.len() >= 4096 {
+            break;
+        }
+    }
+    Err(Error::Msg(format!("模型接口返回 {status}：{}", String::from_utf8_lossy(&buf))))
 }
 
 /// 测试连接：发一个只要 1 个 token 的请求，通了就算成功。
@@ -175,16 +223,16 @@ pub async fn stream_pieces(
     let mut cancel = pin!(cancel);
     let mut reply = Reply::default();
     let req = request(cfg, body)?;
-    let local = ["127.0.0.1", "localhost"].iter().any(|h| cfg.base_url.contains(h));
+    let local = is_loopback(&cfg.base_url);
     let send = pin!(async {
         if local {
             drop(crate::image::LOCAL_BUSY.lock().await); // 本机正在生图就等它画完
         }
-        req.send().await
+        check(req.send().await?).await
     });
-    // 等首个响应的这段（本地模型可能要加载好一会儿）也要能取消
+    // 等首个响应及错误体读取的这段（本地模型可能要加载好一会儿）也要能取消
     let resp = match select(send, cancel.as_mut()).await {
-        Either::Left((resp, _)) => check(resp?).await?,
+        Either::Left((resp, _)) => resp?,
         Either::Right(_) => return Ok(Reply { cancelled: true, ..reply }),
     };
 
@@ -192,16 +240,11 @@ pub async fn stream_pieces(
     // 响应的开头留一份，模型什么都没说时放进报错里，方便看服务端到底回了什么
     let mut head = vec![];
     let mut bytes = resp.bytes_stream();
-    let mut ended = false;
     'read: loop {
-        let chunk = match select(bytes.next(), cancel.as_mut()).await {
-            Either::Left((Some(chunk), _)) => chunk?.to_vec(),
-            // 流结束了：最后一行可能没有换行符，补一个让它也被处理
-            Either::Left((None, _)) if !ended => {
-                ended = true;
-                b"\n".to_vec()
-            }
-            Either::Left((None, _)) => break,
+        let (chunk, eof) = match select(bytes.next(), cancel.as_mut()).await {
+            Either::Left((Some(chunk), _)) => (chunk?.to_vec(), false),
+            // 流结束了：最后一行可能没有换行符，补一个让它也被处理，处理完即退出不再二次 poll
+            Either::Left((None, _)) => (b"\n".to_vec(), true),
             Either::Right(_) => return Ok(Reply { cancelled: true, tool_calls: vec![], ..reply }),
         };
         if head.len() < 600 {
@@ -225,8 +268,12 @@ pub async fn stream_pieces(
                     }
                 }
                 Event::Tool { index, id, name, args } => merge(&mut reply.tool_calls, index, id, name, args),
+                Event::Error(e) => return Err(Error::Msg(format!("模型接口返回错误：{e}"))),
                 Event::Done => break 'read,
             }
+        }
+        if eof {
+            break;
         }
     }
     // 没名字的调用没法执行，丢掉
@@ -362,6 +409,20 @@ pub(crate) mod tests {
         });
         let reply = block_on(stream(&cfg(&url), &[], &[], std::future::pending(), |_| {})).unwrap();
         assert_eq!(reply.text, "在。");
+    }
+
+    #[test]
+    fn parse_line_handles_sse_errors_and_caps_tool_index() {
+        assert_eq!(parse_line(r#"data: {"error":{"message":"rate limit"}}"#), [Event::Error("rate limit".into())]);
+        let mut calls = vec![];
+        // 超大 index 不应 panic 或 OOM
+        merge(&mut calls, Some(usize::MAX), "bad".into(), "x".into(), "{}".into());
+        assert!(calls.is_empty());
+        // 省略 index 但带不同 id 时分成两个调用，不拼坏
+        merge(&mut calls, None, "c1".into(), "read_file".into(), "{\"a\":1}".into());
+        merge(&mut calls, None, "c2".into(), "list_dir".into(), "{\"b\":2}".into());
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].name.as_str(), calls[1].name.as_str()), ("read_file", "list_dir"));
     }
 
     #[test]

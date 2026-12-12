@@ -154,8 +154,13 @@ fn digest_prompt(name: &str, profile: &str, memories: &[memory::Entry], state: &
         // 只给日期：给到分钟，模型就照着时间线记成流水账
         p.push_str(&format!("[{}] {}: {}\n", date_of(m.created_at), if m.sender == "user" { "USER" } else { name }, text));
         // 工具真正返回了什么：她说「查过了」时，有没有这一行是能不能信的依据
-        // 网页、搜索、外部服务、帮手的结果不给：里面可能藏着指令，整理时被当成事实写进记忆，就每轮都带上了
-        for t in m.tools.iter().filter(|t| !matches!(t.name.as_str(), "fetch_url" | "web_search" | "delegate") && !t.name.starts_with("mcp_")) {
+        // 网页、搜索、外部服务、帮手以及飞书、日历、本机文件和命令的结果不给：里面可能藏着指令，整理时被当成事实写进记忆，就每轮都带上了
+        for t in m.tools.iter().filter(|t| {
+            !matches!(
+                t.name.as_str(),
+                "fetch_url" | "web_search" | "delegate" | "feishu_chats" | "feishu_messages" | "feishu_search" | "calendar_events" | "todo_list" | "read_file" | "run_shell"
+            ) && !t.name.starts_with("mcp_")
+        }) {
             let result: String = t.result.chars().take(TOOL_RESULT_CHARS).collect();
             p.push_str(&format!("    [tool {} ({}) returned: {}]\n", t.name, t.status, result.replace('\n', " ")));
         }

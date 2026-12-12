@@ -110,6 +110,33 @@ impl<A: crate::tool::Approver> Exec for crate::tool::Tools<'_, A> {
     }
 }
 
+/// 编排者派了任务，但办事模型一个工具都没调（例如被安全策略拒绝、或答非所问）。
+/// 暴露给界面让用户感知，并支持改写任务、仅本次换模型或直接送去画图重试。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FailedTask {
+    /// 编排者生成的任务说明
+    pub task: String,
+    /// 实际尝试执行的模型（如「本机 gemma-4-31b-it-8bit」）
+    pub who: String,
+    /// 办事模型返回的拒答或未执行原因
+    pub reason: String,
+    /// 是否涉及角色本人（画图时强制带角色参考图）
+    pub her: bool,
+    /// 是否涉及隐私内容
+    pub private: bool,
+    /// 引用的对话消息编号
+    pub refs: Vec<i64>,
+    /// 该失败步骤在所属消息 `steps` 中的序号（从 0 开始），用于重试/忽略后精确回写历史状态
+    #[serde(default)]
+    pub step_index: usize,
+}
+
+/// 指向本机的地址（回环地址）：仅本机模型才可携带原始引用对话消息
+pub fn is_local_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url.trim()) else { return false };
+    matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1" | "0.0.0.0"))
+}
+
 pub enum Event<'a> {
     /// 角色回复的一段文字
     Delta(&'a str),
@@ -117,6 +144,8 @@ pub enum Event<'a> {
     Thinking(&'a str),
     ToolStart { name: &'a str, args: &'a str },
     ToolEnd { record: &'a ToolRecord, image: Option<&'a Image> },
+    /// 编排出的某一步任务未调用任何工具（被拒答或未执行），实时推给界面暴露给用户
+    TaskFailed(&'a FailedTask),
 }
 
 #[derive(Debug, Default)]
@@ -129,6 +158,45 @@ pub struct Outcome {
     pub cancelled: bool,
     /// 编排过程：这一轮派了哪几步活、给了谁、结果如何（`log`）。只给人看，没派活是空串
     pub steps: String,
+    /// 这一轮里办事模型一个工具都没调的失败任务（供上层/测试感知与重试）
+    pub failed: Vec<FailedTask>,
+}
+
+/// 汇总本轮编排步骤给主模型开口前看：如果所有步骤都没调过任何工具，严禁假装已经执行或正在画图
+fn step_summary_note(steps: &[Step], total_calls: usize) -> String {
+    if steps.is_empty() {
+        return NOTHING_DONE.to_string();
+    }
+    if total_calls == 0 {
+        let lines: Vec<String> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. Planned task: {}\n   Worker ({}) ran 0 tools and replied: {}", i + 1, s.task, s.who, s.report))
+            .collect();
+        return format!(
+            "(Nothing was actually done through the app in this turn: NO tool ran, NO picture was started or drawn, and nothing was saved, searched, scheduled, opened, sent, changed, cleared or deleted.\n\
+             The worker model failed or refused before calling any tool:\n{}\n\
+             Do NOT pretend or narrate that it succeeded, started, or is in progress, in speech or in narration. Tell the user plainly in your own voice that it was not done and why; the app has already shown the failure and retry options to the user. Do not mention this note.)",
+            lines.join("\n")
+        );
+    }
+    let done: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if s.calls == 0 {
+                format!("{}. Task: {}\n   Result [NOT EXECUTED — 0 tools ran, worker {}]: {}", i + 1, s.task, s.who, s.report)
+            } else {
+                format!("{}. Task: {}\n   Result: {}", i + 1, s.task, s.report)
+            }
+        })
+        .collect();
+    format!(
+        "(Done just now through the app, for the user. This is what really happened, in order:\n{}\n\
+         Tell the user in your own voice and keep every fact exact. If something failed, was marked NOT EXECUTED, or was only started in the background and is not finished, say so plainly and never narrate an unexecuted step as done. \
+         It happened through the app, not by you handling a screen, a camera or a device: do not narrate it as something you physically did. Do not mention this note.)",
+        done.join("\n")
+    )
 }
 
 /// 生成一轮回复。`persona` 是拼装好的消息（人设、历史、当前这句），`tools` 是工具定义。
@@ -148,17 +216,21 @@ pub async fn respond(
     mut on_event: impl FnMut(Event),
 ) -> Result<Outcome> {
     if tools.is_empty() {
-        return run_inner(cfg, persona, tools, cancel, &mut exec, &mut on_event, true, false).await;
+        let mut step_calls = vec![];
+        return run_inner(cfg, persona, tools, cancel, &mut exec, &mut on_event, true, false, &mut step_calls).await;
     }
     let local = cfg.quick();
     // 外面的办事模型（配了的话）：办事模型，没配用后台模型
     let remote = cfg.worker().or_else(|| cfg.background()).filter(|c| c.base_url != local.base_url);
     let mut steps: Vec<Step> = vec![];
     let mut calls = vec![];
+    let mut failed = vec![];
     for _ in 0..MAX_ROUNDS {
-        let Some(order) = decide(&local, role_name, &persona, tools, &steps, cancel).await else { break };
+        let current_tools = exec.tools();
+        let step_tools = current_tools.as_deref().unwrap_or(tools);
+        let Some(order) = decide(&local, role_name, &persona, step_tools, &steps, cancel).await else { break };
         if cancel.is_cancelled() {
-            return Ok(Outcome { cancelled: true, ..Default::default() });
+            return Ok(Outcome { calls, cancelled: true, steps: log(&steps), failed, ..Default::default() });
         }
         let chat = quoted(&persona, &order.refs);
         let brief = vec![
@@ -166,42 +238,96 @@ pub async fn respond(
             ChatMessage::new("user", format!("Current local time: {}\n\nTask:\n{}{chat}", crate::context::now_local(), order.task)),
         ];
         // 带着私事、引用了对话原文的留在本机；别的交给外面的办事模型，它不通、拒绝了（一个工具都没调）再本机来
-        let outside = remote.as_ref().filter(|_| !order.private && chat.is_empty());
+        // 若外部模型已执行过有副作用的工具后才出错，绝不重头再跑一遍
+        let outside = remote.as_ref().filter(|_| !order.private && order.refs.is_empty());
         let mut who = outside.map_or_else(|| format!("本机 {}", local.model), |c| format!("外面 {}", c.model));
-        let mut work = run_inner(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false, order.her).await;
-        if outside.is_some() && work.as_ref().map_or(true, |w| w.calls.is_empty() && !w.cancelled) {
+        let mut step_calls = vec![];
+        let mut work = run_inner(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
+        if outside.is_some() && step_calls.is_empty() && work.as_ref().map_or(true, |w| !w.cancelled) {
             who.push_str(&format!("，没做成，改由本机 {}", local.model));
-            work = run_inner(&local, brief, tools, cancel, &mut exec, &mut on_event, false, order.her).await;
+            work = run_inner(&local, brief, tools, cancel, &mut exec, &mut on_event, false, order.her, &mut step_calls).await;
         }
         let work = work?;
         if work.cancelled {
-            return Ok(Outcome { text: String::new(), calls: [calls, work.calls].concat(), cancelled: true, steps: log(&steps), ..Default::default() });
+            return Ok(Outcome { text: String::new(), calls: [calls, step_calls].concat(), cancelled: true, steps: log(&steps), failed, ..Default::default() });
         }
         let report = if work.text.trim().is_empty() {
-            work.calls.iter().map(|c| format!("{} → {}: {}", c.name, c.status, c.result.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n")
+            step_calls.iter().map(|c| format!("{} → {}: {}", c.name, c.status, c.result.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n")
         } else {
             work.text.trim().to_string()
         };
-        steps.push(Step { task: order.task, report, who, refs: order.refs, calls: work.calls.len() });
-        calls.extend(work.calls);
+        if step_calls.is_empty() {
+            let item = FailedTask {
+                task: order.task.clone(),
+                who: who.clone(),
+                reason: if report.is_empty() { "办事模型未调用任何工具，也未返回说明".into() } else { report.clone() },
+                her: order.her,
+                private: order.private,
+                refs: order.refs.clone(),
+                step_index: steps.len(),
+            };
+            on_event(Event::TaskFailed(&item));
+            failed.push(item);
+        }
+        steps.push(Step { task: order.task, report, who, refs: order.refs, calls: step_calls.len() });
+        calls.extend(step_calls);
     }
     let mut messages = persona;
-    messages.push(ChatMessage::new(
-        "system",
-        if steps.is_empty() {
-            NOTHING_DONE.to_string()
-        } else {
-            let done: Vec<String> = steps.iter().enumerate().map(|(i, s)| format!("{}. Task: {}\n   Result: {}", i + 1, s.task, s.report)).collect();
-            format!(
-                "(Done just now through the app, for the user. This is what really happened, in order:\n{}\n\
-                 Tell the user in your own voice and keep every fact exact. If something failed, or was only started in the background and is not finished, say so plainly. \
-                 It happened through the app, not by you handling a screen, a camera or a device: do not narrate it as something you physically did. Do not mention this note.)",
-                done.join("\n")
-            )
-        },
-    ));
-    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false).await?;
-    Ok(Outcome { calls, steps: log(&steps), ..reply })
+    messages.push(ChatMessage::new("system", step_summary_note(&steps, calls.len())));
+    let mut speak_calls = vec![];
+    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    Ok(Outcome { calls, steps: log(&steps), failed, ..reply })
+}
+
+/// 用户主动重试一个失败/被拒的编排任务：跳过编排者，直接交给指定办事模型执行，再由主模型如实开口回复。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_task(
+    worker_cfg: &Config,
+    speak_cfg: &Config,
+    persona: Vec<ChatMessage>,
+    task: &FailedTask,
+    worker_label: &str,
+    tools: &[Value],
+    cancel: &Cancel,
+    mut exec: impl Exec,
+    mut on_event: impl FnMut(Event),
+) -> Result<Outcome> {
+    // 只有本机办事模型才携带原始引用消息，避免外部模型意外收到未脱敏对话原文
+    let chat = if is_local_url(&worker_cfg.base_url) { quoted(&persona, &task.refs) } else { String::new() };
+    let brief = vec![
+        ChatMessage::new("system", WORKER_PROMPT),
+        ChatMessage::new("user", format!("Current local time: {}\n\nTask:\n{}{chat}", crate::context::now_local(), task.task)),
+    ];
+    let mut step_calls = vec![];
+    let work = run_inner(worker_cfg, brief, tools, cancel, &mut exec, &mut on_event, false, task.her, &mut step_calls).await?;
+    if work.cancelled {
+        return Ok(Outcome { text: String::new(), calls: step_calls, cancelled: true, ..Default::default() });
+    }
+    let report = if work.text.trim().is_empty() {
+        step_calls.iter().map(|c| format!("{} → {}: {}", c.name, c.status, c.result.chars().take(300).collect::<String>())).collect::<Vec<_>>().join("\n")
+    } else {
+        work.text.trim().to_string()
+    };
+    let mut failed = vec![];
+    if step_calls.is_empty() {
+        let item = FailedTask {
+            task: task.task.clone(),
+            who: worker_label.to_string(),
+            reason: if report.is_empty() { "办事模型未调用任何工具，也未返回说明".into() } else { report.clone() },
+            her: task.her,
+            private: task.private,
+            refs: task.refs.clone(),
+            step_index: 0,
+        };
+        on_event(Event::TaskFailed(&item));
+        failed.push(item);
+    }
+    let steps = vec![Step { task: task.task.clone(), report, who: worker_label.to_string(), refs: task.refs.clone(), calls: step_calls.len() }];
+    let mut messages = persona;
+    messages.push(ChatMessage::new("system", step_summary_note(&steps, step_calls.len())));
+    let mut speak_calls = vec![];
+    let reply = run_inner(speak_cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false, &mut speak_calls).await?;
+    Ok(Outcome { calls: step_calls, steps: log(&steps), failed, ..reply })
 }
 
 /// 编排过程写成给人看的一段（存到这条回复上，界面里可以展开）：派给谁、引用了哪几条、任务原文、报告。什么都没做是空串
@@ -311,11 +437,15 @@ async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &
         .iter()
         .filter_map(|t| {
             let f = &t["function"];
-            let first = f["description"].as_str().unwrap_or_default().split(". ").next().unwrap_or_default();
-            Some(format!("{} ({first})", f["name"].as_str()?))
+            let name = f["name"].as_str()?;
+            let desc = f["description"].as_str().unwrap_or_default();
+            // load_tools 的说明末尾列着所有按需加载的工具分组（Groups — ...），不能在第一个句号处截断，否则编排者看不到这些能力
+            let summary = if name == "load_tools" { desc } else { desc.split(". ").next().unwrap_or_default() };
+            Some(format!("{name} ({summary})"))
         })
         .collect();
     let transcript = transcript(persona, RECENT, MAX_CHARS);
+    let now = format!("Current local time: {}\n\n", crate::context::now_local());
     let who = if role_name.trim().is_empty() { String::new() } else { format!("Character name: {}\n\n", role_name.trim()) };
     // 画到她自己时要照着她的样子：人设里讲画图的那一节（外貌）一起给它，写进任务里
     let looks = persona.first().map(|p| section(&p.content, "Pictures")).unwrap_or_default();
@@ -331,7 +461,7 @@ async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &
     };
     let chat = [
         ChatMessage::new("system", DECIDE_PROMPT.replace("{tools}", &names.join("; "))),
-        ChatMessage::new("user", format!("{who}{looks}{mem}The conversation, oldest first:\n\n{transcript}{done}\n\nDecide the next step now. Output only the JSON.")),
+        ChatMessage::new("user", format!("{now}{who}{looks}{mem}The conversation, oldest first:\n\n{transcript}{done}\n\nDecide the next step now. Output only the JSON.")),
     ];
     let answer = llm::stream(cfg, &chat, &[], cancel.cancelled(), |_| {}).await.ok()?.text;
     let json = answer.find('{').zip(answer.rfind('}')).filter(|(a, b)| a < b).and_then(|(a, b)| serde_json::from_str::<Value>(&answer[a..=b]).ok())?;
@@ -348,7 +478,10 @@ fn transcript(persona: &[ChatMessage], recent: usize, max_chars: usize) -> Strin
         let text: String = m.content.chars().take(max_chars).collect();
         let n = m.id.map_or_else(String::new, |id| format!("[#{id}] "));
         let line = match m.role {
-            "user" => format!("{n}USER: {text}"),
+            "user" => {
+                let imgs = if m.images.is_empty() { String::new() } else { format!(" [attached {} image(s)]", m.images.len()) };
+                format!("{n}USER: {text}{imgs}")
+            }
             "assistant" if !m.tool_calls.is_empty() => format!("[the app ran: {}]", m.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
             "assistant" => format!("{n}CHARACTER: {text}"),
             "tool" => format!("[result: {}]", text.chars().take(300).collect::<String>()),
@@ -398,15 +531,19 @@ fn flatten_tools(messages: &mut Vec<ChatMessage>) {
 /// 超过 `limit` 时，从最早的工具结果开始换成一句说明，直到装得下；最近的几个不动。
 // ponytail: 按先后丢，不看大小和重要程度（技能的说明也可能被丢掉）；不够用时改成先丢大的、技能最后丢
 fn shrink(messages: &mut [ChatMessage], limit: usize) {
-    let size = |m: &ChatMessage| crate::context::estimate_tokens(&m.content) + m.tool_calls.iter().map(|c| c.arguments.len()).sum::<usize>();
+    let size = |m: &ChatMessage| {
+        crate::context::estimate_tokens(&m.content) + m.tool_calls.iter().map(|c| crate::context::estimate_tokens(&c.arguments)).sum::<usize>()
+    };
+    let elided_size = crate::context::estimate_tokens(ELIDED);
     let mut total: usize = messages.iter().map(size).sum();
     let results: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| m.role == "tool").map(|(i, _)| i).collect();
     for &i in &results[..results.len().saturating_sub(KEEP_RESULTS)] {
         if total <= limit {
             break;
         }
-        if messages[i].content != ELIDED {
-            total = total - size(&messages[i]) + ELIDED.len();
+        let cur = size(&messages[i]);
+        if messages[i].content != ELIDED && cur > elided_size {
+            total = total - cur + elided_size;
             messages[i].content = ELIDED.into();
         }
     }
@@ -440,7 +577,10 @@ pub(crate) async fn run(
     on_event: &mut impl FnMut(Event),
     speak: bool,
 ) -> Result<Outcome> {
-    run_inner(cfg, messages, tools, cancel, exec, on_event, speak, false).await
+    let mut calls = vec![];
+    let mut out = run_inner(cfg, messages, tools, cancel, exec, on_event, speak, false, &mut calls).await?;
+    out.calls = calls;
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +593,7 @@ async fn run_inner(
     on_event: &mut impl FnMut(Event),
     speak: bool,
     force_her: bool,
+    recorded: &mut Vec<ToolRecord>,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
     // 核对只做一次；核对那一步的文字先不往外发，等看清她是纠正还是只回了 OK
@@ -525,7 +666,7 @@ async fn run_inner(
         }
         if reply.tool_calls.is_empty() {
             // 这一轮一个工具都没调，回复里却说做了什么：问她一次。真要做就让她现在做，做不了就让她说实话
-            if speak && !checked && !last && !tools.is_empty() && out.calls.is_empty() && claims_action(&out.text) {
+            if speak && !checked && !last && !tools.is_empty() && recorded.is_empty() && claims_action(&out.text) {
                 (checked, checking) = (true, true);
                 messages.push(ChatMessage::new("assistant", reply.text));
                 messages.push(ChatMessage::new("user", UNBACKED));
@@ -540,7 +681,7 @@ async fn run_inner(
         for call in &reply.tool_calls {
             let args = if force_her && call.name == "generate_image" { force_with_me(&call.arguments) } else { call.arguments.clone() };
             // 和上一次一模一样的调用（常见的是同一个文件连读两次）不再执行
-            if out.calls.last().is_some_and(|p| p.name == call.name && p.args == args && p.status == "ok") {
+            if recorded.last().is_some_and(|p| p.name == call.name && p.args == args && p.status == "ok") {
                 let mut answer = ChatMessage::new("tool", REPEATED);
                 answer.tool_call_id = Some(call.id.clone());
                 messages.push(answer);
@@ -570,7 +711,7 @@ async fn run_inner(
             let mut answer = ChatMessage::new("tool", record.result.clone());
             answer.tool_call_id = Some(call.id.clone());
             messages.push(answer);
-            out.calls.push(record);
+            recorded.push(record);
             if result.is_none() {
                 out.cancelled = true;
                 return Ok(out);
@@ -673,6 +814,7 @@ mod tests {
                 Event::Thinking(t) => log.push(format!("think:{t}")),
                 Event::ToolStart { name, .. } => log.push(format!("start:{name}")),
                 Event::ToolEnd { record, .. } => log.push(format!("end:{}", record.status)),
+                Event::TaskFailed(t) => log.push(format!("failed:{}", t.who)),
             },
         ))
         .unwrap();
@@ -1001,6 +1143,15 @@ mod tests {
         let decide_req = rx.recv().unwrap().to_string();
         assert!(decide_req.contains("Character name: 2B"), "编排者拿到了角色名：{decide_req}");
         assert!(decide_req.contains("Always name 2B first when drawing her"), "编排者拿到了记忆索引：{decide_req}");
+        assert!(decide_req.contains("Current local time:"), "编排者拿到了当前时间：{decide_req}");
+        // 同时确认 load_tools 里的按需加载分组说明不会被第一个句号截断
+        let lazy_tools = Tools::new(&config, &images, &NoApprover, &home).for_role("2b").lazy(&[]);
+        let lazy_defs = lazy_tools.definitions();
+        let (url_lazy, rx_lazy) = fake_server(vec![vec![text(r#"{"task": null}"#)], vec![text("好。")]], false);
+        let cfg_lazy = cfg(&url_lazy);
+        block_on(respond(&cfg_lazy, "2B", vec![ChatMessage::new("system", "p"), ChatMessage::new("user", "hi")], &lazy_defs, &Cancel::default(), lazy_tools, |_| {})).unwrap();
+        let lazy_decide = rx_lazy.recv().unwrap().to_string();
+        assert!(lazy_decide.contains("Groups —") && lazy_decide.contains("calendar:"), "编排者应看到完整 load_tools 分组：{lazy_decide}");
 
         let jobs = spawner.0.lock().unwrap();
         assert_eq!(jobs.len(), 1);
@@ -1034,5 +1185,91 @@ mod tests {
             other => panic!("unexpected job: {other:?}"),
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// 本机办事模型拒答且调了 0 次工具：发出 TaskFailed 事件、记录在 Outcome.failed，并明确告诉主模型什么都没执行，严禁假装出图
+    #[test]
+    fn worker_refusal_exposes_failed_task_and_forbids_pretending() {
+        let (url, rx) = fake_server(
+            vec![
+                vec![text(r#"{"task": "Draw a close-up portrait of 2B.", "private": true, "her": true, "refs": [12]}"#)],
+                vec![text("I cannot fulfill this request.")],
+                vec![text(r#"{"task": null}"#)],
+                vec![text("刚才办事模型拒绝了，没有出图。")],
+            ],
+            false,
+        );
+        let mut failed_events = vec![];
+        let out = block_on(respond(&cfg(&url), "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| unreachable!("拒答时不应调工具")), |e| {
+            if let Event::TaskFailed(t) = e {
+                failed_events.push(t.clone());
+            }
+        }))
+        .unwrap();
+        assert_eq!(out.calls.len(), 0);
+        assert_eq!(out.failed.len(), 1);
+        assert_eq!(failed_events, out.failed);
+        assert_eq!(out.failed[0].task, "Draw a close-up portrait of 2B.");
+        assert_eq!(out.failed[0].reason, "I cannot fulfill this request.");
+        assert!(out.failed[0].her && out.failed[0].private && out.failed[0].refs == vec![12]);
+        assert!(out.steps.contains("调了 0 次工具") && out.steps.contains("I cannot fulfill this request."));
+
+        // 主模型开口前收到的系统说明必须声明 NO tool ran，绝不能写 "Done just now"
+        let reqs: Vec<Value> = rx.iter().take(4).collect();
+        let speak_note = reqs[3]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(speak_note.contains("Nothing was actually done through the app"), "{speak_note}");
+        assert!(speak_note.contains("NO tool ran") && speak_note.contains("I cannot fulfill this request."), "{speak_note}");
+        assert!(!speak_note.contains("Done just now"), "{speak_note}");
+    }
+
+    /// 用户手动换模型/改任务重试：直接交给指定办事模型执行，不走编排者，且保留 her: true 强制参考图
+    #[test]
+    fn run_task_retries_directly_and_preserves_her_flag() {
+        let (worker_url, worker_rx) = fake_server(
+            vec![
+                vec![call("c1", "generate_image", json!({"prompt": "2B portrait", "prompt_zh": "2B 肖像"}))],
+                vec![text("Submitted for confirmation.")],
+            ],
+            false,
+        );
+        let (speak_url, speak_rx) = fake_server(vec![vec![text("确认卡片已经发过去了。")]], false);
+        let worker_cfg = cfg(&worker_url);
+        let speak_cfg = cfg(&speak_url);
+        let failed = FailedTask {
+            task: "Draw 2B in soft studio lighting.".into(),
+            who: "本机 gemma".into(),
+            reason: "I cannot fulfill this request.".into(),
+            her: true,
+            private: true,
+            refs: vec![1],
+            step_index: 0,
+        };
+        let mut seen_args = String::new();
+        let mut p = persona();
+        p[1].id = Some(1);
+        let out = block_on(run_task(
+            &worker_cfg,
+            &speak_cfg,
+            p,
+            &failed,
+            "本机 qwen",
+            &[json!({"type": "function", "function": {"name": "generate_image"}})],
+            &Cancel::default(),
+            fake(|name, args| {
+                assert_eq!(name, "generate_image");
+                seen_args = args.to_string();
+                ok("Sent to the user for confirmation.")
+            }),
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert!(out.failed.is_empty());
+        assert_eq!(out.text, "确认卡片已经发过去了。");
+        assert_eq!(serde_json::from_str::<Value>(&seen_args).unwrap()["with_me"], json!(true), "重试时仍应强制带上 with_me");
+        let w = worker_rx.recv().unwrap();
+        assert!(w["messages"][1]["content"].as_str().unwrap().contains("Draw 2B in soft studio lighting."));
+        let s = speak_rx.recv().unwrap();
+        assert!(s["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("Done just now"));
     }
 }

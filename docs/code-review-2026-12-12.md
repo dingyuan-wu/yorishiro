@@ -1,6 +1,7 @@
 # Yorishiro 全项目 Code Review 报告（2026-12-12）
 
 **审查日期**：2026-12-12  
+**修复进度**：**P0（S1–S6）、P1（C1–C7）、P2（F1–F5 及前端中危 17–22）与大部分后端中危已修复并通过验证**（`cargo test -p yorishiro-core` 115/115、`cargo check --workspace --examples --tests`、`python3 mflux-server/test_server.py`、`pnpm build:frontend` 全部通过）。剩余架构卫生项列入 P3 后续迭代。  
 **审查范围**：全仓库约 14,372 行源码（`crates/core`、`src-tauri`、`src`、`mflux-server`）。已排除 [rust-architecture.md](rust-architecture.md) 明确标注「不做」的项，以及 [drawing-plan.md](drawing-plan.md) 已规划待做的三项画图改造。上一轮审查见 [code-review.md](code-review.md)。
 
 **整体评价**：架构分层清晰（`crates/core` 与 Tauri 解耦、`context::assemble` 保持纯函数），前几轮已补齐沙箱、SSRF、污点跟踪和大部分路径校验。本轮深入审查发现的主要问题集中在四个方面：**① 沙箱/污点/外部进程边界的深层绕过**、**② 核心运行时的并发锁与时序竞态**、**③ 编排者/流式解析/生图服务的可靠性缺陷**、**④ 前端竞态、Blob 泄漏与高频整树重渲染**。
@@ -9,19 +10,19 @@
 
 ## 一、高危问题（安全边界）
 
-### S1. `osascript` 系统通知缺少 `--` 参数分隔符，可致选项/脚本注入与僵尸进程泄漏
+### S1. `osascript` 系统通知缺少 `--` 参数分隔符，可致选项/脚本注入与僵尸进程泄漏 ✅ 已修复
 - **位置**：[`src-tauri/src/lib.rs:482-485`](../src-tauri/src/lib.rs#L482-L485)
 - **根因**：`Command::new("/usr/bin/osascript").args(script).arg(body).arg(title).spawn()` 在 `-e` 选项与位置参数之间缺少 `"--"`。`osascript` 用 `getopt` 解析参数，而 `body` 来自模型回复、定时任务或外部日历事件标题。同时 `.spawn()` 丢弃 `Child` 未 `wait()`，每次通知都泄漏僵尸进程。
 - **后果**：`body` 以 `- `（Markdown 列表）开头时通知静默失败；以 `-e...` 开头时会被当作额外 AppleScript 语句送入编译执行；以 `-i` 开头且未关闭 stdin 会挂起进程。
 - **修复**：在 `.args(script)` 后显式加 `.arg("--")`、过滤控制字符、置 `Stdio::null()`，并改用 `tokio::process::Command` 异步回收（或迁移至 `tauri-plugin-notification`）。
 
-### S2. `sandbox-exec` 沙箱使用 `(allow default)` 黑名单，未限制 Mach IPC / `job-creation` 与敏感文件读
+### S2. `sandbox-exec` 沙箱使用 `(allow default)` 黑名单，未限制 Mach IPC / `job-creation` 与敏感文件读 ✅ 已修复
 - **位置**：[`crates/core/src/tool/shell.rs:19-35`](../crates/core/src/tool/shell.rs#L19-L35)
 - **根因**：仅拒了 `network*`、`lsopen`、`appleevent-send`、`user-preference-write` 和 `file-write*`，放行了 `mach-lookup`、`job-creation`、`file-read*` 及 `/private/tmp` 写权限。
 - **后果**：免确认的沙箱命令（如放手目录内命令）可通过 `launchctl` 借沙箱外的 `launchd` 启动无沙箱进程绕过联网与写限制；可通过 `pbcopy`/`pbpaste`、`security` 碰剪贴板/钥匙串；可直接读取 `~/.yorishiro/config.yaml`（含明文 API Key）与 `~/.ssh/id_rsa` 并回传给云端 worker 模型。
 - **修复**：补充 `(deny job-creation)`、`(deny mach-register)`、`(deny distributed-notification-post)` 并收紧 `mach-lookup`；显式 `(deny file-read* ...)` 屏蔽 `~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.yorishiro`、`~/Library/Keychains`；只读命令改用独立临时目录而非全局 `/private/tmp`。
 
-### S3. `shell_read_only` 静态校验存在四处绕过
+### S3. `shell_read_only` 静态校验存在四处绕过 ✅ 已修复
 - **位置**：[`crates/core/src/tool/shell.rs:45-51`](../crates/core/src/tool/shell.rs#L45-L51)、[`L86`](../crates/core/src/tool/shell.rs#L86)、[`L246-L271`](../crates/core/src/tool/shell.rs#L246-L271)、[`L285-L292`](../crates/core/src/tool/shell.rs#L285-L292)、[`L355-L385`](../crates/core/src/tool/shell.rs#L355-L385)
 - **根因**：
   1. **家目录 `~` 递归读敏感目录**：`~` 满足 `inside(&home)`，导致 `grep -r --include=config.yaml "" ~` 或省略路径（默认 `cwd=~`）免确认直读 `~/.ssh`、`~/.yorishiro`、`~/Library`。
@@ -30,7 +31,7 @@
   4. **`git` 配置检查失败开放 + 未禁 `~/.zshenv`**：`.git/config` 含非 UTF-8 字节时 `read_to_string().unwrap_or_default()` 判安全，同行 `[core] [filter "x"] clean = ...` 绕过按行解析；`/bin/zsh -c` 缺 `-f`。
 - **修复**：禁止递归命令以 `~` 为目标；在 tokenizer 中仅忽略引号外独立词元 `2>/dev/null`/`2>&1`；含通配符路径展开校验或拒绝中间符号链接；`runs_programs` 改为 fail-closed 且支持同行语法；沙箱 `zsh` 加 `-f`。
 
-### S4. 污点跟踪与 Prompt Injection 防护存在多处绕过
+### S4. 污点跟踪与 Prompt Injection 防护存在多处绕过 ✅ 已修复
 - **位置**：[`crates/core/src/tool/mod.rs:238-246`](../crates/core/src/tool/mod.rs#L238-L246)、[`L362-L366`](../crates/core/src/tool/mod.rs#L362-L366)、[`L471-L475`](../crates/core/src/tool/mod.rs#L471-L475)、[`L534-L558`](../crates/core/src/tool/mod.rs#L534-L558)、[`L646-L653`](../crates/core/src/tool/mod.rs#L646-L653)、[`crates/core/src/life.rs:158-171`](../crates/core/src/life.rs#L158-L171)
 - **根因**：
   1. **`delegate` 漏传 `read_local` 且反写 `seen_urls`**：子代理可读本地文件，但主流程只把它记为 `read_web` 且把其报告中的 URL 加进 `seen_urls` 白名单，间接注入可借子代理把本地敏感数据拼入 URL 后由主代理免确认外发。
@@ -40,14 +41,14 @@
   5. **`life::digest` 信任飞书/日历/文件/命令输出**：`life.rs:158` 只排除了网页/搜索/MCP/帮手，却把飞书消息、日历邀请等不可信外部文本作为 `[tool ...]` 事实自动写入长期记忆与 `chronicle`。
 - **修复**：`delegate` 同步传播 `read_local`（且读过本地文件时其 URL 不进 `seen_urls`）；`open` 先 `.trim()` 且检查 `seen` 时保留 fragment；`read_web` 为真时升级 `run_mcp`、`plan`、放手目录写/命令及所有 `auto_approve`；`life.rs:158` 剔除外部来源的工具输出。
 
-### S5. 云端生图存在任意文件外发（`req.refs`）与下载 URL SSRF / OOM
+### S5. 云端生图存在任意文件外发（`req.refs`）与下载 URL SSRF / OOM ✅ 已修复
 - **位置**：[`src-tauri/src/lib.rs:601-605`](../src-tauri/src/lib.rs#L601-L605)、[`crates/core/src/image/apimart.rs:44-48`](../crates/core/src/image/apimart.rs#L44-L48)、[`L119-L125`](../crates/core/src/image/apimart.rs#L119-L125)
 - **根因**：
   1. Tauri `generate_image` 命令直接接受前端任意 `req.refs` 路径，`apimart::data_uri` 无白名单/大小/图片魔数校验直接 `std::fs::read` 并 base64 发往 `api_url`。
   2. `apimart::generate` 下载远端返回的图片 URL 时，未走 `tool/web.rs::check_public`（允许私网/回环地址和自动 10 跳重定向），且 `.bytes().await?` 无字节上限。
 - **修复**：限制 `req.refs` 最多 4 张且 `canonicalize()` 必须落在 `images/` 或 `roles/*/refs/` 内、校验图片魔数与 10 MB 上限；下载结果 URL 复用公网与逐跳重定向校验、流式限长（如 50 MB）并校验 PNG/JPEG/RIFF+WEBP 魔数。
 
-### S6. `mflux-server` 无 `Content-Length` 校验、无 `Host`/`Content-Type` 防护，暴露零预检 CSRF 与 DNS Rebinding
+### S6. `mflux-server` 无 `Content-Length` 校验、无 `Host`/`Content-Type` 防护，暴露零预检 CSRF 与 DNS Rebinding ✅ 已修复
 - **位置**：[`mflux-server/server.py:110-112`](../mflux-server/server.py#L110-L112)、[`L236-L246`](../mflux-server/server.py#L236-L246)、[`L281`](../mflux-server/server.py#L281)
 - **根因**：`Content-Length` 可为负（`rfile.read(-1)` 挂死）或超大（直接 OOM）；不检 `Content-Type: application/json` 与 `Host`/`Origin`，恶意网页可用 `text/plain` 发起零预检跨站 POST 静默占满本机 GPU 写盘，或通过 DNS Rebinding 配合无白名单的 `reference_images` 探测/间接读取本机图片。
 - **修复**：限制 `0 <= Content-Length <= 1 MB`；校验 `Host` 为 `127.0.0.1:{port}`/`localhost:{port}`、要求 `Content-Type: application/json` 并拒绝跨站 `Origin`（或由主进程注入随机 Bearer Token）；`reference_images` 限制在 `YORISHIRO_HOME/{images,roles}` 内。
@@ -56,7 +57,7 @@
 
 ## 二、高危问题（核心引擎、并发与数据可靠性）
 
-### C1. `Engine::running` TOCTOU 竞态与非唯一 `key` 误删守卫 + `AfterReply` 过期快照复活已删数据
+### C1. `Engine::running` TOCTOU 竞态与非唯一 `key` 误删守卫 + `AfterReply` 过期快照复活已删数据 ✅ 已修复
 - **位置**：[`crates/core/src/engine.rs:153-160`](../crates/core/src/engine.rs#L153-L160)、[`L204-L212`](../crates/core/src/engine.rs#L204-L212)、[`L422-L425`](../crates/core/src/engine.rs#L422-L425)、[`L472-L486`](../crates/core/src/engine.rs#L472-L486)、[`L497-L506`](../crates/core/src/engine.rs#L497-L506)、[`L561-L566`](../crates/core/src/engine.rs#L561-L566)、[`L877-L915`](../crates/core/src/engine.rs#L877-L915)
 - **根因**：
   1. `busy(&slug)` 与 `hold(&slug, key)` 分两次加锁，`AfterReply`/`compact`/`tend` 可并发进入同一角色的 `life::digest`；`reset_role` 根本不 `hold` 就删库删目录。
@@ -64,34 +65,34 @@
   3. `AfterReply` 在回复前就克隆了旧 `stretch`，若回复刚完用户就执行 `reset_role`（或已被其他整理处理），异步 `AfterReply::run` 仍会拿旧快照把已清空对话复活回 `memory/`、`chronicle/`、`summary` 并倒退 `digest.upto`。
 - **修复**：给每次 `hold` 分配唯一递增 `u64` id，按 id `Drop`；新增原子 `try_hold_exclusive` 供 `AfterReply`/`compact`/`tend`/`reset_role` 使用；`AfterReply` 拿到排他守卫后再查库算 `stretch`；`set_digested` 用 `max(upto, ?2)`。
 
-### C2. `agent::decide` 截断 `load_tools` 描述，编排者看不到所有按需加载工具组
+### C2. `agent::decide` 截断 `load_tools` 描述，编排者看不到所有按需加载工具组 ✅ 已修复
 - **位置**：[`crates/core/src/agent.rs:155`](../crates/core/src/agent.rs#L155)、[`L274-L281`](../crates/core/src/agent.rs#L274-L281)、[`crates/core/src/tool/mod.rs:308-313`](../crates/core/src/tool/mod.rs#L308-L313)
 - **根因**：`decide()` 对每个工具描述取 `split(". ").next()`，在第一个句号处直接切掉了 `load_tools` 里的 `Groups — files: ...; web: ...; shell: ...; calendar: ...; feishu: ...; tasks: ...; mcp: ...`。新会话或闲聊超 6 轮后，编排者完全不知道应用能读写文件、搜网页、看日历/飞书、执行命令或调用 MCP。
 - **修复**：`decide()` 对 `load_tools` 保留完整描述（或直接传完整可用分组摘要），且第 2/3 步刷新 `exec.tools()`。
 
-### C3. `llm::stream_pieces` 无读超时 + `run_job(Job::Task)` 持 `Engine::turn` 无超时可致全局永久死锁
+### C3. `llm::stream_pieces` 无读超时 + `run_job(Job::Task)` 持 `Engine::turn` 无超时可致全局永久死锁 ✅ 已修复
 - **位置**：[`crates/core/src/llm.rs:95-100`](../crates/core/src/llm.rs#L95-L100)、[`L186-L206`](../crates/core/src/llm.rs#L186-L206)、[`crates/core/src/engine.rs:630-635`](../crates/core/src/engine.rs#L630-L635)、[`crates/core/src/subagent.rs:24-31`](../crates/core/src/subagent.rs#L24-L31)
 - **根因**：`llm::request` 只有 `connect_timeout(10s)` 无 `read_timeout`；`run_job(Job::Task)` 在本地模式下持有全局 `Engine::turn` 调用 `subagent::run` 且外层无 `timeout`、内层硬编码永不触发的 `&Cancel::default()`。连接半开/推理假死会永久锁死全应用所有对话、提醒和整理。
 - **修复**：为 `reqwest::Client` 配 `read_timeout`（如 180–300s）；`run_job` 对 `subagent::run` 加 `tokio::time::timeout` 并透传取消信号；`check(resp?)` 纳入 `select(..., cancel)` 并限制错误体大小。
 
-### C4. `run_job` 调 `settle_started` 早于 `reply()` 落库，且 `Engine::speak` 出错时丢失成品图与报告
+### C4. `run_job` 调 `settle_started` 早于 `reply()` 落库，且 `Engine::speak` 出错时丢失成品图与报告 ✅ 已修复
 - **位置**：[`crates/core/src/engine.rs:576-596`](../crates/core/src/engine.rs#L576-L596)、[`L644-L656`](../crates/core/src/engine.rs#L644-L656)、[`L682-L717`](../crates/core/src/engine.rs#L682-L717)
 - **根因**：
   1. `run_job` 未拿 `self.turn` 就调 `settle_started`，若后台任务/生图（尤其快速报错或云端 worker）在 `reply()` 落库前完成，命中 0 行，随后 `reply()` 写入的新记录永久卡在「后台进行中」。
   2. `speak()` 在 `agent::respond` 报错/超时（或主模型不支持看图导致 `notice.images` 报 400）时直接 `?` 返回，跳过了 `fallback` 落库与 `Event::Spoke`，已扣费的成品图片沦为孤儿文件，子代理报告直接丢失。
 - **修复**：将 `settle_started` 移到 `speak()` 获取 `self.turn` 后、`prepare()` 之前；`speak()` 有 `records` 或 `fallback` 时，LLM 失败应先去图重试或降级用 `fallback` 照常落库并推送 `Spoke`。
 
-### C5. `agent::respond` 取消丢前序记录，且外部 worker 中途报错导致本机重跑有副作用工具
+### C5. `agent::respond` 取消丢前序记录，且外部 worker 中途报错导致本机重跑有副作用工具 ✅ 已修复
 - **位置**：[`crates/core/src/agent.rs:156-158`](../crates/core/src/agent.rs#L156-L158)、[`L167-L172`](../crates/core/src/agent.rs#L167-L172)、[`L199`](../crates/core/src/agent.rs#L199)、[`L442`](../crates/core/src/agent.rs#L442)
 - **根因**：`decide` 后取消返回 `Default` 清空前序 `calls`/`steps`；外部 worker 第 1 步执行了有副作用工具、第 2 步模型报错返回 `Err` 时，不仅丢弃已执行记录，`168` 行还会用原始 `brief` 回退到本机**重跑一遍**，导致重复写文件/加定时任务。
 - **修复**：取消路径保留已累积 `calls`/`steps`；通过外部 `&mut Vec<ToolRecord>` 收集调用记录，仅当确实未执行过任何工具时才允许回退本机重跑。
 
-### C6. SQLite 缺 WAL / `busy_timeout` / `foreign_keys` 及多步写事务
+### C6. SQLite 缺 WAL / `busy_timeout` / `foreign_keys` 及多步写事务 ✅ 已修复
 - **位置**：[`crates/core/src/db.rs:109-123`](../crates/core/src/db.rs#L109-L123)、[`L138-L143`](../crates/core/src/db.rs#L138-L143)、[`crates/core/src/engine.rs:590-604`](../crates/core/src/engine.rs#L590-L604)
 - **根因**：未设 `journal_mode=WAL`、`busy_timeout`、`foreign_keys=ON`；迁移未检查降级（`done > MIGRATIONS.len()`）；`clear`、`add_tool_calls`、`rename_image` 与单轮消息 5+ 条写操作均无事务包装。
 - **修复**：初始化时启用 `WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`；迁移改用 `IMMEDIATE` 事务并校验版本上限；多步写操作封装进显式事务。
 
-### C7. `ImageServer::start()` 并发竞态、`stop()` 漏杀 Python 子进程且存在 PID 复用误杀；`data_overview` 循环符号链接致主线程栈溢出
+### C7. `ImageServer::start()` 并发竞态、`stop()` 漏杀 Python 子进程且存在 PID 复用误杀；`data_overview` 循环符号链接致主线程栈溢出 ✅ 已修复
 - **位置**：[`crates/core/src/image/mod.rs:239-339`](../crates/core/src/image/mod.rs#L239-L339)、[`L368-L376`](../crates/core/src/image/mod.rs#L368-L376)、[`src-tauri/src/lib.rs:284-289`](../src-tauri/src/lib.rs#L284-L289)
 - **根因**：
   1. `start()` 无互斥锁保护，并发调用会拉起两个 `mflux-server` 留孤儿进程；`stop()` 用 `alive(pid)` 只看组长 `uv` 存活，一旦 `uv` 先退而 `python` 仍在推理就会跳过 `SIGKILL`；回收线程结束不清理 `self.pid`，且 `stop()` 不复验 `is_server_process` 也不防 `pid <= 0`，长时间运行 PID 复用可能误杀无关进程组。
@@ -102,17 +103,17 @@
 
 ## 三、高危问题（前端正确性、内存泄漏与性能）
 
-### F1. 队列连发时未等待 `api.history` 导致下一条乐观消息被旧快照冲掉
+### F1. 队列连发时未等待 `api.history` 导致下一条乐观消息被旧快照冲掉 ✅ 已修复
 - **位置**：[`src/App.tsx:448-469`](../src/App.tsx#L448-L469)、[`L511-L522`](../src/App.tsx#L511-L522)
 - **根因**：`run()` 的 `finally` 异步发起 `api.history(target)` 未 `await` 就 `setStreaming(null)` 释放 `busy`，队列 `useEffect` 立刻启动下一轮并插入乐观用户消息，随后旧 `api.history` 返回将其覆盖清空。
 - **修复**：引入自增 `historySeqRef` 守卫所有 `setMessages`（启动新 `run` 或收到 `onSpoke` 时递增使旧请求失效），或在 `finally` 中 `await api.history` 后再释放 `busy`。
 
-### F2. `useImage` 缺取消守卫致 Blob URL 永久泄漏 + 折叠模式下仍全量 IPC 预加载
+### F2. `useImage` 缺取消守卫致 Blob URL 永久泄漏 + 折叠模式下仍全量 IPC 预加载 ✅ 已修复
 - **位置**：[`src/Library.tsx:5-15`](../src/Library.tsx#L5-L15)、[`src/App.tsx:1039-1066`](../src/App.tsx#L1039-L1066)
 - **根因**：`useImage` 异步创建 `URL.createObjectURL` 前无 `active` 检查，卸载或切图后永久泄漏二进制内存（`StrictMode` 下必现）；`ToolImage` 在 `<Fold>` 折叠关闭时仍无条件拉取全部历史原图，且聊天/资料库/放大层无缓存共享。
 - **修复**：为 `useImage` 加 `active` 守卫与带引用计数的模块级缓存（按后缀设正确 MIME）；把 `Fold` 提至 `useImage` 外层，折叠时不发 IPC；消息流和资料库增加 `IntersectionObserver` 懒加载。
 
-### F3. `Rich.tsx` 解析缺陷：流式吃字、普通括号误变灰、小数/日期变列表、`旁白：` 切碎代码块
+### F3. `Rich.tsx` 解析缺陷：流式吃字、普通括号误变灰、小数/日期变列表、`旁白：` 切碎代码块 ✅ 已修复
 - **位置**：[`src/Rich.tsx:16-28`](../src/Rich.tsx#L16-L28)、[`L51-L65`](../src/Rich.tsx#L51-L65)、[`L93`](../src/Rich.tsx#L93)
 - **根因**：
   1. `inline()` 未校验 `i % 2 === 1` 且未检尾标记：流式未闭合的 `**重要内容` / `` `foo `` 会吃掉末尾 1–2 字；普通注释如 `（含鞋跟）` 误染 `.thought`；`$...$` 排在 `` `...` `` 前会把 `` `$HOME` 与 `$PATH` `` 错切为公式。
@@ -120,12 +121,12 @@
   3. `splitNarration` 在切围栏代码块前执行，代码/示例里的 `旁白：` 会腰斩 ```` ``` ```` 代码块。
 - **修复**：`inline()` 仅处理奇数匹配段并将反引号规则提前；有序列表英文 `.` / `)` 后要求至少 1 个空白；`splitNarration` 跟踪并跳过围栏代码块。
 
-### F4. 图片粘贴缺体积校验与 `onerror` 致发送死锁；发送失败丢失用户草稿与图片
+### F4. 图片粘贴缺体积校验与 `onerror` 致发送死锁；发送失败丢失用户草稿与图片 ✅ 已修复
 - **位置**：[`src/App.tsx:399-445`](../src/App.tsx#L399-L445)、[`L507-L513`](../src/App.tsx#L507-L513)
 - **根因**：`FileReader` 无 `onerror`/`onabort`，读图失败后空 `src` 占位永久卡死发送；未前置校验 10 MB 限制；`send()` 重置 `pasteNo = 0` 会让慢图回填撞号串入新图；入队即清 `draft`/`pasted`，发送失败后用户输入永久丢失。
 - **修复**：前置校验 10 MB；补 `onerror`/`onabort` 清理占位；粘贴内部 `id` 全局递增不复位；发送失败且草稿为空时恢复文本/图片。
 
-### F5. 前端高频重渲染：顶层每秒 `setTick` + 每次渲染重绑全局监听 + 全树零 `React.memo`
+### F5. 前端高频重渲染：顶层每秒 `setTick` + 每次渲染重绑全局监听 + 全树零 `React.memo` ✅ 已修复
 - **位置**：[`src/App.tsx:116`](../src/App.tsx#L116)、[`L198-L204`](../src/App.tsx#L198-L204)、[`L304-L308`](../src/App.tsx#L304-L308)、[`L343-L373`](../src/App.tsx#L343-L373)、[`src/RoleEditor.tsx:292`](../src/RoleEditor.tsx#L292)
 - **根因**：后台任务运行时顶层 `App` 每秒 `setTick`；无依赖 `useEffect` 在每次按键/流式 token/tick 时重绑 3 个全局事件；`pointermove` 同步调 `getBoundingClientRect()`；隐藏挂载的 `Settings`/`RoleEditor` 与所有历史消息的 KaTeX 渲染全部跟着重跑。
 - **修复**：计时下沉到叶组件 `<Elapsed />`；拆分并用 ref/rAF 稳定全局事件与视线计算；消息项、`Rich`、`Settings`、`RoleEditor` 检查结果加 `React.memo` / `useMemo`。
@@ -196,9 +197,9 @@
 
 ## 七、建议修复优先级（分批落地）
 
-| 批次 | 重点 | 收益 |
-|---|---|---|
-| **P0（安全止血）** | `osascript` 加 `--` 与进程回收；`sandbox-exec` 补 `job-creation`/敏感路径读拒；`shell_read_only` 堵 4 处绕过；`apimart` `refs` 白名单与下载 SSRF；`mflux-server` `Content-Length`/`Host` 校验；`usage()` 防符号链接栈溢出 | 堵住所有可利用的命令/脚本注入、沙箱逃逸、SSRF 与崩溃漏洞 |
-| **P1（稳定性核心）** | `agent::decide` 不截断 `load_tools`；`Engine::running` 原子化 + 唯一 id + `AfterReply` 重查库；`llm` 读超时 + `subagent` 超时；`run_job` `settle_started` 移至拿 `turn` 后 + `speak` 失败保底落库；SQLite 开 WAL/`busy_timeout`/事务；`mcp.rs` 改 `BTreeMap` 缓存键 | 解决日常高频遇到的话术/工具失灵、死锁、丢图与数据竞态 |
-| **P2（前端体验）** | 修 `App.tsx` 队列吞消息、粘贴图报错/丢草稿；修 `Rich.tsx` 吃字/小数变列表；修 `useImage` Blob 泄漏与折叠预加载；下沉 `setTick` 消除每秒整树重渲染；修 `styles.css` 失效字体与撤销按钮隐身 | 明显提升聊天流畅度、内存占用与渲染准确度 |
-| **P3（架构与卫生）** | `atomic_write` 统一封装；`reqwest::Client` 复用；`calendar.swift` 改 JSON；`ImageServer` 进程组强杀；`App.tsx`/`Settings.tsx` 拆分 | 降低长期维护成本与偶发边角故障 |
+| 批次 | 状态 | 重点 | 收益 |
+|---|---|---|---|
+| **P0（安全止血）** | ✅ 已完成 | `osascript` 加 `--` 与进程回收；`sandbox-exec` 补 `job-creation`/敏感路径读拒；`shell_read_only` 堵 4 处绕过；污点传播加固；`apimart` `refs` 白名单与下载 SSRF；`mflux-server` `Content-Length`/`Host` 校验；`usage()` 防符号链接栈溢出 | 堵住所有可利用的命令/脚本注入、沙箱逃逸、SSRF 与崩溃漏洞 |
+| **P1（稳定性核心）** | ✅ 已完成 | `agent::decide` 不截断 `load_tools`；`Engine::running` 原子化 + 唯一 id + `AfterReply` 重查库；`llm` 读超时 + `subagent` 超时；`run_job` `settle_started` 移至拿 `turn` 后 + `speak` 失败保底落库；SQLite 开 WAL/`busy_timeout`/事务；`mcp.rs` 改 `BTreeMap` 缓存键；`ImageServer` 并发与进程组强杀；`schedule` 越权与时区修复 | 解决日常高频遇到的话术/工具失灵、死锁、丢图与数据竞态 |
+| **P2（前端体验）** | ✅ 已完成 | 修 `App.tsx` 队列吞消息、粘贴图报错/丢草稿；修 `Rich.tsx` 吃字/小数变列表/代码块被旁白切碎；修 `useImage` Blob 泄漏、折叠预加载与懒加载；下沉 `<Elapsed />` 与 `React.memo`/rAF 消除高频整树重渲染；修 `Settings`/`RoleEditor`/`avatars` 失步与竞态；修 `styles.css` 失效字体、撤销按钮隐身与动态强调色 | 明显提升聊天流畅度、内存占用与渲染准确度 |
+| **P3（架构与卫生）** | ⏳ 待后续 | `atomic_write` 统一封装；`reqwest::Client` 复用；`LOCAL_BUSY` 改 `RwLock`；`files.rs` 原子写/`is_file()`；`calendar.swift` 改 JSON；`Config` 按名称查找；`context::with_tools` 历史参数截断；`App.tsx`/`Settings.tsx` 拆分与本地字体打包 | 降低长期维护成本与偶发边角故障 |

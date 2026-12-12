@@ -1,4 +1,4 @@
-import { Fragment, ReactNode } from "react";
+import { Fragment, memo, ReactNode } from "react";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 
@@ -9,23 +9,26 @@ import "katex/dist/katex.min.css";
 // 这样「$5 和 $10」这种钱数不会被当成公式；写错的公式 KaTeX 会标红显示，不会报错
 const math = (src: string, display: boolean, key: number) => (
   <span key={key} className={display ? "math display" : "math"}
-    dangerouslySetInnerHTML={{ __html: katex.renderToString(src, { displayMode: display, throwOnError: false, maxSize: 10, maxExpand: 100 }) }} />
+    dangerouslySetInnerHTML={{ __html: katex.renderToString(src, { displayMode: display, throwOnError: false, trust: false, maxSize: 10, maxExpand: 100 }) }} />
 );
 
 // 全角括号里是一整句（以。！？…结尾）的，是角色没说出口的内心活动，显示成灰色；「（含鞋跟）」这种注释不算
 function inline(s: string): ReactNode[] {
-  return s.split(/(\$\$[^$\n]+\$\$|\$(?!\s)[^$\n]*?[^\s$]\$(?!\d)|`[^`\n]+`|\*\*[^*\n]+\*\*|（[^（）\n]*[。！？…]）)/).map((p, i) =>
-    p.length > 4 && p.startsWith("$$") && p.endsWith("$$") ? math(p.slice(2, -2), true, i)
-    : p.length > 2 && p.startsWith("$") && p.endsWith("$") ? math(p.slice(1, -1), false, i)
-    : p.length > 2 && p.startsWith("`") ? <code key={i}>{p.slice(1, -1)}</code>
-    : p.length > 4 && p.startsWith("**") ? <strong key={i}>{inline(p.slice(2, -2))}</strong>
-    : p.startsWith("（") && p.endsWith("）") ? <span key={i} className="thought">{p}</span>
-    : p,
-  );
+  return s.split(/(`[^`\n]+`|\$\$[^$\n]+\$\$|\$(?!\s)[^$\n]*?[^\s$]\$(?!\d)|\*\*[^*\n]+\*\*|（[^（）\n]*[。！？…]）)/).map((p, i) => {
+    if (i % 2 === 0) return p;
+    if (p.length > 2 && p.startsWith("`") && p.endsWith("`")) return <code key={i}>{p.slice(1, -1)}</code>;
+    if (p.length > 4 && p.startsWith("$$") && p.endsWith("$$")) return math(p.slice(2, -2), true, i);
+    if (p.length > 2 && p.startsWith("$") && p.endsWith("$")) return math(p.slice(1, -1), false, i);
+    if (p.length > 4 && p.startsWith("**") && p.endsWith("**")) return <strong key={i}>{inline(p.slice(2, -2))}</strong>;
+    if (p.startsWith("（") && p.endsWith("）")) return <span key={i} className="thought">{p}</span>;
+    return p;
+  });
 }
 
+const OL_RE = /^\s*\d+(?:[.)]\s+|、\s*)/;
+
 const kind = (line: string) =>
-  !line.trim() ? "blank" : /^\s*\|/.test(line) ? "table" : /^\s*[-*•]\s+/.test(line) ? "ul" : /^\s*\d+[.)、]\s*/.test(line) ? "ol" : /^#{1,6}\s/.test(line) ? "h" : "p";
+  !line.trim() ? "blank" : /^\s*\|/.test(line) ? "table" : /^\s*[-*•]\s+/.test(line) ? "ul" : OL_RE.test(line) ? "ol" : /^#{1,6}\s/.test(line) ? "h" : "p";
 
 /** 表格的一行切成格子。反引号里的 | 是内容，不是分隔 */
 const cells = (line: string) =>
@@ -50,18 +53,31 @@ function blocks(text: string) {
  */
 export function splitNarration(text: string) {
   const out: { narr: boolean; text: string }[] = [];
-  for (const line of text.replace(/([^\n])[ \t]*(旁白\s*[:：])/g, "$1\n$2").split("\n")) {
-    const m = line.match(/^\s*旁白\s*[:：]\s*(.*)$/);
+  const pushSpeech = (line: string) => {
     const last = out[out.length - 1];
-    if (m) out.push({ narr: true, text: m[1] });
-    else if (last && !last.narr) last.text += "\n" + line;
+    if (last && !last.narr) last.text += "\n" + line;
     else out.push({ narr: false, text: line });
+  };
+  let inFence = false;
+  for (const raw of text.split("\n")) {
+    const fences = raw.match(/```/g)?.length ?? 0;
+    if (inFence || /^\s*```/.test(raw)) {
+      pushSpeech(raw);
+      if (fences % 2 === 1) inFence = !inFence;
+      continue;
+    }
+    for (const line of raw.replace(/([^\n])[ \t]*(旁白\s*[:：])/g, "$1\n$2").split("\n")) {
+      const m = line.match(/^\s*旁白\s*[:：]\s*(.*)$/);
+      if (m) out.push({ narr: true, text: m[1] });
+      else pushSpeech(line);
+    }
+    if (fences % 2 === 1) inFence = !inFence;
   }
   return out.filter((s) => s.text.trim());
 }
 
 /** 角色的一条回复：说的话一个气泡，每段旁白单独一个气泡、套上括号。`id` 挂在第一个气泡上，跳转定位用 */
-export function Reply({ text, id, out }: { text: string; id?: string; out?: boolean }) {
+export const Reply = memo(function Reply({ text, id, out }: { text: string; id?: string; out?: boolean }) {
   const segs = splitNarration(text);
   const dim = out ? " out" : "";
   if (!segs.length) return <div id={id} className={`msg her${dim}`}><Rich text={text} /></div>;
@@ -75,10 +91,10 @@ export function Reply({ text, id, out }: { text: string; id?: string; out?: bool
       })}
     </>
   );
-}
+});
 
 /** 角色回复的正文。 */
-export default function Rich({ text }: { text: string }) {
+const Rich = memo(function Rich({ text }: { text: string }) {
   // 奇数段是 ``` 围起来的代码；没写完的（还在流式输出）也按代码显示
   const parts = text.split(/```[^\n]*\n?([\s\S]*?)(?:```|$)/);
   return (
@@ -90,7 +106,7 @@ export default function Rich({ text }: { text: string }) {
           blocks(part).map((b, j) => {
             const key = `${i}.${j}`;
             if (b.kind === "ul") return <ul key={key}>{b.lines.map((l, n) => <li key={n}>{inline(l.replace(/^\s*[-*•]\s+/, ""))}</li>)}</ul>;
-            if (b.kind === "ol") return <ol key={key}>{b.lines.map((l, n) => <li key={n}>{inline(l.replace(/^\s*\d+[.)、]\s*/, ""))}</li>)}</ol>;
+            if (b.kind === "ol") return <ol key={key}>{b.lines.map((l, n) => <li key={n}>{inline(l.replace(OL_RE, ""))}</li>)}</ol>;
             if (b.kind === "table") {
               // 第二行是 |---|---| 时第一行是表头；还在流式输出、只来了一行时先按普通行显示
               const head = /^[\s|:-]+$/.test(b.lines[1] ?? "") && b.lines[1].includes("-");
@@ -111,4 +127,6 @@ export default function Rich({ text }: { text: string }) {
       )}
     </>
   );
-}
+});
+
+export default Rich;

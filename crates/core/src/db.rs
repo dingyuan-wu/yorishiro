@@ -107,7 +107,10 @@ pub struct Db(Connection);
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let conn = Connection::open(path)?;
+        // 文件库启用 WAL 和忙等待，避免外部只读查询或并发切换立刻 SQLITE_BUSY
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?;
+        Self::init(conn)
     }
 
     pub fn memory() -> Result<Self> {
@@ -115,9 +118,13 @@ impl Db {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let done: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if done > MIGRATIONS.len() {
+            return Err(crate::Error::Msg(format!("数据库版本（{done}）高于当前程序支持的版本（{}），请升级应用", MIGRATIONS.len())));
+        }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(done) {
-            conn.execute_batch(&format!("BEGIN; {sql} PRAGMA user_version = {}; COMMIT;", i + 1))?;
+            conn.execute_batch(&format!("BEGIN IMMEDIATE; {sql} PRAGMA user_version = {}; COMMIT;", i + 1))?;
         }
         Ok(Self(conn))
     }
@@ -136,10 +143,23 @@ impl Db {
     /// 清空一条对话线：消息、工具调用记录、摘要和整理进度都删掉，线本身留着。返回删了几条消息。
     /// 完整记录是文件（见 `chronicle`），不在这里，清空对话时留着。
     pub fn clear(&self, thread: i64) -> Result<usize> {
-        self.0.execute("DELETE FROM tool_call WHERE message_id IN (SELECT id FROM message WHERE thread_id = ?1)", [thread])?;
-        self.0.execute("DELETE FROM summary WHERE thread_id = ?1", [thread])?;
-        self.0.execute("DELETE FROM digest WHERE thread_id = ?1", [thread])?;
-        Ok(self.0.execute("DELETE FROM message WHERE thread_id = ?1", [thread])?)
+        self.0.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<usize> {
+            self.0.execute("DELETE FROM tool_call WHERE message_id IN (SELECT id FROM message WHERE thread_id = ?1)", [thread])?;
+            self.0.execute("DELETE FROM summary WHERE thread_id = ?1", [thread])?;
+            self.0.execute("DELETE FROM digest WHERE thread_id = ?1", [thread])?;
+            Ok(self.0.execute("DELETE FROM message WHERE thread_id = ?1", [thread])?)
+        })();
+        match res {
+            Ok(n) => {
+                self.0.execute_batch("COMMIT")?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = self.0.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn append(&self, thread: i64, sender: &str, content: &str) -> Result<Message> {
@@ -176,8 +196,8 @@ impl Db {
         })?;
         for call in calls {
             let (id, record) = call?;
-            if let Some(m) = messages.iter_mut().find(|m| m.id == id) {
-                m.tools.push(record);
+            if let Ok(pos) = messages.binary_search_by_key(&id, |m| m.id) {
+                messages[pos].tools.push(record);
             }
         }
         Ok(messages)
@@ -215,6 +235,43 @@ impl Db {
     pub fn set_steps(&self, id: i64, steps: &str) -> Result<()> {
         self.0.execute("UPDATE message SET steps = ?2 WHERE id = ?1", params![id, steps])?;
         Ok(())
+    }
+
+    /// 把某条历史消息的编排步骤里第 `step_index` 步标为已处理（重试、跳过模型直接画图或忽略），持久化回 `message.steps`。
+    /// 返回更新后的完整 `steps` 文本；消息不存在或索引越界时返回 `Ok(None)`。
+    pub fn resolve_step(&self, message_id: i64, step_index: usize, note: &str) -> Result<Option<String>> {
+        let clean = note.replace(['\r', '\n'], " ").trim().to_string();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let steps: Option<String> = rusqlite::OptionalExtension::optional(self.0.query_row(
+            "SELECT steps FROM message WHERE id = ?1",
+            [message_id],
+            |r| r.get(0),
+        ))?;
+        let Some(steps) = steps.filter(|s| !s.is_empty()) else { return Ok(None) };
+        let mut blocks: Vec<String> = split_step_blocks(&steps).into_iter().map(String::from).collect();
+        let Some(block) = blocks.get_mut(step_index) else { return Ok(None) };
+        // 再次重试时替换上一条 [已处理：...] 标记，避免堆叠多行
+        let trimmed = strip_resolved_footer(block);
+        *block = format!("{trimmed}\n[已处理：{clean}]");
+        let updated = blocks.join("\n\n");
+        self.0.execute("UPDATE message SET steps = ?2 WHERE id = ?1", params![message_id, updated])?;
+        Ok(Some(updated))
+    }
+
+    /// 把某条历史消息里第 `tool_index` 条失败工具记录标为已处理（如已重新发起画图），持久化回 `tool_call.result`。
+    pub fn resolve_tool_error(&self, message_id: i64, tool_index: usize, note: &str) -> Result<Option<String>> {
+        let clean = note.replace(['\r', '\n'], " ").trim().to_string();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.0.prepare("SELECT id, result FROM tool_call WHERE message_id = ?1 ORDER BY id")?;
+        let rows: Vec<(i64, String)> = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let Some((id, result)) = rows.get(tool_index) else { return Ok(None) };
+        let updated = format!("{}\n[已处理：{clean}]", strip_resolved_footer(result));
+        self.0.execute("UPDATE tool_call SET result = ?2 WHERE id = ?1", params![id, updated])?;
+        Ok(Some(updated))
     }
 
     pub fn set_thinking(&self, id: i64, thinking: &str) -> Result<()> {
@@ -258,7 +315,7 @@ impl Db {
     }
 
     pub fn set_digested(&self, thread: i64, upto: i64) -> Result<()> {
-        self.0.execute("INSERT INTO digest(thread_id, upto) VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET upto = ?2", params![thread, upto])?;
+        self.0.execute("INSERT INTO digest(thread_id, upto) VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET upto = max(upto, ?2)", params![thread, upto])?;
         Ok(())
     }
 
@@ -289,12 +346,25 @@ impl Db {
     /// 把一个角色记录里的图片路径从 `from` 换成 `to`。
     pub fn rename_image(&self, role: &str, from: &str, to: &str) -> Result<()> {
         let mine = "SELECT m.id FROM message m JOIN thread t ON t.id = m.thread_id WHERE t.role = ?1";
-        self.0.execute(&format!("UPDATE tool_call SET image = ?3 WHERE image = ?2 AND message_id IN ({mine})"), params![role, from, to])?;
-        self.0.execute(
-            &format!("UPDATE message SET images = trim(replace(char(10) || images || char(10), char(10) || ?2 || char(10), char(10) || ?3 || char(10)), char(10)) WHERE id IN ({mine})"),
-            params![role, from, to],
-        )?;
-        Ok(())
+        self.0.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            self.0.execute(&format!("UPDATE tool_call SET image = ?3 WHERE image = ?2 AND message_id IN ({mine})"), params![role, from, to])?;
+            self.0.execute(
+                &format!("UPDATE message SET images = trim(replace(char(10) || images || char(10), char(10) || ?2 || char(10), char(10) || ?3 || char(10)), char(10)) WHERE id IN ({mine})"),
+                params![role, from, to],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.0.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.0.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// 一条对话线里最后一条消息：（谁发的，内容，时间）。会话列表的预览用。
@@ -330,14 +400,60 @@ impl Db {
 
     /// 把一轮里的工具调用挂到刚保存的那条回复上。
     pub fn add_tool_calls(&self, message: i64, calls: &[ToolRecord]) -> Result<()> {
-        for c in calls {
-            self.0.execute(
-                "INSERT INTO tool_call(message_id, name, args, result, status, image, confirmed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![message, c.name, c.args, c.result, c.status, c.image, c.confirmed],
-            )?;
+        if calls.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.0.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            let mut stmt = self.0.prepare("INSERT INTO tool_call(message_id, name, args, result, status, image, confirmed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            for c in calls {
+                stmt.execute(params![message, c.name, c.args, c.result, c.status, c.image, c.confirmed])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.0.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.0.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
+}
+
+fn split_step_blocks(steps: &str) -> Vec<&str> {
+    let mut starts = vec![0usize];
+    let bytes = steps.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if &bytes[i..i + 2] == b"\n\n" {
+            let rest = &steps[i + 2..];
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].starts_with(". 交给") {
+                starts.push(i + 2);
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, &s) in starts.iter().enumerate() {
+        let e = starts.get(idx + 1).map_or(steps.len(), |&next| next - 2);
+        out.push(&steps[s..e]);
+    }
+    out
+}
+
+fn strip_resolved_footer(s: &str) -> &str {
+    let trimmed = s.trim_end_matches(['\r', '\n']);
+    if let Some((head, tail)) = trimmed.rsplit_once('\n') {
+        if tail.starts_with("[已处理：") && tail.ends_with(']') {
+            return head;
+        }
+    }
+    trimmed
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
@@ -368,6 +484,29 @@ mod tests {
         db.append(t, "assistant", "早上好").unwrap();
         let (sender, content, _) = db.last_message(t).unwrap().unwrap();
         assert_eq!((sender.as_str(), content.as_str()), ("assistant", "早上好"));
+    }
+
+    #[test]
+    fn resolve_step_and_tool_error_persist_and_replace_previous_note() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        let m = db.append(t, "assistant", "抱歉").unwrap();
+        let steps = "1. 交给本机 gemma，调了 1 次工具\n任务：A\n结果：ok\n\n2. 交给本机 gemma，调了 0 次工具\n任务：Draw 2B\n\nSecond paragraph\n结果：refused";
+        db.set_steps(m.id, steps).unwrap();
+        let first = db.resolve_step(m.id, 1, "已跳过模型直接送画图").unwrap().unwrap();
+        assert!(first.ends_with("结果：refused\n[已处理：已跳过模型直接送画图]"), "{first}");
+        // 再次处理时替换上一条标记而不堆叠
+        let second = db.resolve_step(m.id, 1, "已用 本机 qwen 重试并执行").unwrap().unwrap();
+        assert_eq!(second.matches("[已处理：").count(), 1, "{second}");
+        assert!(second.ends_with("结果：refused\n[已处理：已用 本机 qwen 重试并执行]"));
+        assert!(db.resolve_step(m.id, 5, "x").unwrap().is_none(), "越界索引返回 None");
+
+        db.add_tool_calls(m.id, &[ToolRecord { name: "generate_image".into(), args: "{}".into(), result: "boom".into(), status: "error".into(), image: None, confirmed: true }]).unwrap();
+        let res = db.resolve_tool_error(m.id, 0, "已重新发起画图").unwrap().unwrap();
+        assert_eq!(res, "boom\n[已处理：已重新发起画图]");
+        let h = db.history(t).unwrap();
+        assert_eq!(h[0].steps, second);
+        assert_eq!(h[0].tools[0].result, res);
     }
 
     #[test]

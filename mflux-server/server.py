@@ -10,11 +10,12 @@ import argparse
 import base64
 import dataclasses
 import gc
-import io
 import json
 import logging
+import signal
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -26,12 +27,16 @@ log = logging.getLogger("mflux-server")
 MAX_SIDE = 2048
 MAX_N = 4
 MAX_REFS = 4
+MAX_PROMPT_CHARS = 20_000
+MAX_BODY_BYTES = 1024 * 1024
+MAX_SEED = 2**64 - MAX_N - 1
 
-# 名字 -> (模型目录名, 能不能用参考图, 默认步数；None 表示用 mflux 给这个模型的默认值)
+# 名字 -> (模型目录名, 能不能用参考图, 默认步数；None 表示用 mflux 给这个模型的默认值, 画完是否立即卸载)
 MODELS = {
-    "z-image-turbo": ("z-image-turbo-8bit", False, 9),
-    "flux3-klein": ("flux3-image-klein-8bit", True, None),
-    "qwen-image-edit": ("qwen-image-2.1-turbo-edit-8bit", True, None),
+    "z-image-turbo": ("z-image-turbo-8bit", False, 9, False),
+    "flux3-klein": ("flux3-image-klein-8bit", True, None, False),
+    # 权重 17 GB + Metal 缓冲常驻会挤压本机 LLM（oMLX）的预检内存上限；画完立即卸载（再加载约 3.8s）
+    "qwen-image-edit": ("qwen-image-2.1-turbo-edit-8bit", True, None, True),
 }
 
 
@@ -50,6 +55,13 @@ def load_model(name: str, path: Path):
 
     # 显式给 Turbo 的配置：本地目录名推断不出来，会按基础版的 20 步走
     return QwenImage21Edit(model_path=str(path), model_config=ModelConfig.qwen_image_21_turbo())
+
+
+def attach_memory_saver(model) -> None:
+    """单张大图生成时逐步释放编码器和 transformer，压低推理峰值内存（模型随后会被卸载）。"""
+    from mflux.callbacks.instances.memory_saver import MemorySaver
+
+    model.callbacks.register(MemorySaver(model=model, keep_transformer=False, cache_limit_bytes=None))
 
 
 def run_model(name: str, model, p: "GenParams", seed: int):
@@ -77,13 +89,21 @@ class GenParams:
     refs: tuple[str, ...]
 
 
-def parse_request(body: dict) -> GenParams:
+def _is_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def parse_request(body: dict, allowed_ref_dirs: tuple[Path, ...] | None = None) -> GenParams:
     """校验并解析请求体。字段不合法时抛 ValueError（返回 400）。"""
     prompt = body.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt 不能为空")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError(f"prompt 过长，最多 {MAX_PROMPT_CHARS} 字符")
 
-    size = body.get("size", "1024x1024")
+    size = body.get("size")
+    if size is None:
+        size = "1024x1024"
     try:
         w, h = (int(x) for x in str(size).lower().split("x"))
     except ValueError:
@@ -91,31 +111,50 @@ def parse_request(body: dict) -> GenParams:
     if not (256 <= w <= MAX_SIDE and 256 <= h <= MAX_SIDE) or w % 16 or h % 16:
         raise ValueError(f"size 的宽高需在 256–{MAX_SIDE} 之间且为 16 的倍数，收到 {w}x{h}")
 
-    n = body.get("n", 1)
-    if not isinstance(n, int) or not 1 <= n <= MAX_N:
+    n = body.get("n")
+    if n is None:
+        n = 1
+    if not _is_int(n) or not 1 <= n <= MAX_N:
         raise ValueError(f"n 需在 1–{MAX_N} 之间")
 
     seed = body.get("seed")
-    if seed is not None and (not isinstance(seed, int) or seed < 0):
-        raise ValueError("seed 需为非负整数")
+    if seed is not None and (not _is_int(seed) or not 0 <= seed <= MAX_SEED):
+        raise ValueError(f"seed 需为 0–{MAX_SEED} 之间的整数")
 
     steps = body.get("steps")
-    if steps is not None and (not isinstance(steps, int) or not 1 <= steps <= 50):
+    if steps is not None and (not _is_int(steps) or not 1 <= steps <= 50):
         raise ValueError("steps 需在 1–50 之间")
 
     model = body.get("model")
     if model is not None and model not in MODELS:
         raise ValueError(f"没有这个模型：{model!r}，可选 {', '.join(MODELS)}")
+    if model == "qwen-image-edit" and (w % 32 or h % 32):
+        raise ValueError(f"qwen-image-edit 的宽高需为 32 的倍数，收到 {w}x{h}")
 
-    refs = body.get("reference_images", [])
-    if not isinstance(refs, list) or len(refs) > MAX_REFS or not all(isinstance(r, str) and Path(r).is_file() for r in refs):
+    refs = body.get("reference_images")
+    if refs is None:
+        refs = []
+    if not isinstance(refs, list) or len(refs) > MAX_REFS:
         raise ValueError(f"reference_images 需为最多 {MAX_REFS} 个存在的本机图片路径")
+    resolved_refs: list[str] = []
+    roots = tuple(d.resolve() for d in allowed_ref_dirs) if allowed_ref_dirs else None
+    for r in refs:
+        if not isinstance(r, str):
+            raise ValueError(f"reference_images 需为最多 {MAX_REFS} 个存在的本机图片路径")
+        p = Path(r).resolve()
+        if not p.is_file():
+            raise ValueError(f"reference_images 需为最多 {MAX_REFS} 个存在的本机图片路径")
+        if roots is not None and not any(p.is_relative_to(root) for root in roots):
+            raise ValueError("reference_images 路径不在允许目录内")
+        resolved_refs.append(str(p))
 
-    fmt = body.get("response_format", "b64_json")
+    fmt = body.get("response_format")
+    if fmt is None:
+        fmt = "b64_json"
     if fmt not in ("b64_json", "path"):
         raise ValueError("response_format 只支持 b64_json 或 path")
 
-    return GenParams(prompt.strip(), w, h, n, seed, steps, fmt == "b64_json", model, tuple(refs))
+    return GenParams(prompt.strip(), w, h, n, seed, steps, fmt == "b64_json", model, tuple(resolved_refs))
 
 
 class Engine:
@@ -147,24 +186,33 @@ class Engine:
 
     def _load(self, name: str):
         if self._name != name:
-            self._unload()  # 一次只放一个模型，先腾内存
+            # 先确认目标模型目录存在再卸载旧模型，避免切到一个未下载模型把当前模型白白卸掉
             path = self.models_dir / MODELS[name][0]
             if not path.is_dir():
                 raise ValueError(f"模型 {name} 的目录不存在：{path}")
+            self._unload()  # 一次只放一个模型，先腾内存
             t = time.monotonic()
-            self._model, self._name = load_model(name, path), name
+            try:
+                self._model, self._name = load_model(name, path), name
+            except Exception:
+                self._clear_cache()
+                raise
+            self._last_used = time.monotonic()
             log.info("模型已加载：%s（%.1fs）", path, time.monotonic() - t)
         return self._model
+
+    def _clear_cache(self):
+        import mlx.core as mx
+
+        gc.collect()
+        mx.clear_cache()
 
     def _unload(self):
         if self._model is None:
             return
-        import mlx.core as mx
-
         log.info("卸载模型 %s", self._name)
         self._model = self._name = None
-        gc.collect()
-        mx.clear_cache()
+        self._clear_cache()
 
     def _unload_if_idle(self):
         if self._model is not None and time.monotonic() - self._last_used > self.idle_unload:
@@ -174,7 +222,10 @@ class Engine:
     def _idle_watch(self):
         while True:
             time.sleep(min(30, self.idle_unload))
-            self._worker.submit(self._unload_if_idle).result()
+            try:
+                self._worker.submit(self._unload_if_idle).result()
+            except Exception:
+                log.exception("空闲卸载巡检失败")
 
     def preload(self):
         self._worker.submit(self._load, self.default_model).result()
@@ -187,33 +238,64 @@ class Engine:
         import random
 
         name = p.model or self.default_model
-        model = self._load(name)
-        if p.refs and not MODELS[name][1]:
-            log.warning("%s 不支持参考图，忽略 %d 张", name, len(p.refs))
-        if p.steps is None and MODELS[name][2]:
-            p = dataclasses.replace(p, steps=MODELS[name][2])
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        base_seed = p.seed if p.seed is not None else random.randrange(2**31)
-        out = []
-        for i in range(p.n):
-            seed = base_seed + i
-            t = time.monotonic()
-            img = run_model(name, model, p, seed)
-            path = self.output_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}.png"
-            img.save(path=path)
-            log.info("出图 %s %dx%d 参考图%d seed=%d %.1fs -> %s", name, p.width, p.height, len(p.refs), seed, time.monotonic() - t, path)
-            item = {"path": str(path), "seed": seed, "revised_prompt": p.prompt, "model": name}
-            if p.b64:
-                buf = io.BytesIO()
-                img.image.save(buf, format="PNG")
-                item["b64_json"] = base64.b64encode(buf.getvalue()).decode()
-            out.append(item)
-        self._last_used = time.monotonic()
-        return out
+        unload_after = MODELS[name][3]
+        model = None
+        img = None
+        used_model = False
+        try:
+            model = self._load(name)
+            used_model = True
+            if unload_after and p.n == 1:
+                attach_memory_saver(model)
+            if p.refs and not MODELS[name][1]:
+                log.warning("%s 不支持参考图，忽略 %d 张", name, len(p.refs))
+            if p.steps is None and MODELS[name][2]:
+                p = dataclasses.replace(p, steps=MODELS[name][2])
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            base_seed = p.seed if p.seed is not None else random.randrange(2**31)
+            out = []
+            for i in range(p.n):
+                seed = base_seed + i
+                t = time.monotonic()
+                img = run_model(name, model, p, seed)
+                # 加随机后缀防同秒同 seed 文件名碰撞导致 mflux 另存为 _1.png 与返回路径错位
+                path = self.output_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}-{uuid.uuid4().hex[:8]}.png"
+                img.save(path=path)
+                log.info("出图 %s %dx%d 参考图%d seed=%d %.1fs -> %s", name, p.width, p.height, len(p.refs), seed, time.monotonic() - t, path)
+                item = {"path": str(path), "seed": seed, "revised_prompt": p.prompt, "model": name}
+                if p.b64:
+                    item["b64_json"] = base64.b64encode(path.read_bytes()).decode()
+                if getattr(img, "image", None) is not None:
+                    try:
+                        img.image.close()
+                    except Exception:
+                        pass
+                img = None
+                out.append(item)
+                if i + 1 < p.n:
+                    self._clear_cache()
+            return out
+        finally:
+            img = None
+            if model is not None and not unload_after:
+                cache = getattr(model, "prompt_cache", None)
+                if isinstance(cache, dict):
+                    cache.clear()
+            model = None
+            self._last_used = time.monotonic()
+            if used_model:
+                if unload_after:
+                    self._unload()
+                else:
+                    self._clear_cache()
 
 
-def make_handler(engine: Engine):
+def make_handler(engine: Engine, port: int, allowed_ref_dirs: tuple[Path, ...]):
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost"}
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def _send(self, status: int, payload: dict):
             data = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
@@ -223,9 +305,20 @@ def make_handler(engine: Engine):
             self.wfile.write(data)
 
         def _error(self, status: int, msg: str):
-            self._send(status, {"error": {"message": msg, "type": "invalid_request_error" if status == 400 else "server_error"}})
+            self._send(status, {"error": {"message": msg, "type": "invalid_request_error" if 400 <= status < 500 else "server_error"}})
+
+        def _origin_ok(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host and host not in allowed_hosts:
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+                return False
+            return True
 
         def do_GET(self):
+            if not self._origin_ok():
+                return self._error(403, "拒绝非本机来源")
             if self.path == "/health":
                 self._send(200, {"status": "ok", "model": engine.loaded, "model_loaded": engine.loaded is not None})
             elif self.path == "/v1/models":
@@ -234,14 +327,26 @@ def make_handler(engine: Engine):
                 self._error(404, f"未知路径 {self.path}")
 
         def do_POST(self):
+            if not self._origin_ok():
+                return self._error(403, "拒绝非本机来源")
             if self.path != "/v1/images/generations":
                 return self._error(404, f"未知路径 {self.path}")
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._error(415, "Content-Type 需为 application/json")
             try:
                 length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                return self._error(400, "Content-Length 不合法")
+            if length < 0:
+                return self._error(400, "Content-Length 不能为负")
+            if length > MAX_BODY_BYTES:
+                return self._error(413, f"请求体超过上限 {MAX_BODY_BYTES} 字节")
+            try:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("请求体需为 JSON 对象")
-                params = parse_request(body)
+                params = parse_request(body, allowed_ref_dirs=allowed_ref_dirs)
             except (ValueError, json.JSONDecodeError) as e:
                 return self._error(400, str(e))
             try:
@@ -272,18 +377,25 @@ def main():
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    engine = Engine(args.models_dir.expanduser(), args.model, args.output_dir.expanduser(), args.idle_unload)
+    out_dir = args.output_dir.expanduser()
+    engine = Engine(args.models_dir.expanduser(), args.model, out_dir, args.idle_unload)
     if not engine.available():
         raise SystemExit(f"{args.models_dir} 下一个模型都没有，需要 {', '.join(d for d, *_ in MODELS.values())} 之一")
     if args.preload:
         engine.preload()
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine))
+    allowed_ref_dirs = (out_dir, home / "roles")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, args.port, allowed_ref_dirs))
+    server.daemon_threads = True
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     log.info("监听 http://127.0.0.1:%d（可用模型 %s）", args.port, ", ".join(engine.available()))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
+        engine._worker.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

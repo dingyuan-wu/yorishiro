@@ -52,7 +52,7 @@ pub fn parse_local(when: &str) -> Option<i64> {
     let mut d = date.split('-').map(|p| p.parse::<i32>().ok());
     let mut t = time.split(':').map(|p| p.parse::<i32>().ok());
     let (y, mo, day, h, mi) = (d.next()??, d.next()??, d.next()??, t.next()??, t.next()??);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) || !(0..24).contains(&h) || !(0..60).contains(&mi) {
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&day) || !(0..24).contains(&h) || !(0..60).contains(&mi) {
         return None;
     }
     // SAFETY: mktime 只读写这里的 tm
@@ -60,7 +60,9 @@ pub fn parse_local(when: &str) -> Option<i64> {
         let mut tm: libc::tm = std::mem::zeroed();
         (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_isdst) = (y - 1900, mo - 1, day, h, mi, -1);
         let ts = libc::mktime(&mut tm);
-        (ts != -1).then_some(ts as i64)
+        // 回验年月日时分，挡掉 2026-02-31 这类被 mktime 静默顺延的非法日期
+        let exact = tm.tm_year == y - 1900 && tm.tm_mon == mo - 1 && tm.tm_mday == day && tm.tm_hour == h && tm.tm_min == mi;
+        (ts != -1 && exact).then_some(ts as i64)
     }
 }
 
@@ -70,29 +72,29 @@ pub fn format_local(ts: i64) -> String {
     unsafe {
         let t = ts as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
         let mut buf = [0u8; 32];
         let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%Y-%m-%d %H:%M".as_ptr(), &tm);
-        let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday as usize % 7];
+        let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday.rem_euclid(7) as usize];
         format!("{} {day}", String::from_utf8_lossy(&buf[..n]))
     }
 }
 
 /// 给模型的回话里用：`2026-12-04 17:28 Fri (5:28 PM)`。只写 24 小时制时，小模型会把 17:28 念成「七点二十八」。
+/// 直接从 `localtime_r` 读本地时分，避免 UTC+05:30 这类半小时时区分钟算错
 fn spoken(ts: i64) -> String {
-    let (h, m) = (((ts + offset(ts)) / 3600).rem_euclid(24), (ts / 60).rem_euclid(60));
-    format!("{} ({}:{m:02} {})", format_local(ts), if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
-}
-
-/// 本地时间比 UTC 快多少秒
-fn offset(ts: i64) -> i64 {
-    // SAFETY: localtime_r 只写入这里的 tm
-    unsafe {
+    let (h, m) = unsafe {
         let t = ts as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm.tm_gmtoff as i64
-    }
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            (0, 0)
+        } else {
+            (tm.tm_hour, tm.tm_min)
+        }
+    };
+    format!("{} ({}:{m:02} {})", format_local(ts), if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
 }
 
 pub fn list(home: &Path) -> Vec<Entry> {
@@ -135,13 +137,22 @@ pub fn add(home: &Path, role: &str, when: &str, repeat: &str, text: &str, now: i
     Ok(format!("Scheduled as #{id} for {}{}.", spoken(at), if repeat.is_empty() { String::new() } else { format!(", repeating {repeat}") }))
 }
 
-pub fn cancel(home: &Path, id: u64) -> Result<String, String> {
+/// 取消一条定时任务。`role` 给了就只能取消该角色自己的，避免角色间越权取消或报错泄露别的角色的提醒
+pub fn cancel(home: &Path, role: Option<&str>, id: u64) -> Result<String, String> {
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     let mut all = load(home);
     let before = all.len();
-    all.retain(|e| e.id != id);
+    all.retain(|e| !(e.id == id && role.is_none_or(|r| r.is_empty() || e.role == r)));
     if all.len() == before {
-        return Err(format!("there is no scheduled item #{id}. Current items:\n{}", describe(home, "")));
+        let scope = role.unwrap_or_default();
+        all.sort_by_key(|e| e.at);
+        let lines: Vec<String> = all
+            .iter()
+            .filter(|e| scope.is_empty() || e.role == scope)
+            .map(|e| format!("#{} {}{} — {}", e.id, format_local(e.at), if e.repeat.is_empty() { String::new() } else { format!(" ({})", e.repeat) }, e.text))
+            .collect();
+        let shown = if lines.is_empty() { "Nothing is scheduled.".into() } else { lines.join("\n") };
+        return Err(format!("there is no scheduled item #{id}. Current items:\n{shown}"));
     }
     save(home, &all)?;
     Ok(format!("Cancelled #{id}."))
@@ -183,7 +194,7 @@ mod tests {
         let now = parse_local("2026-12-04 10:00").unwrap();
         assert_eq!(format_local(now), "2026-12-04 10:00 Fri");
         assert_eq!(parse_local("2026-12-04T10:30"), Some(now + 1800));
-        assert!(parse_local("明天早上").is_none() && parse_local("2026-13-01 10:00").is_none() && parse_local("2026-12-04 25:00").is_none());
+        assert!(parse_local("明天早上").is_none() && parse_local("2026-13-01 10:00").is_none() && parse_local("2026-12-04 25:00").is_none() && parse_local("2026-02-31 09:00").is_none());
         assert_eq!(describe(&home, ""), "Nothing is scheduled.");
 
         assert!(add(&home, "2b", "2026-12-04 09:00", "", "过期的", now).unwrap_err().contains("already in the past"));
@@ -205,8 +216,11 @@ mod tests {
         assert_eq!(take_due(&home, later).iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(describe(&home, ""), "#2 2026-12-08 08:00 Tue (daily) — 喝水");
 
-        assert!(cancel(&home, 9).unwrap_err().contains("no scheduled item #9"));
-        assert_eq!(cancel(&home, 2).unwrap(), "Cancelled #2.");
+        // 角色不能取消别的角色的任务，报错也不泄露别的角色的日程
+        let err = cancel(&home, Some("rem"), 2).unwrap_err();
+        assert!(err.contains("no scheduled item #2") && !err.contains("喝水"), "{err}");
+        assert!(cancel(&home, None, 9).unwrap_err().contains("no scheduled item #9"));
+        assert_eq!(cancel(&home, Some("2b"), 2).unwrap(), "Cancelled #2.");
         assert!(list(&home).is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }

@@ -7,9 +7,10 @@
 // ponytail: 每次调用都重新握手（本机进程的还要重新起进程），慢但没有状态要管。
 // 工具用得频繁、或者服务起得慢时，改成每个服务留一个常驻的会话
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,6 +19,8 @@ const PROTOCOL: &str = "2025-06-18";
 const TIMEOUT: Duration = Duration::from_secs(40);
 /// 工具清单留多久再重新去问
 const CATALOG_TTL: Duration = Duration::from_secs(600);
+/// 单次 MCP HTTP 响应体上限（2 MB），防异常服务打爆内存
+const MAX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 /// 一个服务最多接进来多少个工具。再多上下文装不下，小模型也挑不过来
 pub const MAX_TOOLS_PER_SERVER: usize = 30;
 
@@ -32,12 +35,12 @@ pub struct Server {
     /// 在本机启动的命令和参数，比如 `["npx", "-y", "@modelcontextprotocol/server-filesystem", "/某个目录"]`
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
-    /// HTTP 请求带的头，放密钥用，比如 `{ Authorization = "Bearer xxx" }`
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub headers: HashMap<String, String>,
+    /// HTTP 请求带的头，放密钥用，比如 `{ Authorization = "Bearer xxx" }`（用 BTreeMap 保证缓存键序列化顺序稳定）
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// 启动本机命令时加的环境变量
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub env: HashMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// 只接这几个工具。不写就全接（有上限）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -102,15 +105,33 @@ fn pick(body: &str, id: u64) -> Result<Value, String> {
     let candidates = body.lines().map(|l| l.strip_prefix("data:").unwrap_or(l).trim()).filter(|l| l.starts_with('{'));
     let found = candidates.filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["id"].as_u64() == Some(id));
     let v = found.or_else(|| serde_json::from_str::<Value>(body.trim()).ok().filter(|v| v["id"].as_u64() == Some(id))).ok_or("the service sent no usable reply.")?;
-    match v["error"]["message"].as_str() {
-        Some(e) => Err(format!("the service reported an error: {e}")),
-        None => Ok(v["result"].clone()),
+    if !v["error"].is_null() {
+        let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v["error"].to_string());
+        return Err(format!("the service reported an error: {msg}"));
     }
+    Ok(v["result"].clone())
 }
 
-/// HTTP：握手，然后发一个请求。
+async fn read_body(resp: reqwest::Response) -> Result<String, String> {
+    let mut body = vec![];
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("could not read service reply: {}", e.without_url()))?;
+        if body.len() + chunk.len() > MAX_HTTP_BYTES {
+            return Err("the service reply was too large.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// HTTP：握手，然后发一个请求。禁用自动重定向，防止自定义密钥头随跨站跳转泄露
 async fn http(server: &Server, method: &str, params: Value) -> Result<Value, String> {
-    let client = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
     let post = |body: Value, session: Option<&str>| {
         let mut req = client.post(&server.url).header("Accept", "application/json, text/event-stream").header("MCP-Protocol-Version", PROTOCOL).json(&body);
         for (k, v) in &server.headers {
@@ -121,14 +142,14 @@ async fn http(server: &Server, method: &str, params: Value) -> Result<Value, Str
         }
         req.send()
     };
-    let unreachable = |e: reqwest::Error| format!("could not reach the service: {e}");
+    let unreachable = |e: reqwest::Error| format!("could not reach the service: {}", e.without_url());
 
     let resp = post(rpc(1, "initialize", init_params()), None).await.map_err(unreachable)?;
     if !resp.status().is_success() {
         return Err(format!("the service returned HTTP {} to the handshake.", resp.status()));
     }
     let session = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(String::from);
-    pick(&resp.text().await.map_err(|e| e.to_string())?, 1)?;
+    pick(&read_body(resp).await?, 1)?;
     // 这一条是通知，没有回应可等；有的服务不认它也没关系
     let _ = post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), session.as_deref()).await;
 
@@ -136,7 +157,7 @@ async fn http(server: &Server, method: &str, params: Value) -> Result<Value, Str
     if !resp.status().is_success() {
         return Err(format!("the service returned HTTP {}.", resp.status()));
     }
-    pick(&resp.text().await.map_err(|e| e.to_string())?, 2)
+    pick(&read_body(resp).await?, 2)
 }
 
 async fn say(stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<(), String> {
@@ -253,7 +274,9 @@ pub async fn catalog(servers: &[Server], refresh: bool) -> (Vec<Tool>, Vec<Statu
                     Err(e) => Err(e),
                 };
                 if let Ok(mut cache) = CACHE.lock() {
-                    cache.get_or_insert_with(HashMap::new).insert(k, (Instant::now(), result.clone()));
+                    let map = cache.get_or_insert_with(HashMap::new);
+                    map.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
+                    map.insert(k, (Instant::now(), result.clone()));
                 }
                 result
             }
@@ -317,7 +340,7 @@ mod tests {
         // 回应是 SSE，正文前面还夹着一条通知
         let sse = format!("event: message\ndata: {}\n\ndata: {tools}\n\n", json!({"jsonrpc": "2.0", "method": "notifications/progress"}));
         let (url, rx) = fake_http(vec![("mcp-session-id: s1\r\n", init.clone()), ("", String::new()), ("", sse)]);
-        let server = Server { name: "docs".into(), url, headers: HashMap::from([("Authorization".into(), "Bearer k".into())]), tools: vec!["search.docs".into(), "delete".into()], ..Default::default() };
+        let server = Server { name: "docs".into(), url, headers: BTreeMap::from([("Authorization".into(), "Bearer k".into())]), tools: vec!["search.docs".into(), "delete".into()], ..Default::default() };
         let got = block_on(list(&server)).unwrap();
         assert_eq!(got.iter().map(|t| (t.name.as_str(), t.read_only)).collect::<Vec<_>>(), [("mcp_docs_search_docs", true), ("mcp_docs_delete", false)], "名字里的点换掉，没列进白名单的不接");
         assert_eq!(got[1].description.chars().count(), 400, "太长的说明截短");

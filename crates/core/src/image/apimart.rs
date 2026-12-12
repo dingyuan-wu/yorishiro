@@ -40,11 +40,24 @@ pub(crate) fn body(model: &str, req: &ImageRequest, default_resolution: &str, re
     body
 }
 
-/// 本机图片读成 data URI。读不到的跳过
+/// 参考图单张上限（10 MB）与下载结果图上限（50 MB）
+const MAX_REF_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+/// 本机图片读成 data URI。不存在、超过上限或不是合法图片格式时跳过
 fn data_uri(path: &str) -> Option<String> {
     use base64::Engine;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_REF_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
-    Some(format!("data:{};base64,{}", crate::llm::mime(path), base64::engine::general_purpose::STANDARD.encode(bytes)))
+    let mime = match ext(&bytes)? {
+        "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    };
+    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// 任务查询的结果：还在做是 None；做完了是图片链接；失败了是原因
@@ -67,14 +80,16 @@ fn http_error(status: reqwest::StatusCode, v: &Value) -> Error {
     })
 }
 
-/// 下载回来的图片的扩展名，按文件头认
-fn ext(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        "jpg"
-    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
-        "webp"
+/// 下载回来的图片的扩展名，严格按文件头认（PNG / JPEG / RIFF+WEBP）
+fn ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
     } else {
-        "png"
+        None
     }
 }
 
@@ -84,7 +99,7 @@ pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) 
     }
     let base = cfg.api_url.trim_end_matches('/');
     let client = reqwest::Client::new();
-    let refs = req.refs.iter().filter_map(|p| data_uri(p)).collect();
+    let refs = req.refs.iter().take(4).filter_map(|p| data_uri(p)).collect();
 
     let resp = client.post(format!("{base}/images/generations")).bearer_auth(cfg.api_key.trim()).timeout(Duration::from_secs(120)).json(&body(&cfg.model, req, &cfg.resolution, refs)).send().await?;
     let status = resp.status();
@@ -93,22 +108,40 @@ pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) 
         return Err(http_error(status, &v));
     }
     let task = v["data"][0]["task_id"].as_str().ok_or_else(|| Error::Msg(format!("APIMart 没有返回任务号：{v}")))?.to_string();
+    if task.is_empty() || !task.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(Error::Msg(format!("APIMart 返回了异常的任务号：{task}")));
+    }
 
     let deadline = Instant::now() + WAIT;
+    let mut consecutive_errs = 0u32;
     let url = loop {
         tokio::time::sleep(Duration::from_secs(4)).await;
-        let resp = client.get(format!("{base}/tasks/{task}")).bearer_auth(cfg.api_key.trim()).timeout(Duration::from_secs(30)).send().await;
-        // 查询偶尔失败不要紧，下一轮再查
-        if let Ok(resp) = resp {
-            let status = resp.status();
-            let v: Value = resp.json().await.unwrap_or_default();
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(http_error(status, &v));
+        match client.get(format!("{base}/tasks/{task}")).bearer_auth(cfg.api_key.trim()).timeout(Duration::from_secs(30)).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let v: Value = resp.json().await.unwrap_or_default();
+                if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    return Err(http_error(status, &v));
+                }
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 8 {
+                        return Err(http_error(status, &v));
+                    }
+                } else {
+                    consecutive_errs = 0;
+                    match outcome(&v) {
+                        Some(Ok(url)) => break url,
+                        Some(Err(e)) => return Err(Error::Msg(format!("APIMart 生图失败：{e}"))),
+                        None => {}
+                    }
+                }
             }
-            match outcome(&v) {
-                Some(Ok(url)) => break url,
-                Some(Err(e)) => return Err(Error::Msg(format!("APIMart 生图失败：{e}"))),
-                None => {}
+            Err(e) => {
+                consecutive_errs += 1;
+                if consecutive_errs >= 8 {
+                    return Err(Error::Msg(format!("APIMart 轮询任务连续失败：{}", e.without_url())));
+                }
             }
         }
         if Instant::now() > deadline {
@@ -116,10 +149,12 @@ pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) 
         }
     };
 
-    let bytes = client.get(&url).timeout(Duration::from_secs(120)).send().await?.error_for_status()?.bytes().await?;
+    // 结果图片链接来自第三方服务端：强制公网检查、逐跳重定向检查、限制大小并校验图片魔数
+    let (bytes, _) = crate::tool::fetch_bytes_public(&url, MAX_DOWNLOAD_BYTES, Duration::from_secs(120), false).await.map_err(Error::Msg)?;
+    let kind = ext(&bytes).ok_or_else(|| Error::Msg("APIMart 返回的文件不是有效的 PNG/JPEG/WebP 图片".into()))?;
     std::fs::create_dir_all(images_dir)?;
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = images_dir.join(format!("{millis}-{}.{}", cfg.model, ext(&bytes)));
+    let path = images_dir.join(format!("{millis}-{}.{kind}", cfg.model));
     std::fs::write(&path, &bytes)?;
     use base64::Engine;
     Ok(Image { path: path.display().to_string(), seed: 0, b64: base64::engine::general_purpose::STANDARD.encode(&bytes) })
@@ -154,6 +189,9 @@ mod tests {
         assert_eq!(outcome(&done), Some(Ok("https://x/a.png".into())));
         let failed = json!({"data": {"status": "failed", "error": {"message": "content_policy_violation"}}});
         assert_eq!(outcome(&failed), Some(Err("content_policy_violation".into())));
-        assert_eq!((ext(&[0xFF, 0xD8, 0]), ext(b"RIFF....WEBPVP8 "), ext(b"\x89PNG")), ("jpg", "webp", "png"));
+        assert_eq!(
+            (ext(&[0xFF, 0xD8, 0xFF, 0]), ext(b"RIFF....WEBPVP8 "), ext(b"\x89PNG\r\n\x1a\n"), ext(b"<html>not image</html>")),
+            (Some("jpg"), Some("webp"), Some("png"), None)
+        );
     }
 }

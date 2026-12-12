@@ -47,7 +47,27 @@ enum StreamEvent {
     Image { b64: String },
     /// 有后果的操作，等用户确认。用 resolve_confirm 带着 id 回应
     Confirm { id: u64, card: Card },
+    /// 办事模型拒绝/未调用任何工具导致任务未执行，暴露给界面让用户决策和重试
+    #[serde(rename = "task_failed")]
+    TaskFailed { task: agent::FailedTask },
     Done { message: Message },
+}
+
+fn emit_agent_event(on_event: &Channel<StreamEvent>, event: agent::Event) {
+    let _ = match event {
+        agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
+        agent::Event::Thinking(t) => on_event.send(StreamEvent::Thinking { text: t.into() }),
+        agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into(), args: None }),
+        agent::Event::ToolEnd { record, image } => {
+            if let Some(image) = image {
+                let _ = on_event.send(StreamEvent::Image { b64: image.b64.clone() });
+            }
+            // 任务清单更新了：把参数也带上，界面直接显示
+            let args = (record.name == "plan" && record.status == "ok").then(|| record.args.clone());
+            on_event.send(StreamEvent::Tool { name: record.name.clone(), status: record.status.clone(), args })
+        }
+        agent::Event::TaskFailed(task) => on_event.send(StreamEvent::TaskFailed { task: task.clone() }),
+    };
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -217,15 +237,19 @@ async fn new_window(handle: AppHandle, role: String) -> Result<(), String> {
         .map_err(err)
 }
 
-/// 读工具产出的图片，给历史消息显示用。只能读数据目录下 images/ 里的文件。
+/// 读工具产出的图片，给历史消息显示用。只能读数据目录下 images/ 里的常规文件，限制单文件大小防 OOM。
 #[tauri::command]
-fn tool_image(app: State<App>, path: String) -> Result<Response, String> {
+async fn tool_image(app: State<'_, App>, path: String) -> Result<Response, String> {
     let root = app.dir.join("images").canonicalize().map_err(err)?;
     let real = PathBuf::from(&path).canonicalize().map_err(err)?;
-    if !real.starts_with(root) {
+    if !real.starts_with(&root) {
         return Err(format!("不允许读取 {path}"));
     }
-    std::fs::read(real).map(Response::new).map_err(err)
+    let meta = std::fs::metadata(&real).map_err(err)?;
+    if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
+        return Err("图片不存在或体积过大".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || std::fs::read(real)).await.map_err(err)?.map(Response::new).map_err(err)
 }
 
 fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
@@ -252,21 +276,36 @@ fn library(app: State<App>, role: String) -> Result<Vec<library::Item>, String> 
 /// 用系统默认的方式打开资料库里的一项。只认资料库里有的，界面传别的路径进来打不开
 #[tauri::command]
 fn open_library_item(app: State<App>, role: String, target: String) -> Result<(), String> {
-    if !library_of(&app, slug(&role)?)?.iter().any(|i| i.target == target) {
+    let Some(item) = library_of(&app, slug(&role)?)?.into_iter().find(|i| i.target == target) else {
         return Err(format!("资料库里没有 {target}"));
+    };
+    let mut args: Vec<String> = vec![];
+    if item.kind == "page" {
+        let url = target.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("网址格式不正确".into());
+        }
+        args.push("--".into());
+        args.push(url.into());
+    } else {
+        let path = Path::new(&target);
+        if !path.exists() {
+            return Err("这个文件已经不在原来的位置了".into());
+        }
+        // 先解析符号链接再判断扩展名，防符号链接伪装成 .txt 指向 .command / .html 绕过 -R 防护
+        let real = path.canonicalize().map_err(err)?;
+        // 常见的文档、图片直接打开；别的只在访达里选中，由用户自己决定：.command、.terminal 点开就会执行，
+        // 她存的 .html、.svg 会交给浏览器跑里面的脚本（内容可能是网页让她写的）
+        const OPEN: [&str; 20] = ["md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
+        let ext = real.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !OPEN.contains(&ext.as_str()) {
+            args.push("-R".into());
+        }
+        args.push("--".into());
+        args.push(real.display().to_string());
     }
-    if !target.starts_with("http") && !Path::new(&target).exists() {
-        return Err("这个文件已经不在原来的位置了".into());
-    }
-    // 网页和常见的文档、图片直接打开；别的只在访达里选中，由用户自己决定：.command、.terminal 点开就会执行，
-    // 她存的 .html、.svg 会交给浏览器跑里面的脚本（内容可能是网页让她写的）
-    const OPEN: [&str; 20] = ["md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
-    let ext = Path::new(&target).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let mut cmd = std::process::Command::new("open");
-    if !target.starts_with("http") && !OPEN.contains(&ext.as_str()) {
-        cmd.arg("-R");
-    }
-    cmd.arg(&target).spawn().map(drop).map_err(err)
+    spawn_and_reap("/usr/bin/open", args);
+    Ok(())
 }
 
 /// 在访达里打开数据目录，或者它下面的某一个子目录。
@@ -283,17 +322,44 @@ fn open_data_dir(app: State<App>, sub: Option<String>, role: Option<String>) -> 
     }
     std::fs::create_dir_all(&dir).map_err(err)?;
     // ponytail: 只支持 macOS；要跨平台时换 tauri-plugin-opener
-    std::process::Command::new("open").arg(dir).spawn().map(drop).map_err(err)
+    spawn_and_reap("/usr/bin/open", vec!["--".into(), dir.display().to_string()]);
+    Ok(())
+}
+
+/// 拉起短命系统命令并在后台线程回收，避免留下僵尸进程
+fn spawn_and_reap(program: &'static str, args: Vec<String>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 /// 旧版只记主窗口宽高的文件（逻辑像素，空格隔开）。现在由 window-state 插件记，第一次启动时搬过去就删
 const WINDOW_FILE: &str = "window";
 
-/// 一个目录或文件占多少字节、里面有多少个文件。
+/// 一个目录或文件占多少字节、里面有多少个文件。跳过符号链接，防循环符号链接导致栈溢出。
 fn usage(path: &Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return (0, 0) };
+    if meta.file_type().is_symlink() {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    if !meta.is_dir() {
+        return (0, 0);
+    }
     match std::fs::read_dir(path) {
-        Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| usage(&e.path())).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
-        Err(_) => (std::fs::metadata(path).map_or(0, |m| m.len()), path.is_file() as u64),
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .filter(|e| !e.file_type().is_ok_and(|ft| ft.is_symlink()))
+            .map(|e| usage(&e.path()))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
+        Err(_) => (0, 0),
     }
 }
 
@@ -321,13 +387,19 @@ struct RoleStat {
 }
 
 #[tauri::command]
-fn data_overview(app: State<App>) -> Result<Overview, String> {
+async fn data_overview(app: State<'_, App>) -> Result<Overview, String> {
+    let dir = app.dir.clone();
+    let parts = tauri::async_runtime::spawn_blocking(move || {
+        let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
+        let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&dir.join(sub)); (*name, bytes, files) }).collect();
+        let (total, files) = usage(&dir);
+        let (known, known_files) = parts.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
+        parts.push(("其他", total.saturating_sub(known), files.saturating_sub(known_files)));
+        parts
+    })
+    .await
+    .map_err(err)?;
     let d = &app.dir;
-    let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
-    let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&d.join(sub)); (*name, bytes, files) }).collect();
-    let (total, files) = usage(d);
-    let (known, known_files) = parts.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
-    parts.push(("其他", total.saturating_sub(known), files.saturating_sub(known_files)));
     let db = app.db.lock().map_err(err)?;
     let mut roles = vec![];
     for r in role::list(d).map_err(err)? {
@@ -504,17 +576,35 @@ impl Spawn for Spawner {
                 job.apply_edit(edit.as_ref(), &default_size);
             }
             emit_bg(&job, "running");
-            let ok = handle.state::<App>().run_job(&role, model.as_deref(), &job).await.is_ok();
+            let ok = match handle.state::<App>().run_job(&role, model.as_deref(), &job).await {
+                Ok(()) => true,
+                Err(e) => {
+                    handle.state::<App>().log_error(&format!("后台任务失败（{role} / {}）：{e}", job.kind()));
+                    false
+                }
+            };
             emit_bg(&job, if ok { "done" } else { "failed" });
         });
     }
 }
 
 /// 发一条系统通知。窗口不在前面的时候，到点的提醒靠它让人看到。
+/// 显式传 `--` 结束选项解析（防 body 以 `-e...` 或 `- ` 开头被 osascript 当选项/脚本解析），并异步回收子进程
 // ponytail: 借 osascript 发，通知显示的来源是“脚本编辑器”；要显示成应用自己的，换 tauri-plugin-notification
 fn notify(title: &str, body: &str) {
-    let script = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run"];
-    let _ = std::process::Command::new("/usr/bin/osascript").args(script).arg(body).arg(title).spawn();
+    let clean = |s: &str| s.chars().filter(|&c| c != '\0').collect::<String>();
+    let args = vec![
+        "-e".into(),
+        "on run argv".into(),
+        "-e".into(),
+        "display notification (item 1 of argv) with title (item 2 of argv)".into(),
+        "-e".into(),
+        "end run".into(),
+        "--".into(),
+        clean(body),
+        clean(title),
+    ];
+    spawn_and_reap("/usr/bin/osascript", args);
 }
 
 /// 内核的事件推给界面：她主动说的话、猜的下一句、情绪；系统通知直接发
@@ -554,7 +644,7 @@ fn schedules(app: State<App>) -> Vec<schedule::Entry> {
 
 #[tauri::command]
 fn cancel_schedule(app: State<App>, id: u64) -> Result<(), String> {
-    schedule::cancel(&app.dir, id).map(drop)
+    schedule::cancel(&app.dir, None, id).map(drop)
 }
 
 /// 还没做完的任务清单，一行一步
@@ -589,21 +679,7 @@ async fn send(
 ) -> Result<(), String> {
     let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
-    let reply = app.reply(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| {
-        let _ = match event {
-            agent::Event::Delta(t) => on_event.send(StreamEvent::Delta { text: t.into() }),
-            agent::Event::Thinking(t) => on_event.send(StreamEvent::Thinking { text: t.into() }),
-            agent::Event::ToolStart { name, .. } => on_event.send(StreamEvent::Tool { name: name.into(), status: "start".into(), args: None }),
-            agent::Event::ToolEnd { record, image } => {
-                if let Some(image) = image {
-                    let _ = on_event.send(StreamEvent::Image { b64: image.b64.clone() });
-                }
-                // 任务清单更新了：把参数也带上，界面直接显示
-                let args = (record.name == "plan" && record.status == "ok").then(|| record.args.clone());
-                on_event.send(StreamEvent::Tool { name: record.name.clone(), status: record.status.clone(), args })
-            }
-        };
-    });
+    let reply = app.reply(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| emit_agent_event(&on_event, event));
     // 一个字都没说就被停止：不发 Done
     let Some((message, after)) = reply.await? else { return Ok(()) };
     // 概括、猜下一句、判断情绪放到后台，不让用户等。先交出去再发 Done：Done 发不出去（窗口关了）也得做完，
@@ -612,6 +688,79 @@ async fn send(
     tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
     Ok(())
+}
+
+/// 用户主动重试一个失败/被拒的任务：支持改写任务说明、仅本次换用另一个已配置模型（不改 config.yaml）
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn retry_task(
+    handle: AppHandle,
+    app: State<'_, App>,
+    key: String,
+    role: String,
+    task: agent::FailedTask,
+    worker_model: Option<String>,
+    main_model: Option<String>,
+    thinking: Option<bool>,
+    source_message_id: Option<i64>,
+    source_step_index: Option<usize>,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: main_model.clone() };
+    let reply = app.retry_task(
+        &key,
+        &role,
+        task,
+        worker_model.as_deref(),
+        main_model.as_deref(),
+        thinking,
+        source_message_id,
+        source_step_index,
+        &ask,
+        &spawner,
+        |event| emit_agent_event(&on_event, event),
+    );
+    let Some((message, after)) = reply.await? else { return Ok(()) };
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
+    on_event.send(StreamEvent::Done { message }).map_err(err)?;
+    Ok(())
+}
+
+/// 跳过办事模型，由用户直接把提示词送入带确认卡片的后台画图流程（可用于办事模型拒答或画图报错后直接重试）
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn queue_image_task(
+    handle: AppHandle,
+    app: State<'_, App>,
+    role: String,
+    prompt: String,
+    prompt_zh: Option<String>,
+    size: Option<String>,
+    resolution: Option<String>,
+    with_me: bool,
+    use_attached: bool,
+    model: Option<String>,
+    source_message_id: Option<i64>,
+    source_step_index: Option<usize>,
+    source_tool_index: Option<usize>,
+) -> Result<(), String> {
+    let job = app.build_image_job(&role, &prompt, prompt_zh.as_deref().unwrap_or(""), size, resolution, with_me, use_attached)?;
+    Spawner { handle, role, model }.spawn(job);
+    if let (Some(mid), Some(idx)) = (source_message_id, source_step_index) {
+        let _ = app.resolve_failed_step(mid, idx, "已跳过模型直接送画图");
+    }
+    if let (Some(mid), Some(tidx)) = (source_message_id, source_tool_index) {
+        let _ = app.resolve_failed_tool(mid, tidx, "已重新发起画图");
+    }
+    Ok(())
+}
+
+/// 把历史消息里某一步失败记录标为已处理（如已忽略），持久化到数据库
+#[tauri::command]
+fn resolve_failed_step(app: State<App>, message_id: i64, step_index: usize, note: String) -> Result<Option<String>, String> {
+    app.resolve_failed_step(message_id, step_index, &note)
 }
 
 #[tauri::command]
@@ -627,12 +776,38 @@ async fn image_start(app: State<'_, App>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn image_stop(app: State<App>) {
-    app.images.stop();
+async fn image_stop(handle: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || handle.state::<App>().images.stop()).await.map_err(err)
 }
 
 #[tauri::command]
-async fn generate_image(app: State<'_, App>, req: ImageRequest) -> Result<Vec<Image>, String> {
+async fn generate_image(app: State<'_, App>, mut req: ImageRequest) -> Result<Vec<Image>, String> {
+    // 校验前端传入的参考图路径：最多 4 张，且只能是应用数据目录下 images/ 或 roles/*/refs/ 内的常规图片文件（<=10 MB）
+    if req.refs.len() > 4 {
+        return Err("一次最多带 4 张参考图".into());
+    }
+    let images_root = app.dir.join("images").canonicalize().ok();
+    let roles_root = app.dir.join("roles").canonicalize().ok();
+    let mut checked = Vec::with_capacity(req.refs.len());
+    for raw in &req.refs {
+        let real = PathBuf::from(raw).canonicalize().map_err(|_| format!("参考图不存在：{raw}"))?;
+        let in_images = images_root.as_ref().is_some_and(|r| real.starts_with(r));
+        let in_role_refs = roles_root.as_ref().is_some_and(|r| {
+            real.strip_prefix(r).ok().is_some_and(|rel| {
+                let mut cs = rel.components();
+                matches!((cs.next(), cs.next(), cs.next(), cs.next()), (Some(_), Some(c), Some(_), None) if c.as_os_str() == "refs")
+            })
+        });
+        if !in_images && !in_role_refs {
+            return Err("参考图只能来自应用目录的 images/ 或角色 refs/".into());
+        }
+        let meta = std::fs::metadata(&real).map_err(err)?;
+        if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
+            return Err("参考图不是常规文件或超过 10 MB".into());
+        }
+        checked.push(real.display().to_string());
+    }
+    req.refs = checked;
     let cfg = config::load(&app.dir).map_err(err)?;
     image::generate(&app.images, &cfg.image, &req, "").await.map_err(err)
 }
@@ -687,7 +862,10 @@ pub fn run() {
             image_status,
             image_start,
             image_stop,
-            generate_image
+            generate_image,
+            retry_task,
+            queue_image_task,
+            resolve_failed_step
         ])
         // 主窗口的大小、位置、是否最大化由插件记住，下次打开照着来；多开的窗口大小不一，不记
         .plugin(

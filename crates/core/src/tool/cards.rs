@@ -17,7 +17,10 @@ impl<A: Approver> Tools<'_, A> {
                 lines.push(line("开头", content.chars().take(200).collect()));
                 ("写入文件", lines)
             }
-            "open" => ("打开", vec![line(if is_url(&s("target")) { "网址" } else { "应用" }, open_target(&s("target"))?)]),
+            "open" => {
+                let t = s("target");
+                ("打开", vec![line(if is_url(t.trim()) { "网址" } else { "应用" }, open_target(&t)?)])
+            }
             "generate_image" => {
                 // 字数不对就让模型重写，不拿去打扰用户
                 let words = s("prompt").split_whitespace().count();
@@ -62,7 +65,9 @@ impl<A: Approver> Tools<'_, A> {
                 let e = crate::chronicle::list(&crate::chronicle::dir(self.home, self.role)).into_iter().find(|e| e.id == id).ok_or_else(|| format!("there is no chronicle entry `{id}`."))?;
                 ("删掉一段完整记录", vec![line("哪一段", format!("{} {}（{} – {}）", e.id, e.title, e.from, e.to)), line("内容", e.content.chars().take(200).collect())])
             }
-            "schedule_add" => ("定时任务", vec![line("时间", s("when")), line("重复", if s("repeat").is_empty() { "不重复".into() } else { s("repeat") }), line("要做的事", s("text")), line("为什么问", "这一轮里读过网页或外部服务，到点后她会自己去做这件事".into())]),
+            "schedule_add" => ("定时任务", vec![line("时间", s("when")), line("重复", if s("repeat").is_empty() { "不重复".into() } else { s("repeat") }), line("要做的事", s("text")), line("为什么问", "这一轮里读过本机数据或网页，到点后她会自己去做这件事".into())]),
+            "schedule_cancel" => ("取消定时任务", vec![line("编号", format!("#{}", args["id"].as_u64().unwrap_or(0))), line("为什么问", "这一轮里读过本机数据或网页，改动定时任务前需要你确认".into())]),
+            "plan" => ("更新任务清单", vec![line("清单", if s("steps").trim().is_empty() { "清空清单".into() } else { s("steps").chars().take(300).collect() }), line("为什么问", "这一轮里读过本机数据或网页，任务清单以后每轮都会带上".into())]),
             _ => (name, vec![line("参数", args.to_string())]),
         };
         let image = name == "generate_image";

@@ -29,7 +29,11 @@ pub(super) fn write_plan(home: &Path, role: &str, steps: &str) -> Result<String,
     }
     let lines: Vec<String> = steps
         .lines()
-        .map(|l| l.trim().trim_start_matches("- ").replace("[X]", "[x]"))
+        .map(|l| {
+            let t = l.trim().trim_start_matches("- ");
+            let norm = t.strip_prefix("[X]").map_or_else(|| t.to_string(), |r| format!("[x]{r}"));
+            norm.chars().take(200).collect::<String>()
+        })
         .filter(|l| l.starts_with("[ ]") || l.starts_with("[x]"))
         .take(20)
         .collect();

@@ -15,10 +15,13 @@ interface Props {
 
 type Editing = { mode: "new" } | { mode: "edit"; slug: string };
 
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
 /** 危险操作要点两次：第一次变成确认字样，3 秒不点就恢复 */
 export function useArmed() {
   const [armed, setArmed] = useState<string | null>(null);
   const timer = useRef<number>();
+  useEffect(() => () => clearTimeout(timer.current), []);
   const arm = (key: string, fn: () => void) => {
     clearTimeout(timer.current);
     if (armed === key) {
@@ -72,20 +75,29 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   const upload = useRef<HTMLInputElement>(null);
   /** 上传或生成的图存成哪一张 */
   const [artFile, setArtFile] = useState<string>(ART_FILES[0][0]);
+  const [saving, setSaving] = useState(false);
+  const openSeq = useRef(0);
+  const editingRef = useRef<Editing | null>(null);
+  editingRef.current = editing;
 
-  async function saveAvatar(slug: string, png: Uint8Array) {
-    await api.setAvatar(slug, artFile, png);
-    if (artFile === "avatar.png") setAvatar(URL.createObjectURL(new Blob([png.slice()], { type: "image/png" })));
-    setBinaries((b) => (b.includes(artFile) ? b : [...b, artFile]));
-    toast(`已保存为 ${artFile}`);
+  async function saveAvatar(roleSlug: string, targetFile: string, png: Uint8Array) {
+    if (png.byteLength > MAX_IMAGE_BYTES) throw new Error("图片超过 10 MB");
+    await api.setAvatar(roleSlug, targetFile, png);
+    if (editingRef.current?.mode === "edit" && editingRef.current.slug === roleSlug) {
+      if (targetFile === "avatar.png") setAvatar(URL.createObjectURL(new Blob([png.slice()], { type: "image/png" })));
+      setBinaries((b) => (b.includes(targetFile) ? b : [...b, targetFile]));
+    }
+    toast(`已保存为 ${targetFile}`);
   }
-  async function draw(slug: string) {
+  async function draw(roleSlug: string) {
     if (!artPrompt?.trim() || drawing) return;
+    const targetFile = artFile;
     setDrawing(true);
     try {
       const [image] = await api.generateImage(artPrompt, "1024x1024");
-      await saveAvatar(slug, Uint8Array.from(atob(image.b64), (c) => c.charCodeAt(0)));
-      setArtPrompt(null);
+      if (!image?.b64) throw new Error("没有生成出图片");
+      await saveAvatar(roleSlug, targetFile, Uint8Array.from(atob(image.b64), (c) => c.charCodeAt(0)));
+      if (editingRef.current?.mode === "edit" && editingRef.current.slug === roleSlug) setArtPrompt(null);
     } catch (e) {
       fail(e);
     } finally {
@@ -108,32 +120,32 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
 
   useEffect(() => () => void (avatar && URL.revokeObjectURL(avatar)), [avatar]);
 
-  async function openRole(slug: string) {
+  async function openRole(roleSlug: string) {
+    const seq = ++openSeq.current;
     try {
-      const paths = await api.roleFiles(slug);
+      const paths = await api.roleFiles(roleSlug);
       const decoder = new TextDecoder();
       const texts = await Promise.all(
         paths
           .filter((p) => !isBinary(p))
-          .map(async (p) => [p, decoder.decode(await api.readRoleFile(slug, p))] as const),
+          .map(async (p) => [p, decoder.decode(await api.readRoleFile(roleSlug, p))] as const),
       );
+      const avatarBytes = paths.includes("avatar.png") ? await api.readRoleFile(roleSlug, "avatar.png") : undefined;
+      if (openSeq.current !== seq) return;
       const loaded = Object.fromEntries(texts);
       setFiles(loaded);
       setSaved(loaded);
       setBinaries(paths.filter(isBinary));
-      setCurrent("prompt.md" in loaded ? "prompt.md" : paths[0]);
-      setAvatar(
-        paths.includes("avatar.png")
-          ? URL.createObjectURL(new Blob([await api.readRoleFile(slug, "avatar.png")], { type: "image/png" }))
-          : undefined,
-      );
-      setEditing({ mode: "edit", slug });
+      setCurrent("prompt.md" in loaded ? "prompt.md" : (paths[0] ?? "prompt.md"));
+      setAvatar(avatarBytes ? URL.createObjectURL(new Blob([avatarBytes], { type: "image/png" })) : undefined);
+      setEditing({ mode: "edit", slug: roleSlug });
     } catch (e) {
-      fail(e);
+      if (openSeq.current === seq) fail(e);
     }
   }
 
   function openNew() {
+    ++openSeq.current;
     setFiles(newRoleFiles());
     setSaved({});
     setBinaries([]);
@@ -145,7 +157,8 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   }
 
   async function save() {
-    if (!editing) return;
+    if (!editing || saving) return;
+    setSaving(true);
     try {
       if (editing.mode === "new") {
         if (!newName.trim() || !newSlug || slugBad) return toast("先填名字和目录名");
@@ -163,6 +176,8 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
       }
     } catch (e) {
       fail(e);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -177,6 +192,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   }
 
   // ---- 文件下拉：从路径生成树，任意层子目录都行
+  const checks = useMemo(() => check(files), [files]);
   const paths = useMemo(() => [...Object.keys(files), ...binaries].sort(), [files, binaries]);
   const rows = useMemo<Row[]>(() => {
     const filled = (p: string) => isBinary(p) || !!files[p].trim();
@@ -289,7 +305,6 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   // ================= 文件编辑 =================
   const binary = isBinary(current);
   const cut = current.lastIndexOf("/");
-  const checks = check(files);
   const title = (isNew ? newName.trim() : nameOf(files) || editing.slug) || "未命名";
   const shownSlug = isNew ? newSlug || "…" : editing.slug;
 
@@ -314,7 +329,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
           <b className={dirty.length && !isNew ? "dirty" : ""}>{title}</b>
           <span className="mono">{isNew ? "NEW" : "EDIT"} · roles/{shownSlug}/{current}</span>
         </div>
-        <button className="btn pri" onClick={save}>{isNew ? "创建" : "保存"}</button>
+        <button className="btn pri" disabled={saving} onClick={save}>{isNew ? "创建" : "保存"}</button>
       </div>
 
       {isNew && (
@@ -362,8 +377,10 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
           } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
             const step = e.key === "ArrowDown" ? 1 : -1;
-            setActive((active + step + rows.length) % Math.max(1, rows.length));
-          } else if (e.key === "Enter") {
+            const next = (active + step + rows.length) % Math.max(1, rows.length);
+            setActive(next);
+            picker.current?.querySelectorAll("#fp-list > li")[next]?.scrollIntoView({ block: "nearest" });
+          } else if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             pick(rows[active]);
           }
@@ -443,7 +460,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
                     spellCheck={false}
                     onChange={(e) => setAdding(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") addFile();
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) addFile();
                       if (e.key === "Escape") {
                         e.stopPropagation();
                         setAdding(null);
@@ -504,7 +521,9 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     e.target.value = "";
-                    if (file) saveAvatar(editing.slug, new Uint8Array(await file.arrayBuffer())).catch(fail);
+                    if (!file) return;
+                    if (file.size > MAX_IMAGE_BYTES) return toast("图片超过 10 MB");
+                    saveAvatar(editing.slug, artFile, new Uint8Array(await file.arrayBuffer())).catch(fail);
                   }}
                 />
               </div>

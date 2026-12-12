@@ -155,7 +155,7 @@ const MIN_HISTORY: usize = 1000;
 /// 这一轮历史原文实际能用多少：不超过配置的预算，也不让「固定部分 + 历史」超过总上限。
 /// `fixed` 是历史之外的全部内容（人设、记忆索引、摘要、技能、工具说明）的大小。
 pub fn fit_budget(budget: usize, limit: usize, fixed: usize) -> usize {
-    budget.min(limit.saturating_sub(fixed + RESERVE)).max(MIN_HISTORY)
+    budget.min(limit.saturating_sub(fixed.saturating_add(RESERVE)).max(MIN_HISTORY))
 }
 
 /// 还没有概括进摘要的那部分历史：`upto` 之后的消息。

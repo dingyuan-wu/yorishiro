@@ -27,8 +27,24 @@ pub(super) fn sandbox_profile(cfg: &Config, trusted: bool) -> String {
     // SBPL 的字符串里只有反斜杠和双引号要转义
     let quote = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
     let allowed: Vec<String> = dirs.iter().filter_map(|d| d.canonicalize().ok()).map(|d| format!("(subpath {})", quote(&d))).collect();
+    // 敏感路径禁止在沙箱里直接读（防经 stdout 传给模型或放手目录命令读取密钥）
+    let mut secret_paths: Vec<PathBuf> = vec![];
+    for rel in [".ssh", ".aws", ".gnupg", ".yorishiro", "Library/Keychains"] {
+        let p = home.join(rel);
+        if !secret_paths.contains(&p) {
+            secret_paths.push(p.clone());
+        }
+        if let Ok(real) = p.canonicalize() {
+            if !secret_paths.contains(&real) {
+                secret_paths.push(real);
+            }
+        }
+    }
+    let deny_read: String = secret_paths.iter().map(|p| format!("(subpath {})", quote(p))).collect::<Vec<_>>().join(" ");
     format!(
         "(version 1)(allow default)(deny network*)(deny lsopen)(deny appleevent-send)(deny user-preference-write)\
+         (deny job-creation)(deny mach-register)(deny distributed-notification-post)\
+         (deny file-read* {deny_read})\
          (deny file-write*)(allow file-write* {} (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))",
         allowed.join(" ")
     )
@@ -39,10 +55,11 @@ const SANDBOX_NOTE: &str = "\n[This ran in the trusted-folder sandbox: no networ
 If it failed because of that (\"Operation not permitted\", a network or DNS error), call run_shell again with outside_sandbox set to true; the user will be asked first.]";
 
 /// 在沙箱里跑。`trusted` 见 `sandbox_profile`：完全放手目录里的命令为真，不用问的只读命令为假。
-/// 只读命令也进沙箱：参数和路径的检查只是第一道，万一漏了（git 的 `--output`、仓库配置里的 filter），也写不了、发不出去
+/// 只读命令也进沙箱：参数和路径的检查只是第一道，万一漏了（git 的 `--output`、仓库配置里的 filter），也写不了、发不出去。
+/// 传 `-f` 跳过 `/etc/zshenv` 与 `~/.zshenv`，免得用户环境改变静态检查看到的语义
 pub(super) async fn run_shell_sandboxed(cfg: &Config, command: &str, trusted: bool) -> Result<String, String> {
     let profile = sandbox_profile(cfg, trusted);
-    let out = run(tokio::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &profile, "/bin/zsh", "-c", command])).await?;
+    let out = run(tokio::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &profile, "/bin/zsh", "-f", "-c", command])).await?;
     Ok(if !trusted || out.starts_with("exit code: 0") { out } else { format!("{out}{SANDBOX_NOTE}") })
 }
 
@@ -50,22 +67,66 @@ pub(super) async fn run_shell(command: &str) -> Result<String, String> {
     run(tokio::process::Command::new("/bin/zsh").arg("-c").arg(command)).await
 }
 
+/// 单次命令 stdout / stderr 各自最多读入这么多字节，防 `yes` 这类输出在超时前把内存打爆
+const MAX_STREAM_BYTES: usize = 256 * 1024;
+
+/// 进程组守卫：超时或取消丢弃 future 时杀掉整个进程组，不留孤儿孙进程
+struct GroupGuard(Option<i32>);
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take().filter(|&p| p > 0) {
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![];
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let left = MAX_STREAM_BYTES.saturating_sub(buf.len());
+                if left > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(left)]);
+                }
+                if buf.len() >= MAX_STREAM_BYTES {
+                    break;
+                }
+            }
+        }
+    }
+    buf
+}
+
 async fn run(cmd: &mut tokio::process::Command) -> Result<String, String> {
-    let out = cmd
+    let mut child = cmd
         .current_dir(dirs::home_dir().unwrap_or_default())
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         // 只读的 git 不执行仓库自带配置里的程序（core.fsmonitor、diff.external），免得解压来的仓库借 git status 跑东西。
         // 这和命令行上的 -c 同级，比仓库里的配置优先
         // textconv 这类按驱动名配的关不掉，由 `runs_programs` 在判断只读时看仓库配置，有就去问
         .envs([("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "false"), ("GIT_CONFIG_KEY_1", "diff.external"), ("GIT_CONFIG_VALUE_1", "")])
-        // 超时或这一轮被停止时，future 被丢弃，进程跟着结束
+        // 自成进程组，超时或取消时整组一起停
+        .process_group(0)
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|e| e.to_string())?;
+    let mut guard = GroupGuard(child.id().map(|id| id as i32));
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (out_bytes, err_bytes) = futures_util::future::join(read_capped(stdout), read_capped(stderr)).await;
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    guard.0 = None;
     let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end().to_string();
-    let mut report = format!("exit code: {}", out.status.code().map_or("killed".into(), |c| c.to_string()));
-    for (label, body) in [("stdout", text(&out.stdout)), ("stderr", text(&out.stderr))] {
+    let mut report = format!("exit code: {}", status.code().map_or("killed".into(), |c| c.to_string()));
+    for (label, body) in [("stdout", text(&out_bytes)), ("stderr", text(&err_bytes))] {
         if !body.is_empty() {
             report.push_str(&format!("\n{label}:\n{body}"));
         }
@@ -81,36 +142,50 @@ pub(super) enum Tok {
 
 /// 把命令行切成词和连接符。只认引号、通配符、`|`、`&&`、`||`、`;`，
 /// 遇到变量、命令替换、反斜杠、重定向这些说不准的写法就返回 None。
+/// `2>/dev/null` 与 `2>&1` 只在引号外且作为独立词元出现时忽略，不做整串替换，防止嵌套或贴字绕过
 pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
-    // 丢掉报错信息不改变命令做什么
-    let src = command.replace("2>/dev/null", "").replace("2>&1", "");
     let mut out = vec![];
     let mut cur: Option<(String, bool)> = None;
-    let mut chars = src.chars().peekable();
+    let mut rest = command;
     fn flush(cur: &mut Option<(String, bool)>, out: &mut Vec<Tok>) {
         if let Some((text, glob)) = cur.take() {
             out.push(Tok::Word { text, glob });
         }
     }
-    while let Some(c) = chars.next() {
+    while !rest.is_empty() {
+        // 丢掉独立出现的 stderr 重定向，不改变命令做什么
+        if cur.is_none() {
+            let skipped = ["2>/dev/null", "2>&1"].iter().find_map(|red| {
+                let after = rest.strip_prefix(red)?;
+                after.is_empty().then_some(after).or_else(|| after.starts_with([' ', '\t', '|', '&', ';']).then_some(after))
+            });
+            if let Some(after) = skipped {
+                rest = after;
+                continue;
+            }
+        }
+        let mut chars = rest.chars();
+        let c = chars.next()?;
+        rest = chars.as_str();
         match c {
             ' ' | '\t' => flush(&mut cur, &mut out),
             '\'' => {
                 let word = cur.get_or_insert_with(Default::default);
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => word.0.push(c),
-                    }
-                }
+                let end = rest.find('\'')?;
+                word.0.push_str(&rest[..end]);
+                rest = &rest[end + 1..];
             }
             '"' => {
                 let word = cur.get_or_insert_with(Default::default);
+                let mut cs = rest.chars();
                 loop {
-                    match chars.next()? {
-                        '"' => break,
+                    match cs.next()? {
+                        '"' => {
+                            rest = cs.as_str();
+                            break;
+                        }
                         '$' | '`' => return None,
-                        '\\' => match chars.next()? {
+                        '\\' => match cs.next()? {
                             c @ ('$' | '`' | '"' | '\\') => word.0.push(c),
                             c => word.0.extend(['\\', c]),
                         },
@@ -120,7 +195,10 @@ pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
             }
             '|' | '&' | ';' => {
                 flush(&mut cur, &mut out);
-                let double = chars.next_if_eq(&c).is_some();
+                let double = rest.starts_with(c);
+                if double {
+                    rest = &rest[c.len_utf8()..];
+                }
                 out.push(Tok::Op(match (c, double) {
                     ('|', false) => "|",
                     ('|', true) => "||",
@@ -137,7 +215,7 @@ pub(super) fn shell_tokens(command: &str) -> Option<Vec<Tok>> {
             '$' | '`' | '\\' | '(' | ')' | '{' | '}' | '<' | '>' | '!' | '#' | '\n' => return None,
             // 词首的 = 和 ~用户名 会被 zsh 展开成别的路径
             '=' if cur.is_none() => return None,
-            '~' if cur.is_none() && !chars.peek().is_none_or(|n| "/ \t|&;".contains(*n)) => return None,
+            '~' if cur.is_none() && !rest.chars().next().is_none_or(|n| "/ \t|&;".contains(n)) => return None,
             c => cur.get_or_insert_with(Default::default).0.push(c),
         }
     }
@@ -255,19 +333,66 @@ fn runs_programs(dir: &Path) -> bool {
     if !git.is_dir() || git.join("config.worktree").exists() || git.file_name().is_some_and(|n| n != ".git") {
         return true;
     }
-    let config = std::fs::read_to_string(git.join("config")).unwrap_or_default().to_lowercase();
+    // 读不到或含非 UTF-8 字节一律按会执行程序处理（fail-closed）
+    let Ok(config) = std::fs::read_to_string(git.join("config")) else { return true };
+    let config = config.to_lowercase();
     let mut section = String::new();
-    for line in config.lines().map(str::trim) {
-        if let Some(head) = line.strip_prefix('[') {
-            section = head.split([']', ' ', '"', '.']).next().unwrap_or_default().to_string();
-            if !SECTIONS.contains(&section.as_str()) {
-                return true;
+    let bad_entry = |sec: &str, text: &str| {
+        let t = text.trim();
+        !t.is_empty() && sec == "core" && CORE_RUNS.iter().any(|k| t.starts_with(k))
+    };
+    for raw in config.lines() {
+        // 去掉未加引号的注释（简化：遇到 # 或 ; 截断；节内引号里通常不含注释符，保守起见按原串扫描节头）
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // Git 允许同行写 `[core] pager = ...` 或 `[core] [filter "x"] clean = ...`
+        while !line.is_empty() {
+            if let Some(after_open) = line.strip_prefix('[') {
+                let Some((head, rest)) = after_open.split_once(']') else { return true };
+                section = head.split([' ', '\t', '"', '.']).next().unwrap_or_default().to_string();
+                if !SECTIONS.contains(&section.as_str()) {
+                    return true;
+                }
+                line = rest.trim_start();
+            } else {
+                let (part, rest) = match line.find('[') {
+                    Some(i) => (&line[..i], &line[i..]),
+                    None => (line, ""),
+                };
+                if bad_entry(&section, part) {
+                    return true;
+                }
+                line = rest;
             }
-        } else if section == "core" && CORE_RUNS.iter().any(|k| line.starts_with(k)) {
-            return true;
         }
     }
     false
+}
+
+/// 简单的文件名通配符匹配（支持 `*`、`?` 和 `[...]`），用于判断父目录里的外部符号链接是否会被该通配符命中
+fn glob_match(pat: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    fn m(p: &[char], n: &[char]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some('*'), _) => m(&p[1..], n) || (!n.is_empty() && m(p, &n[1..])),
+            (Some('?'), Some(_)) => m(&p[1..], &n[1..]),
+            (Some('['), Some(&nc)) => {
+                // 字符类 `[...]`：只要能闭合就检查是否命中，闭合不了就保守算命中
+                let Some(end) = p[1..].iter().position(|&c| c == ']') else { return true };
+                let body = &p[1..1 + end];
+                let neg = matches!(body.first(), Some('!' | '^'));
+                let chars = if neg { &body[1..] } else { body };
+                let hit = chars.contains(&nc) || chars.windows(3).any(|w| w[1] == '-' && (w[0]..=w[2]).contains(&nc));
+                (hit != neg) && m(&p[2 + end..], &n[1..])
+            }
+            (Some(&pc), Some(&nc)) if pc == nc => m(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    m(&p, &n)
 }
 
 /// 这条命令是不是只读、而且只碰可以直接读的地方。是的话不用问用户。拿不准的一律去问。
@@ -332,6 +457,10 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
                 return false;
             }
         }
+        // 递归扫描命令不能直接对着家目录 ~ 跑，否则会顺路扫进 ~/.ssh、~/.yorishiro、~/Library
+        let recursive = matches!(cmd, "find" | "rg")
+            || (cmd == "grep" && texts.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && (a.contains('r') || a.contains('R')))))
+            || (cmd == "diff" && texts.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))));
         // 每个指到真实文件的参数都得在允许的目录里
         let mut paths = 0;
         for &(arg, glob) in args {
@@ -353,15 +482,29 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
                 continue;
             }
             let wild = if glob { value.find(['*', '?', '[']) } else { None };
-            // 通配符只检查它前面那一层目录，展开出来的名字不经过检查：`~/.aw[s]`、`~/Librar[y]` 就进去了。
-            // 所以带通配符的路径里不许有点开头的一段，也不许直接在家目录下展开
-            if wild.is_some() {
+            // 通配符只检查它前面那一层目录，展开出来的名字不经过检查：`~/.aw[s]`、`~/Librar[y]`、`ok/lin*/key.txt` 就进去了。
+            // 所以带通配符的路径里不许有点开头的一段、不许在家目录下展开、不许在通配符后面再跟子路径，
+            // 且父目录里若有指向允许范围外的符号链接也一律去问
+            if let Some(w) = wild {
                 let dotted = value.split('/').any(|c| c.starts_with('.') && c != ".");
-                let parent = match value[..wild.unwrap_or(0)].rfind('/') {
-                    Some(slash) => at(&cwd, &value[..=slash]),
-                    None => cwd.clone(),
+                if dotted || value[w..].contains('/') {
+                    return false;
+                }
+                let (parent, pat) = match value[..w].rfind('/') {
+                    Some(slash) => (at(&cwd, &value[..=slash]), &value[slash + 1..]),
+                    None => (cwd.clone(), value),
                 };
-                if dotted || parent.canonicalize().is_ok_and(|p| p == home) {
+                if parent.canonicalize().is_ok_and(|p| p == home) {
+                    return false;
+                }
+                let bad_link = std::fs::read_dir(&parent).ok().is_some_and(|entries| {
+                    entries.flatten().any(|e| {
+                        e.file_type().is_ok_and(|ft| ft.is_symlink())
+                            && glob_match(pat, &e.file_name().to_string_lossy())
+                            && inside(&e.path()).is_err()
+                    })
+                });
+                if bad_link {
                     return false;
                 }
             }
@@ -375,15 +518,19 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
                 None => at(&cwd, value),
             };
             if wild.is_some() || target.symlink_metadata().is_ok() {
-                if inside(&target).is_err() {
+                let Ok(real) = inside(&target) else { return false };
+                if recursive && real == home {
                     return false;
                 }
                 paths += 1;
             }
         }
         // 没给路径、也没有上一段的输出可读，读的就是当前目录（ls、grep -r）
-        if !piped_in && paths == 0 && inside(&cwd).is_err() {
-            return false;
+        if !piped_in && paths == 0 {
+            let Ok(real) = inside(&cwd) else { return false };
+            if recursive && real == home {
+                return false;
+            }
         }
     }
     !segments.is_empty()
