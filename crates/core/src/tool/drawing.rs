@@ -2,9 +2,15 @@
 
 use super::*;
 
-/// 交到后台之后给模型的回话
+/// 交到后台之后给模型的回话（免确认的后台任务，如帮手或主动开口顺手发图）
 pub(super) const STARTED: &str = "Started in the background. It is NOT done yet and you have not seen it, so do not describe a result; you will be told when it is finished. \
     Answer the user naturally, in your own voice, as the conversation goes: you can mention in passing that you are on it, but that need not be the whole reply. \
+    Do not reuse a sentence you already said earlier in this conversation.";
+
+/// 后台画图已发卡片给用户确认之后给模型的回话
+pub(super) const STARTED_CONFIRM: &str = "Sent to the user for confirmation; it will be drawn in the background once they confirm. \
+    It is NOT drawn yet and you have not seen it, so do not describe a result; you will be told when it is finished. \
+    Answer the user naturally, in your own voice, mentioning that the confirmation card is waiting for them. \
     Do not reuse a sentence you already said earlier in this conversation.";
 
 impl<A: Approver> Tools<'_, A> {
@@ -24,10 +30,29 @@ impl<A: Approver> Tools<'_, A> {
         if args["with_me"].as_bool().unwrap_or(false) { crate::role::refs(self.home, self.role) } else { vec![] }
     }
 
-    pub(super) async fn generate_image(&self, prompt: &str, prompt_zh: &str, size: &str, resolution: Option<String>, refs: Vec<String>) -> Output {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn generate_image(
+        &self,
+        prompt: &str,
+        prompt_zh: &str,
+        size: &str,
+        resolution: Option<String>,
+        refs: Vec<String>,
+        confirm: Option<Card>,
+        orig_prompt: &str,
+    ) -> Output {
         if let Some(spawner) = self.background {
-            spawner.spawn(Job::Image { prompt: prompt.into(), prompt_zh: prompt_zh.into(), size: Some(size.into()), resolution, refs });
-            return Output::ok(STARTED.into());
+            let waiting = confirm.is_some();
+            spawner.spawn(Job::Image {
+                prompt: prompt.into(),
+                prompt_zh: prompt_zh.into(),
+                size: Some(size.into()),
+                resolution,
+                refs,
+                confirm,
+                orig_prompt: orig_prompt.into(),
+            });
+            return Output::ok(if waiting { STARTED_CONFIRM } else { STARTED }.into());
         }
         let req = ImageRequest { prompt: prompt.into(), size: Some(size.into()), seed: None, refs, resolution };
         match image::generate(self.images, &self.cfg.image, &req, self.role).await {

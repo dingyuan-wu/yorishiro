@@ -222,16 +222,33 @@ impl Db {
         Ok(())
     }
 
-    /// 后台任务做完了：把这条对话线里最近一条还写着「已在后台开始」的同名工具记录补上结局。
-    /// 不补的话，历史里那条记录永远是「还没做完」，她会以为还有一张图在画
-    pub fn settle_started(&self, thread: i64, tool: &str, outcome: &str) -> Result<()> {
-        self.0.execute(
-            "UPDATE tool_call SET result = result || ?3 WHERE id = (
-               SELECT t.id FROM tool_call t JOIN message m ON m.id = t.message_id
-               WHERE m.thread_id = ?1 AND t.name = ?2 AND t.result LIKE 'Started in the background%' AND t.result NOT LIKE '%[Finished later:%'
-               ORDER BY t.id DESC LIMIT 1)",
-            params![thread, tool, format!("\n[Finished later: {outcome}]")],
+    /// 后台任务做完了（或用户拒绝了卡片）：把这条对话线里对应那条还写着「已在后台开始 / 已发给用户确认」的同名工具记录补上结局。
+    /// 给了 `match_prompt` 时优先按原始 `args.prompt` 精准对上（同一轮多张图乱序确认/拒绝不会串位），找不到再回退最新一条。
+    /// 不补的话，历史里那条记录永远是「还没做完」，她会以为还有一张图在画或在等
+    pub fn settle_started(&self, thread: i64, tool: &str, match_prompt: Option<&str>, outcome: &str) -> Result<()> {
+        let mut stmt = self.0.prepare(
+            "SELECT t.id, t.args FROM tool_call t JOIN message m ON m.id = t.message_id
+             WHERE m.thread_id = ?1 AND t.name = ?2
+               AND (t.result LIKE 'Started in the background%' OR t.result LIKE 'Sent to the user for confirmation%')
+               AND t.result NOT LIKE '%[Finished later:%'
+             ORDER BY t.id DESC",
         )?;
+        let rows: Vec<(i64, String)> = stmt.query_map(params![thread, tool], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let target = match_prompt
+            .filter(|p| !p.is_empty())
+            .and_then(|want| {
+                rows.iter().find(|(_, args)| {
+                    serde_json::from_str::<serde_json::Value>(args)
+                        .ok()
+                        .and_then(|v| v["prompt"].as_str().map(|p| p == want))
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| rows.first())
+            .map(|(id, _)| *id);
+        if let Some(id) = target {
+            self.0.execute("UPDATE tool_call SET result = result || ?2 WHERE id = ?1", params![id, format!("\n[Finished later: {outcome}]")])?;
+        }
         Ok(())
     }
 
@@ -429,5 +446,39 @@ mod tests {
         assert!(h[0].tools.is_empty());
         assert_eq!(h[1].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["read_file", "fetch_url"]);
         assert!(db.add_tool_calls(h[1].id, &[rec("x", "weird")]).is_err());
+    }
+
+    #[test]
+    fn settle_started_matches_each_image_by_original_prompt() {
+        let db = Db::memory().unwrap();
+        let t = db.main_thread("2b").unwrap();
+        let m = db.append(t, "assistant", "卡片在等。").unwrap();
+        let make = |prompt: &str, result: &str| ToolRecord {
+            name: "generate_image".into(),
+            args: serde_json::json!({"prompt": prompt, "prompt_zh": "图"}).to_string(),
+            result: result.into(),
+            status: "ok".into(),
+            image: None,
+            confirmed: false,
+        };
+        db.add_tool_calls(
+            m.id,
+            &[
+                make("first \"quoted\" prompt", "Sent to the user for confirmation; it will be drawn in the background."),
+                make("second prompt", "Sent to the user for confirmation; it will be drawn in the background."),
+                make("proactive prompt", "Started in the background."),
+            ],
+        )
+        .unwrap();
+
+        // 乱序回填：先完成第一张，再拒绝第二张，再完成主动发图
+        db.settle_started(t, "generate_image", Some("first \"quoted\" prompt"), "done").unwrap();
+        db.settle_started(t, "generate_image", Some("second prompt"), "declined by the user").unwrap();
+        db.settle_started(t, "generate_image", None, "done").unwrap();
+
+        let tools = &db.history(t).unwrap()[0].tools;
+        assert!(tools[0].result.ends_with("[Finished later: done]"), "{}", tools[0].result);
+        assert!(tools[1].result.ends_with("[Finished later: declined by the user]"), "{}", tools[1].result);
+        assert!(tools[2].result.ends_with("[Finished later: done]"), "{}", tools[2].result);
     }
 }

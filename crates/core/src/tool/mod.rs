@@ -137,14 +137,24 @@ pub struct Pending {
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
     edits: Mutex<HashMap<u64, Value>>,
+    /// 后台卡片按角色登记，清空或删角色时用来把还在等的卡片一并拒绝
+    roles: Mutex<HashMap<u64, String>>,
 }
 
 impl Pending {
     pub fn register(&self) -> (u64, oneshot::Receiver<Decision>) {
+        self.register_for(None)
+    }
+
+    /// 登记一条等待用户回应的确认；`role` 给了就按角色记下来，清空或删角色时可批量取消
+    pub fn register_for(&self, role: Option<&str>) -> (u64, oneshot::Receiver<Decision>) {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut w) = self.waiting.lock() {
             w.insert(id, tx);
+        }
+        if let (Some(role), Ok(mut r)) = (role, self.roles.lock()) {
+            r.insert(id, role.to_string());
         }
         (id, rx)
     }
@@ -152,10 +162,16 @@ impl Pending {
     /// 等的那一方已经不在了（比如这一轮被停止）就什么都不做。
     /// 带着用户在卡片上改过的内容回应。
     pub fn resolve_with(&self, id: u64, decision: Decision, edit: Option<Value>) {
-        if let (Some(edit), Ok(mut edits)) = (edit, self.edits.lock()) {
-            edits.insert(id, edit);
+        let tx = self.waiting.lock().ok().and_then(|mut w| w.remove(&id));
+        if let Ok(mut r) = self.roles.lock() {
+            r.remove(&id);
         }
-        self.resolve(id, decision);
+        if let Some(tx) = tx {
+            if let (Some(edit), Ok(mut edits)) = (edit, self.edits.lock()) {
+                edits.insert(id, edit);
+            }
+            let _ = tx.send(decision);
+        }
     }
 
     pub fn take_edit(&self, id: u64) -> Option<Value> {
@@ -163,9 +179,16 @@ impl Pending {
     }
 
     pub fn resolve(&self, id: u64, decision: Decision) {
-        if let Some(tx) = self.waiting.lock().ok().and_then(|mut w| w.remove(&id)) {
-            let _ = tx.send(decision);
+        self.resolve_with(id, decision, None);
+    }
+
+    /// 清空对话或删除角色时，把该角色还在等的后台确认一律按拒绝结案，返回被取消的编号列表
+    pub fn cancel_role(&self, role: &str) -> Vec<u64> {
+        let ids: Vec<u64> = self.roles.lock().map(|r| r.iter().filter(|(_, v)| v.as_str() == role).map(|(&id, _)| id).collect()).unwrap_or_default();
+        for &id in &ids {
+            self.resolve(id, Decision::Deny);
         }
+        ids
     }
 }
 
@@ -491,7 +514,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(Err(e)) => Output::err(e),
             Err(_) => Output::err(format!("`{}` timed out.", tool.name)),
         };
-        out.confirmed = risk != Risk::Read && !skip;
+        out.confirmed = risk != Risk::Read && !skip && !self.unattended;
         out
     }
 
@@ -556,6 +579,10 @@ impl<'a, A: Approver> Tools<'a, A> {
             spec.risk
         });
         let skip = risk == Risk::Write && escalated.is_none() && !self.unattended && self.cfg.agent.auto_approve.iter().any(|n| n == name);
+        // 正常对话且有后台时，画图不在这一轮里阻塞等用户确认：这里仍先跑 card() 校验词数与中文，
+        // 通过后把卡片交给后台任务发全局事件等用户点。主动开口（unattended）不走这里，继续走 Allow 直接画
+        let deferred_image = name == "generate_image" && self.background.is_some() && !self.unattended;
+        let mut deferred_card = None;
         if risk != Risk::Read && !skip {
             // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
             let mut card = match self.card(name, &args, risk) {
@@ -565,7 +592,9 @@ impl<'a, A: Approver> Tools<'a, A> {
             if escalated.is_some() {
                 card.can_always = false;
             }
-            if self.approver.ask(card).await == Decision::Deny {
+            if deferred_image {
+                deferred_card = Some(card);
+            } else if self.approver.ask(card).await == Decision::Deny {
                 return Output {
                     text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(),
                     declined: true,
@@ -623,16 +652,19 @@ impl<'a, A: Approver> Tools<'a, A> {
                 }
                 "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.").await,
                 "generate_image" => {
-                    // 用户在卡片上改过提示词、换过规格就按改过的来；英文改过了，中文就对不上了，不再留
+                    let orig = s("prompt");
+                    let refs = self.refs(&args);
+                    if let Some(card) = deferred_card {
+                        // 后台确认：这一轮尚未确认，confirmed 为 false；真正确认后的记录在后台完成时标 true
+                        return self.generate_image(orig, s("prompt_zh"), &self.cfg.image.size, None, refs, Some(card), orig).await;
+                    }
+                    // 同步画图或主动开口：用户在卡片上改过提示词、换过规格就按改过的来；英文改过了，中文就对不上了，不再留
                     let edit = self.approver.edited().unwrap_or_default();
-                    let prompt = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(s("prompt")).to_string();
-                    let zh = if prompt == s("prompt") { s("prompt_zh") } else { "" };
+                    let prompt = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(orig).to_string();
+                    let zh = if prompt == orig { s("prompt_zh") } else { "" };
                     let size = edit["size"].as_str().filter(|z| image::known_size(z)).unwrap_or(&self.cfg.image.size);
                     let resolution = edit["resolution"].as_str().filter(|r| image::RESOLUTIONS.contains(r)).map(String::from);
-                    let refs = self.refs(&args);
-                    let mut out = self.generate_image(&prompt, zh, size, resolution, refs).await;
-                    out.confirmed = true;
-                    return out;
+                    return self.generate_image(&prompt, zh, size, resolution, refs, None, orig).await;
                 }
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
@@ -655,7 +687,8 @@ impl<'a, A: Approver> Tools<'a, A> {
         if name != "skill" {
             out.text = truncate(out.text);
         }
-        out.confirmed = risk != Risk::Read && !skip;
+        // 后台延迟确认的画图本轮还没经过用户确认，unattended 也没经过用户确认
+        out.confirmed = risk != Risk::Read && !skip && !deferred_image && !self.unattended;
         out
     }
 

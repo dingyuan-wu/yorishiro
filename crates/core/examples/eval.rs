@@ -169,7 +169,7 @@ fn main() {
             let defs = tools.definitions();
             let start = Instant::now();
             let mut first = None;
-            let out = rt.block_on(agent::respond(&cfg, messages, &defs, &Cancel::default(), tools, |e| {
+            let out = rt.block_on(agent::respond(&cfg, &persona.role.name, messages, &defs, &Cancel::default(), tools, |e| {
                 if let Event::Delta(_) = e {
                     first.get_or_insert_with(|| start.elapsed());
                 }
@@ -261,7 +261,7 @@ fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role
         let tools = Tools::new(cfg, &images, &approver, &home);
         let defs = tools.definitions();
         let start = Instant::now();
-        let out = rt.block_on(agent::respond(cfg, messages, &defs, &Cancel::default(), tools, |_| {}));
+        let out = rt.block_on(agent::respond(cfg, &persona.role.name, messages, &defs, &Cancel::default(), tools, |_| {}));
         println!("{:>2}. 用户：{user}", i + 1);
         println!("    [窗口里 {} 条 · 记忆 {} 个文件 · 摘要 {} 字]", history.len() - context::window_start(&history, budget), index.lines().count(), summary.chars().count());
         let reply = match out {

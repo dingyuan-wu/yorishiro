@@ -174,7 +174,7 @@ export interface BackgroundJob {
   title: string;
   /** 点开后看的全部参数：画图是提示词、尺寸、参考图等，一行一项 */
   detail: string;
-  state: "running" | "done" | "failed";
+  state: "waiting" | "running" | "done" | "failed" | "cancelled";
 }
 
 /** 下一次发给模型的上下文由哪几部分组成 */
@@ -333,8 +333,12 @@ export const api = {
   plan: (role: string) => invoke<string[]>("plan", { role }),
   /** 关掉任务清单 */
   clearPlan: (role: string) => invoke<void>("clear_plan", { role }),
-  /** 后台任务开始和结束 */
+  /** 后台任务开始、确认和结束 */
   onBackground: (fn: (job: BackgroundJob) => void) => listen<BackgroundJob>("background", (e) => fn(e.payload)),
+  /** 后台任务（如画图）发来的确认卡片，不随这一轮结束清掉 */
+  onConfirm: (fn: (c: { id: number; role: string; card: Card }) => void) => listen<{ id: number; role: string; card: Card }>("confirm", (e) => fn(e.payload)),
+  /** 某张确认卡片已被回应或取消（多窗口与清空角色时同步收起） */
+  onConfirmResolved: (fn: (id: number) => void) => listen<number>("confirm_resolved", (e) => fn(e.payload)),
   /** 后台任务做完后她主动说的话 */
   onSpoke: (fn: (role: string, message: Message) => void) => listen<{ role: string; message: Message }>("spoke", (e) => fn(e.payload.role, e.payload.message)),
   contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),

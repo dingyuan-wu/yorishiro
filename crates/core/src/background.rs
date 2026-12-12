@@ -5,19 +5,52 @@
 //! 子代理本身怎么做事见 `subagent`。
 
 use crate::db::ToolRecord;
-use serde_json::json;
+use crate::image;
+use crate::tool::Card;
+use serde_json::{json, Value};
 
 /// 交到后台的一件事
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     /// `prompt_zh` 是提示词的中文，给人看的；用户改过英文的提示词就是空的（对不上了）
     /// `resolution` 只对云端模型有用
-    Image { prompt: String, prompt_zh: String, size: Option<String>, resolution: Option<String>, refs: Vec<String> },
+    /// `confirm` 为 Some 时先在后台发全局卡片等用户确认再画；None 表示免确认直接画（每天头一回主动开口顺手发图）
+    /// `orig_prompt` 是发起时的原始英文提示词：用户改写 prompt 后仍按它匹配 `db::settle_started`
+    Image {
+        prompt: String,
+        prompt_zh: String,
+        size: Option<String>,
+        resolution: Option<String>,
+        refs: Vec<String>,
+        confirm: Option<Card>,
+        orig_prompt: String,
+    },
     /// 交给子代理的一件事
     Task { task: String },
 }
 
 impl Job {
+    /// 把用户在确认卡片上改过的内容应用到画图任务里。
+    /// 英文改过了，中文就对不上了，清空；`orig_prompt` 保持原值用于后续回填数据库记录。
+    pub fn apply_edit(&mut self, edit: Option<&Value>, default_size: &str) {
+        let Job::Image { prompt, prompt_zh, size, resolution, .. } = self else { return };
+        let edit = edit.unwrap_or(&Value::Null);
+        if let Some(p) = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+            if p != prompt {
+                *prompt = p.to_string();
+                prompt_zh.clear();
+            }
+        }
+        if let Some(s) = edit["size"].as_str().filter(|z| image::known_size(z)) {
+            *size = Some(s.to_string());
+        } else if size.is_none() && !default_size.is_empty() {
+            *size = Some(default_size.to_string());
+        }
+        if let Some(r) = edit["resolution"].as_str().filter(|r| image::RESOLUTIONS.contains(r)) {
+            *resolution = Some(r.to_string());
+        }
+    }
+
     /// 给界面显示的一句话
     pub fn title(&self) -> String {
         match self {
@@ -28,7 +61,7 @@ impl Job {
     /// 界面上点开后看的全部参数，一行一项，没有的项不写
     pub fn detail(&self) -> String {
         match self {
-            Job::Image { prompt, prompt_zh, size, resolution, refs } => {
+            Job::Image { prompt, prompt_zh, size, resolution, refs, .. } => {
                 let mut lines = vec![format!("提示词：{prompt}")];
                 if !prompt_zh.is_empty() {
                     lines.push(format!("中文：{prompt_zh}"));
@@ -60,7 +93,8 @@ impl Job {
             Ok(text) => ("ok", text.clone()),
             Err(e) => ("error", e.clone()),
         };
-        ToolRecord { name: name.into(), args: args.to_string(), result, status: status.into(), image, confirmed: false }
+        let confirmed = matches!(self, Job::Image { confirm: Some(_), .. });
+        ToolRecord { name: name.into(), args: args.to_string(), result, status: status.into(), image, confirmed }
     }
 
     /// 做完之后给主对话的通知。它以 user 的身份放在消息列表最后（有的模型模板不接受连着两条 assistant），
@@ -72,7 +106,10 @@ impl Job {
                  Look at it and react the way you would when showing someone a picture you just made for them: one or two sentences, in your own voice, about something you actually see in it or how it turned out, \
                  tied to what the two of you were talking about. Do not just announce that it is done, and do not reuse a sentence you already said earlier in this conversation. Do not mention a file path."
             ),
-            (Job::Image { .. }, Err(e)) => format!("The picture you started drawing earlier could not be drawn: {e}\nTell the user briefly that it did not work and why."),
+            (Job::Image { .. }, Err(e)) => format!(
+                "The picture you started drawing earlier could not be drawn: {e}\n\
+                 Tell the user briefly that it did not work and why, and ask if they want to try drawing it again."
+            ),
             (Job::Task { task }, Ok(report)) => format!(
                 "The task you handed to a helper earlier is finished. The task was: {task}\nThe helper's report:\n{report}\n\
                  Tell the user the result, in your own voice. Keep every fact, number and address exact. If it could not be done, say so."
@@ -91,21 +128,70 @@ pub trait Spawn: Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::Risk;
     use serde_json::Value;
+
+    fn image_job(confirm: Option<Card>) -> Job {
+        Job::Image {
+            prompt: "a cat".into(),
+            prompt_zh: "一只猫".into(),
+            size: Some("1024x1536".into()),
+            resolution: None,
+            refs: vec!["/a.png".into()],
+            confirm,
+            orig_prompt: "a cat".into(),
+        }
+    }
 
     #[test]
     fn detail_lists_every_parameter_that_was_given() {
-        let job = Job::Image { prompt: "a cat".into(), prompt_zh: "一只猫".into(), size: Some("1024x1536".into()), resolution: None, refs: vec!["/a.png".into()] };
+        let job = image_job(None);
         assert_eq!(job.detail(), "提示词：a cat\n中文：一只猫\n尺寸：1024x1536\n参考图：/a.png");
     }
 
     #[test]
+    fn apply_edit_updates_fields_and_preserves_orig_prompt() {
+        let card = Card {
+            tool: "generate_image".into(),
+            title: "画图".into(),
+            lines: vec![("提示词".into(), "a cat".into())],
+            risk: Risk::External,
+            can_always: false,
+            editable: true,
+            sizes: vec![],
+            size: "1024x1024".into(),
+            resolutions: vec![],
+            resolution: String::new(),
+        };
+        let mut job = image_job(Some(card));
+        job.apply_edit(Some(&json!({"prompt": "a dog", "size": "768x1344", "resolution": "4K"})), "1024x1024");
+        match &job {
+            Job::Image { prompt, prompt_zh, size, resolution, orig_prompt, .. } => {
+                assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str()), ("a dog", "", "a cat"));
+                assert_eq!((size.as_deref(), resolution.as_deref()), (Some("768x1344"), Some("4K")));
+            }
+            _ => unreachable!(),
+        }
+        assert!(job.record(&Ok("ok".into()), Some("/h/1.png".into())).confirmed, "经过后台卡片确认的记录标为已确认");
+    }
+
+    #[test]
     fn records_and_notices() {
-        let job = Job::Image { prompt: "a \"cat\"".into(), prompt_zh: String::new(), size: None, resolution: None, refs: vec![] };
+        let job = Job::Image {
+            prompt: "a \"cat\"".into(),
+            prompt_zh: String::new(),
+            size: None,
+            resolution: None,
+            refs: vec![],
+            confirm: None,
+            orig_prompt: "a \"cat\"".into(),
+        };
         let done = job.record(&Ok("ok".into()), Some("/h/images/1.png".into()));
-        assert_eq!((done.name.as_str(), done.status.as_str(), done.image.as_deref()), ("generate_image", "ok", Some("/h/images/1.png")));
+        assert_eq!((done.name.as_str(), done.status.as_str(), done.image.as_deref(), done.confirmed), ("generate_image", "ok", Some("/h/images/1.png"), false));
         assert_eq!(serde_json::from_str::<Value>(&done.args).unwrap()["prompt"], "a \"cat\"");
-        assert!(job.notice(&Err("服务没起来".into())).starts_with("[Notice from the app, not written by the user]\nThe picture you started drawing earlier could not be drawn: 服务没起来"));
+        let notice = job.notice(&Err("服务没起来".into()));
+        assert!(notice.starts_with("[Notice from the app, not written by the user]\nThe picture you started drawing earlier could not be drawn: 服务没起来"));
+        assert!(notice.contains("ask if they want to try drawing it again"), "{notice}");
         let task = Job::Task { task: "查年糕的做法".into() };
         assert_eq!((task.kind(), job.kind(), task.record(&Ok("报告".into()), None).name.as_str()), ("task", "image", "delegate"));
         assert!(task.notice(&Ok("蒸二十分钟".into())).contains("The helper's report:\n蒸二十分钟"));

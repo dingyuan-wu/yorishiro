@@ -271,7 +271,7 @@ impl<A: Approver> Tools<'_, A> {
                 "prompt": {"type": "string", "description": format!("What to draw, in English, about {}–{} words ({}–{} allowed). In this order: \
 1) who or what, with the features that make them recognisable (face, hair, eyes, build, accessories); 2) pose, expression, action; 3) clothing, materials; \
 4) setting; 5) light, time of day, colour; 6) shot size, angle, composition; 7) a concrete art style (medium, line, rendering). \
-Visual detail only. With reference pictures, say what to make of them and call the subject \"the character in the reference image\" instead of describing their looks again.", w.recommended.0, w.recommended.1, w.min, w.max)},
+Visual detail only. With reference pictures, still name the character clearly at the start (if the task names them) and say how to use the reference pictures instead of repeating conflicting facial/body details.", w.recommended.0, w.recommended.1, w.min, w.max)},
                 "prompt_zh": {"type": "string", "description": "The same prompt in Chinese, sentence for sentence."},
                 "use_attached": {"type": "boolean", "description": "true when the user sent a picture in this conversation and wants it used (drawn after, changed, or shown differently). It becomes the only reference."},
                 "with_me": {"type": "boolean", "description": "true when you appear in the picture; your own reference pictures are then used."}

@@ -234,37 +234,41 @@ fn slow_tools_are_handed_to_the_background() {
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         v.to_string()
     };
-    // 画图前把提示词给用户看：没人可问就不画
-    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", &draw(json!({})))).declined);
-    // 字数不对、没有中文：直接退回给模型，不问用户
-    let yes = user(Decision::Approve);
-    let tools = Tools::new(&cfg, &images, &yes, &d).in_background(&spawner);
-    let short = block_on(tools.run("generate_image", r#"{"prompt":"a cat","prompt_zh":"猫"}"#));
+    // 有后台且非 unattended 时，画图不在本轮阻塞问用户：先校验参数，合格后把确认卡片交给后台
+    let short = block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat","prompt_zh":"猫"}"#));
     assert!(!short.ok && short.text.contains("has 2 words"), "{}", short.text);
-    assert!(block_on(tools.run("generate_image", &draw(json!({"prompt_zh": " "})))).text.contains("prompt_zh is empty"));
+    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", &draw(json!({"prompt_zh": " "})))).text.contains("prompt_zh is empty"));
     assert!(spawner.0.lock().unwrap().is_empty());
 
-    // 用户在卡片上改了提示词、换了规格：按改过的画，中文对不上了就不留
-    struct Rewrites;
-    impl Approver for Rewrites {
-        async fn ask(&self, card: Card) -> Decision {
+    // 通过校验后直接起后台任务（不调 approver.ask），卡片挂在 Job::Image.confirm 里，这一轮 confirmed 为 false
+    let yes = user(Decision::Approve);
+    let tools = Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner);
+    let a = block_on(tools.run("generate_image", &draw(json!({}))));
+    let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
+    assert!(a.ok && !a.confirmed && a.image.is_none() && a.text.starts_with("Sent to the user for confirmation"), "{}", a.text);
+    assert!(b.ok && b.image.is_none() && b.text.contains("NOT done yet"), "{}", b.text);
+    let spawned: Vec<Job> = spawner.0.lock().unwrap().drain(..).collect();
+    assert_eq!(spawned.len(), 2);
+    match &spawned[0] {
+        Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, orig_prompt } => {
+            assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str()), (cat, "黄昏时坐在木窗台上的黑猫", cat));
+            assert_eq!((size.as_deref(), resolution.as_deref(), refs.is_empty()), (Some("1024x1024"), None, true));
+            let card = confirm.as_ref().expect("正常对话后台画图应附带确认卡片");
             assert!(card.editable && !card.can_always && card.lines[0].0 == "提示词" && card.lines[1] == ("中文".to_string(), "黄昏时坐在木窗台上的黑猫".to_string()));
             assert_eq!((card.sizes.len(), card.size.as_str()), (5, "1024x1024"), "可选规格，默认的是设置里的");
             assert!(card.resolutions.is_empty(), "本地模型没有清晰度可选");
-            Decision::Approve
         }
-        fn edited(&self) -> Option<Value> {
-            Some(json!({"prompt": "a dog", "size": "768x1344", "resolution": "4K"}))
-        }
+        other => panic!("unexpected: {other:?}"),
     }
-    block_on(Tools::new(&cfg, &images, &Rewrites, &d).in_background(&spawner).run("generate_image", &draw(json!({}))));
-    assert_eq!(spawner.0.lock().unwrap().drain(..).collect::<Vec<_>>(), [Job::Image { prompt: "a dog".into(), prompt_zh: String::new(), size: Some("768x1344".into()), resolution: Some("4K".into()), refs: vec![] }]);
+    assert_eq!(spawned[1], Job::Task { task: "年糕的做法".into() });
 
-    // 没改：用原来的提示词和中文、设置里的规格
-    let a = block_on(tools.run("generate_image", &draw(json!({}))));
-    let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
-    assert!(a.ok && b.ok && a.image.is_none() && a.text.contains("NOT done yet") && b.text == a.text, "马上返回，不说结果");
-    assert_eq!(*spawner.0.lock().unwrap(), [Job::Image { prompt: cat.into(), prompt_zh: "黄昏时坐在木窗台上的黑猫".into(), size: Some("1024x1024".into()), resolution: None, refs: vec![] }, Job::Task { task: "年糕的做法".into() }]);
+    // unattended（主动开口 / 定时任务）：仍走 approver，定时任务（NoApprover）拒绝，主动发图（Approve）免确认直接画
+    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).unattended().in_background(&spawner).run("generate_image", &draw(json!({})))).declined);
+    assert!(spawner.0.lock().unwrap().is_empty());
+    let proactive = block_on(Tools::new(&cfg, &images, &yes, &d).unattended().in_background(&spawner).run("generate_image", &draw(json!({}))));
+    assert!(proactive.ok && !proactive.confirmed && proactive.text.starts_with("Started in the background"), "{}", proactive.text);
+    assert!(matches!(spawner.0.lock().unwrap().pop(), Some(Job::Image { confirm: None, .. })));
+
     // 用户发来的图：要了才当参考图带上
     spawner.0.lock().unwrap().clear();
     let sent = vec!["/u/paste-0.png".to_string()];
@@ -674,4 +678,29 @@ fn chronicle_tools_follow_the_same_rules_as_memory() {
     assert!(block_on(fresh(&yes).run("chronicle_delete", &del)).ok);
     assert!(crate::chronicle::list(&dir).is_empty());
     std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn pending_cancel_role_only_denies_that_role() {
+    let pending = Pending::default();
+    let (id1, rx1) = pending.register_for(Some("2b"));
+    let (id2, rx2) = pending.register_for(Some("2b"));
+    let (id3, rx3) = pending.register_for(Some("claude"));
+    let (id4, rx4) = pending.register();
+
+    let mut cancelled = pending.cancel_role("2b");
+    cancelled.sort();
+    assert_eq!(cancelled, vec![id1, id2]);
+    assert_eq!(block_on(rx1).unwrap(), Decision::Deny);
+    assert_eq!(block_on(rx2).unwrap(), Decision::Deny);
+
+    // 别的角色和未绑定角色的确认不受影响，仍然可以正常回应
+    pending.resolve_with(id3, Decision::Approve, Some(json!({"prompt": "ok"})));
+    pending.resolve(id4, Decision::Approve);
+    assert_eq!(block_on(rx3).unwrap(), Decision::Approve);
+    assert_eq!(pending.take_edit(id3), Some(json!({"prompt": "ok"})));
+    assert_eq!(block_on(rx4).unwrap(), Decision::Approve);
+    // 已结案的编号不再写入 edits，避免泄漏
+    pending.resolve_with(id1, Decision::Approve, Some(json!({"prompt": "late"})));
+    assert_eq!(pending.take_edit(id1), None);
 }

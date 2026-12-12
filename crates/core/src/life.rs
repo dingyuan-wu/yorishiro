@@ -183,7 +183,8 @@ if a file already says it, leave it alone. When you update a file that reads lik
 What happens inside a role-play scene (where they are, what they do, how long, who leads) is never recorded, even when the user wrote or steered the scene; \
 only a preference or boundary the user states about it in earnest may be.\n\
 - List only files that are new or changed, each with its full new content (merge with what the file already says; drop what the chat shows is no longer true). \
-Use an existing file's name to update it. Names: lowercase letters, digits and hyphens. One topic per file, under 1500 characters. Content in Chinese, call the user 用户.\n\
+Use an existing file's name to update it. Names: lowercase letters, digits and hyphens. One topic per file, under 1500 characters. Content in Chinese, call the user 用户. \
+When updating an existing file whose description states a specific rule (such as image prompt rules), keep that rule in the description instead of shortening it into a generic summary.\n\
 - An empty list is fine when nothing lasting came up.\n\
 Chronicle rules (the permanent record; this one entry is kept as written and never rewritten later):\n\
 - One entry for this stretch: what they talked about and did, in order — the topics, what was decided or promised, and the scenes they played. \

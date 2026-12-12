@@ -65,8 +65,12 @@ fn create_role(app: State<App>, slug: String, files: Vec<(String, String)>) -> R
 }
 
 #[tauri::command]
-fn delete_role(app: State<App>, slug: String) -> Result<(), String> {
-    role::delete(&app.dir, &slug).map_err(err)
+fn delete_role(handle: AppHandle, app: State<App>, slug: String) -> Result<(), String> {
+    role::delete(&app.dir, &slug).map_err(err)?;
+    for id in app.pending.cancel_role(&slug) {
+        let _ = handle.emit("confirm_resolved", id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -175,8 +179,9 @@ fn set_avatar(app: State<App>, slug: String, file: String, png: Vec<u8>) -> Resu
 }
 
 #[tauri::command]
-fn resolve_confirm(app: State<App>, id: u64, decision: Decision, edit: Option<serde_json::Value>) {
+fn resolve_confirm(handle: AppHandle, app: State<App>, id: u64, decision: Decision, edit: Option<serde_json::Value>) {
     app.pending.resolve_with(id, decision, edit);
+    let _ = handle.emit("confirm_resolved", id);
 }
 
 /// 停止界面编号是 `key` 的那一轮，排着队的也停。没有就什么都不做
@@ -187,8 +192,12 @@ fn cancel(app: State<App>, key: String) {
 
 /// 重置和一个角色的对话，见 `Engine::reset_role`。返回删了几条消息
 #[tauri::command]
-fn reset_role(app: State<App>, role: String, memory: bool) -> Result<usize, String> {
-    app.reset_role(&role, memory)
+fn reset_role(handle: AppHandle, app: State<App>, role: String, memory: bool) -> Result<usize, String> {
+    let n = app.reset_role(&role, memory)?;
+    for id in app.pending.cancel_role(&role) {
+        let _ = handle.emit("confirm_resolved", id);
+    }
+    Ok(n)
 }
 
 /// 再开一个对话窗口，打开就是指定的角色。每个窗口各聊各的
@@ -446,8 +455,16 @@ struct Background {
     title: String,
     /// 点开后看的全部参数
     detail: String,
-    /// running / done / failed
+    /// waiting / running / done / failed / cancelled
     state: &'static str,
+}
+
+/// 后台任务发来的确认卡片（如画图），作为全局事件 `confirm` 发给界面
+#[derive(Clone, Serialize)]
+struct ConfirmEvent {
+    id: u64,
+    role: String,
+    card: Card,
 }
 
 /// 她在后台任务做完后主动说的话，作为全局事件 `spoke` 发给界面
@@ -465,14 +482,30 @@ struct Spawner {
 }
 
 impl Spawn for Spawner {
-    fn spawn(&self, job: Job) {
+    fn spawn(&self, mut job: Job) {
         let (handle, role, model) = (self.handle.clone(), self.role.clone(), self.model.clone());
         tauri::async_runtime::spawn(async move {
             let id = handle.state::<App>().jobs.fetch_add(1, Ordering::SeqCst) + 1;
-            let event = |state| Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state };
-            let _ = handle.emit("background", event("running"));
+            let emit_bg = |job: &Job, state: &'static str| {
+                let _ = handle.emit("background", Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state });
+            };
+            if let Job::Image { confirm: Some(card), .. } = &job {
+                let card = card.clone();
+                let (cid, rx) = handle.state::<App>().pending.register_for(Some(&role));
+                emit_bg(&job, "waiting");
+                let _ = handle.emit("confirm", ConfirmEvent { id: cid, role: role.clone(), card });
+                if rx.await.unwrap_or(Decision::Deny) == Decision::Deny {
+                    handle.state::<App>().settle_declined(&role, &job).await;
+                    emit_bg(&job, "cancelled");
+                    return;
+                }
+                let edit = handle.state::<App>().pending.take_edit(cid);
+                let default_size = config::load(&handle.state::<App>().dir).map(|c| c.image.size).unwrap_or_default();
+                job.apply_edit(edit.as_ref(), &default_size);
+            }
+            emit_bg(&job, "running");
             let ok = handle.state::<App>().run_job(&role, model.as_deref(), &job).await.is_ok();
-            let _ = handle.emit("background", event(if ok { "done" } else { "failed" }));
+            emit_bg(&job, if ok { "done" } else { "failed" });
         });
     }
 }

@@ -573,7 +573,7 @@ impl Engine {
         // 工具按需加载：闲聊时只带核心工具，办事时模型自己 load_tools；最近用过的分组先带上
         let tools = Tools::new(&cfg, &self.images, approver, &self.dir).for_role(&role.slug).in_background(spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload).tainted(taint.0, taint.1).seen_urls(taint.2);
         let definitions = tools.definitions();
-        let outcome = agent::respond(&cfg, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
+        let outcome = agent::respond(&cfg, &role.name, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
         // 一个字都没说就被停止：不存回复；但已经执行过的工具（写了文件、记了东西）要留下记录，
         // 不然资料库里看不到，下一轮她也不知道自己做过
         if outcome.text.is_empty() {
@@ -635,35 +635,59 @@ impl Engine {
             }
         };
         let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
-        // 当初那条「已在后台开始」的记录补上结局，历史里才不会一直像是还在做
+        // 当初那条「已在后台开始 / 已发给用户确认」的记录补上结局：放到 `speak` 拿到 `turn` 锁之后再写，
+        // 免得后台任务完成或失败太快，比发起它的 `reply()` 落库还早而命中不到。
+        // 画图失败不再自动重画（不给工具）：通知里让她照实说失败原因、问用户要不要重画，用户说要走正常一轮弹卡片。
         let tool = if matches!(job, Job::Image { .. }) { "generate_image" } else { "delegate" };
+        let orig = match job {
+            Job::Image { orig_prompt, .. } => Some(orig_prompt.as_str()),
+            Job::Task { .. } => None,
+        };
         let outcome = match &result {
             Ok(_) => "done".to_string(),
             Err(e) => format!("failed: {}", e.chars().take(200).collect::<String>()),
         };
-        if let Ok(db) = self.db.lock() {
-            let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, &outcome));
-        }
-        // 画图失败时，结果回到编排者手里：它可以换个写法再画一次（比如被审核拒了就画得含蓄些）。
-        // 最近已经失败过一次的就不再给机会，免得一直重试下去。别的情况只是转述，不给工具
-        let retry = matches!(job, Job::Image { .. }) && result.is_err() && {
-            let db = self.db.lock().map_err(err)?;
-            let history = db.history(db.main_thread(slug).map_err(err)?).map_err(err)?;
-            !history.iter().rev().take(8).flat_map(|m| &m.tools).any(|t| t.name == "generate_image" && t.status == "error")
-        };
-        let tools: Option<&'static [&'static str]> = if retry { Some(&["generate_image"]) } else { None };
-        self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, tools, None).await?;
+        self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, image)], fallback, None, None, Some((tool, orig, outcome))).await?;
         result.map(drop)
+    }
+
+    /// 用户在后台画图卡片上点了取消（或清空/删角色结案）：等发起那一轮落库后再给对应记录补上结局
+    pub async fn settle_declined(&self, slug: &str, job: &Job) {
+        let _turn = self.turn.lock().await;
+        let tool = if matches!(job, Job::Image { .. }) { "generate_image" } else { "delegate" };
+        let orig = match job {
+            Job::Image { orig_prompt, .. } => Some(orig_prompt.as_str()),
+            Job::Task { .. } => None,
+        };
+        if let Ok(db) = self.db.lock() {
+            let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, orig, "declined by the user"));
+        }
     }
 
     /// 让角色主动开口：把 `notice` 作为一条通知交给她，她说的话存成一条新的回复并推给界面。
     /// `tools` 给了就可以先用工具：只读的直接用，要确认的只放行列出来的那几个，别的直接拒绝（这时没人在看）。
     /// `unprompted` 是她主动开口时判断条件用的那条用户消息：拿到队之后用户又说了话、或者有话正排着队，就不说了，返回 None。
+    /// `settle` 给了就在拿到 `turn` 锁后、读历史之前先给后台启动记录补结局，避免早于发起轮次落库。
     /// 模型什么也没说、也没有要交代的结果时同样返回 None
     #[allow(clippy::too_many_arguments)]
-    async fn speak(&self, slug: &str, cfg: &Config, notice: &str, mut records: Vec<ToolRecord>, fallback: &str, tools: Option<&'static [&'static str]>, unprompted: Option<i64>) -> Result<Option<Message>, String> {
+    async fn speak(
+        &self,
+        slug: &str,
+        cfg: &Config,
+        notice: &str,
+        mut records: Vec<ToolRecord>,
+        fallback: &str,
+        tools: Option<&'static [&'static str]>,
+        unprompted: Option<i64>,
+        settle: Option<(&'static str, Option<&str>, String)>,
+    ) -> Result<Option<Message>, String> {
         let (cancel, _running) = self.hold(slug, format!("speak:{slug}"))?;
         let _turn = self.turn.lock().await;
+        if let Some((tool, orig, outcome)) = settle {
+            if let Ok(db) = self.db.lock() {
+                let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, orig, &outcome));
+            }
+        }
         if let Some(id) = unprompted {
             let latest = self.db.lock().map_err(err)?.last_user_message().map_err(err)?.map(|m| m.1);
             if latest != Some(id) || self.replying() {
@@ -690,7 +714,7 @@ impl Engine {
         let tools = Tools::new(cfg, &self.images, &approver, &self.dir).for_role(slug).with_mcp(&mcp_tools).unattended().tainted(taint.0, taint.1).seen_urls(taint.2);
         let tools = if self.jobs.get().is_some() { tools.in_background(&deferred) } else { tools };
         let definitions = if tools_on { tools.definitions() } else { vec![] };
-        let outcome = match tokio::time::timeout(SPEAK_TIMEOUT, agent::respond(cfg, messages, &definitions, &cancel, tools, |_| {})).await {
+        let outcome = match tokio::time::timeout(SPEAK_TIMEOUT, agent::respond(cfg, &persona.role.name, messages, &definitions, &cancel, tools, |_| {})).await {
             Ok(outcome) => outcome.map_err(err)?,
             Err(_) => return Err(format!("{} 秒没有说完", SPEAK_TIMEOUT.as_secs())),
         };
@@ -758,7 +782,7 @@ impl Engine {
             schedule::format_local(entry.at),
             entry.text
         );
-        let message = self.speak(&entry.role, &cfg, &notice, vec![], &entry.text, Some(&[]), None).await?;
+        let message = self.speak(&entry.role, &cfg, &notice, vec![], &entry.text, Some(&[]), None, None).await?;
         self.notify(&entry.role, message);
         Ok(())
     }
@@ -802,7 +826,7 @@ impl Engine {
                     schedule::format_local(start).get(11..16).unwrap_or_default(),
                     (start - now + 59) / 60
                 );
-                let message = self.speak(&slug, &cfg, &notice, vec![], &format!("{title} 快开始了。"), None, None).await?;
+                let message = self.speak(&slug, &cfg, &notice, vec![], &format!("{title} 快开始了。"), None, None, None).await?;
                 self.notify(&slug, message);
                 return Ok(());
             }
@@ -818,7 +842,7 @@ impl Engine {
                 "{NOTICE}\nIt is now {time}. The user has not written to you yet today; this is the first time you talk today. \
                  Say something to start the day with them, one or two sentences, in your own voice. It can come from your own day or from something on your mind (see your notes).{special} {NO_HELP}"
             );
-            let message = self.speak(&slug, &cfg, &notice, vec![], "", None, Some(id)).await?;
+            let message = self.speak(&slug, &cfg, &notice, vec![], "", None, Some(id), None).await?;
             self.notify(&slug, message);
             return Ok(());
         }
@@ -857,7 +881,7 @@ impl Engine {
             ((now - at) / 3600).max(1)
         );
         let tools: Option<&'static [&'static str]> = if picture { Some(&["generate_image"]) } else { None };
-        let message = self.speak(&slug, &cfg, &notice, vec![], "", tools, Some(id)).await?;
+        let message = self.speak(&slug, &cfg, &notice, vec![], "", tools, Some(id), None).await?;
         self.notify(&slug, message);
         Ok(())
     }

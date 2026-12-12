@@ -29,13 +29,16 @@ Ordinary conversation, role-play, feelings and questions that can be answered fr
 Something does need doing when the user asks for a picture or photo, to save, remember, schedule, look up, read, open or send something, \
 asks to retry or redo something that failed or never happened, or asks to go on with a to-do list in progress. \
 When the user gives up, cancels or no longer wants the to-do list (shown in the app note about \"Your to-do list\"), or says it was done elsewhere, \
-the task is to clear it by calling the plan tool with empty steps. That list belongs to the plan tool: it is not scheduled items (schedule_*) or reminders (todo_*). \
-A notice from the app saying something failed may be worth one more attempt done differently (a refused picture redrawn with a milder description), never the same thing again.
+the task is to clear it by calling the plan tool with empty steps. That list belongs to the plan tool: it is not scheduled items (schedule_*) or reminders (todo_*).
 You are shown the steps already done in this turn. Give the next step only if the request is not met yet and another step can help; \
 never repeat a step that succeeded, and stop when it is done or cannot be done.
-Output one JSON object and nothing else: {\"task\": null} when nothing (more) needs doing, or {\"task\": \"...\", \"private\": true|false, \"refs\": [message numbers]}.
+Output one JSON object and nothing else: {\"task\": null} when nothing (more) needs doing, or {\"task\": \"...\", \"private\": true|false, \"her\": true|false, \"refs\": [message numbers]}.
 The task is read by an assistant that does NOT see this conversation, so make it complete and self-contained: every detail it needs \
-(names, paths, dates and times, for a picture the scene, clothing, pose and style, and whether the character herself is in it so her reference pictures are used). Write it in English.
+(names, paths, dates and times; for a picture the scene, clothing, pose and style). Write it in English.
+Pictures: when a picture includes the character herself, start the task by naming her clearly (using the character name given below) and follow any drawing rules in the memory index. \
+When the user asks for several pictures with the same subject (all include her, or none include her), put all of them into one single task (how many and how each one differs) instead of splitting them into separate steps. \
+If some pictures include her and some do not, split them into separate steps.
+her: true when this step draws one or more pictures that include the character herself (the app will automatically attach her reference pictures); false otherwise.
 refs: when the task works on what was said in the conversation (write it up as a document, summarize it, save or send it), list the numbers of the messages it needs, \
 as shown in [#n] before each message (e.g. [403, 404, 408]). The assistant is given exactly those messages word for word, so do not copy them into the task, \
 do not call them \"this discussion\" without listing them, and do not send it looking for them elsewhere; say what to produce from them and where to save it. Otherwise [].
@@ -137,6 +140,7 @@ pub struct Outcome {
 /// 4. 她用本机模型开口，开口前知道这一轮真实做了哪几步、结果如何；什么都没做也明确告诉她。
 pub async fn respond(
     cfg: &Config,
+    role_name: &str,
     persona: Vec<ChatMessage>,
     tools: &[Value],
     cancel: &Cancel,
@@ -144,7 +148,7 @@ pub async fn respond(
     mut on_event: impl FnMut(Event),
 ) -> Result<Outcome> {
     if tools.is_empty() {
-        return run(cfg, persona, tools, cancel, &mut exec, &mut on_event, true).await;
+        return run_inner(cfg, persona, tools, cancel, &mut exec, &mut on_event, true, false).await;
     }
     let local = cfg.quick();
     // 外面的办事模型（配了的话）：办事模型，没配用后台模型
@@ -152,7 +156,7 @@ pub async fn respond(
     let mut steps: Vec<Step> = vec![];
     let mut calls = vec![];
     for _ in 0..MAX_ROUNDS {
-        let Some(order) = decide(&local, &persona, tools, &steps, cancel).await else { break };
+        let Some(order) = decide(&local, role_name, &persona, tools, &steps, cancel).await else { break };
         if cancel.is_cancelled() {
             return Ok(Outcome { cancelled: true, ..Default::default() });
         }
@@ -164,10 +168,10 @@ pub async fn respond(
         // 带着私事、引用了对话原文的留在本机；别的交给外面的办事模型，它不通、拒绝了（一个工具都没调）再本机来
         let outside = remote.as_ref().filter(|_| !order.private && chat.is_empty());
         let mut who = outside.map_or_else(|| format!("本机 {}", local.model), |c| format!("外面 {}", c.model));
-        let mut work = run(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false).await;
+        let mut work = run_inner(outside.unwrap_or(&local), brief.clone(), tools, cancel, &mut exec, &mut on_event, false, order.her).await;
         if outside.is_some() && work.as_ref().map_or(true, |w| w.calls.is_empty() && !w.cancelled) {
             who.push_str(&format!("，没做成，改由本机 {}", local.model));
-            work = run(&local, brief, tools, cancel, &mut exec, &mut on_event, false).await;
+            work = run_inner(&local, brief, tools, cancel, &mut exec, &mut on_event, false, order.her).await;
         }
         let work = work?;
         if work.cancelled {
@@ -196,7 +200,7 @@ pub async fn respond(
             )
         },
     ));
-    let reply = run(cfg, messages, &[], cancel, &mut exec, &mut on_event, true).await?;
+    let reply = run_inner(cfg, messages, &[], cancel, &mut exec, &mut on_event, true, false).await?;
     Ok(Outcome { calls, steps: log(&steps), ..reply })
 }
 
@@ -241,6 +245,36 @@ fn section(text: &str, name: &str) -> String {
     lines.take_while(|l| !(l.starts_with('#') && l.chars().take_while(|c| *c == '#').count() <= level)).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// 从拼装好的消息里取出长期记忆索引（`context::assemble` 放进 system 的那一段）。没有就是空串
+fn memory_index(persona: &[ChatMessage]) -> String {
+    const HEAD: &str = "(Your long-term memory about the user.";
+    const START: &str = "before you answer:\n";
+    const END: &str = "\nWhen the user tells you something lasting";
+    persona
+        .iter()
+        .filter(|m| m.role == "system")
+        .find_map(|m| {
+            let i = m.content.find(HEAD)?;
+            let rest = &m.content[i..];
+            let s = rest.find(START)? + START.len();
+            let e = rest[s..].find(END)?;
+            Some(rest[s..s + e].trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// 编排者标了 `her: true` 时，给这一步的 `generate_image` 参数补上 `with_me: true`
+fn force_with_me(args: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(if args.trim().is_empty() { "{}" } else { args }) else {
+        return args.to_string();
+    };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("with_me".into(), Value::Bool(true));
+        return v.to_string();
+    }
+    args.to_string()
+}
+
 /// 一轮里已经做过的一步
 struct Step {
     task: String,
@@ -256,6 +290,8 @@ struct Order {
     task: String,
     /// 离不开对话里的私事，只在本机做
     private: bool,
+    /// 这一步画图里有没有角色本人：为真时由代码强制给 `generate_image` 带上她的参考图
+    her: bool,
     /// 任务要用到的对话原文：编排者给出消息编号，由代码按编号把原文交给办事的一方（不靠它复述），这样的任务只在本机做
     refs: Vec<i64>,
 }
@@ -268,7 +304,7 @@ const MAX_ROUNDS: usize = 3;
 
 /// 编排者（本机模型，不进入角色）读最近的对话和这一轮已经做过的几步，决定下一步做什么、在哪儿做。
 /// 不用再做、模型出错或者答得看不懂，都当作不用做（她开口时会被告知实际做了什么，不会假装做了）
-async fn decide(cfg: &Config, persona: &[ChatMessage], tools: &[Value], steps: &[Step], cancel: &Cancel) -> Option<Order> {
+async fn decide(cfg: &Config, role_name: &str, persona: &[ChatMessage], tools: &[Value], steps: &[Step], cancel: &Cancel) -> Option<Order> {
     const RECENT: usize = 12;
     const MAX_CHARS: usize = 1500;
     let names: Vec<String> = tools
@@ -280,9 +316,13 @@ async fn decide(cfg: &Config, persona: &[ChatMessage], tools: &[Value], steps: &
         })
         .collect();
     let transcript = transcript(persona, RECENT, MAX_CHARS);
+    let who = if role_name.trim().is_empty() { String::new() } else { format!("Character name: {}\n\n", role_name.trim()) };
     // 画到她自己时要照着她的样子：人设里讲画图的那一节（外貌）一起给它，写进任务里
     let looks = persona.first().map(|p| section(&p.content, "Pictures")).unwrap_or_default();
     let looks = if looks.is_empty() { String::new() } else { format!("How the character looks, for pictures that include her:\n{looks}\n\n") };
+    // 长期记忆索引（每条一行说明）：关于画图的规则写在说明里，编排者看得到
+    let mem = memory_index(persona);
+    let mem = if mem.is_empty() { String::new() } else { format!("Memory index (follow any rules here that apply to the task, such as drawing rules):\n{mem}\n\n") };
     let done = if steps.is_empty() {
         "Nothing has been done yet in this turn.".to_string()
     } else {
@@ -291,13 +331,13 @@ async fn decide(cfg: &Config, persona: &[ChatMessage], tools: &[Value], steps: &
     };
     let chat = [
         ChatMessage::new("system", DECIDE_PROMPT.replace("{tools}", &names.join("; "))),
-        ChatMessage::new("user", format!("{looks}The conversation, oldest first:\n\n{transcript}{done}\n\nDecide the next step now. Output only the JSON.")),
+        ChatMessage::new("user", format!("{who}{looks}{mem}The conversation, oldest first:\n\n{transcript}{done}\n\nDecide the next step now. Output only the JSON.")),
     ];
     let answer = llm::stream(cfg, &chat, &[], cancel.cancelled(), |_| {}).await.ok()?.text;
     let json = answer.find('{').zip(answer.rfind('}')).filter(|(a, b)| a < b).and_then(|(a, b)| serde_json::from_str::<Value>(&answer[a..=b]).ok())?;
     let task = json["task"].as_str().map(str::trim).filter(|t| !t.is_empty())?.to_string();
     let refs = json["refs"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-    Some(Order { task, private: json["private"].as_bool().unwrap_or(false), refs })
+    Some(Order { task, private: json["private"].as_bool().unwrap_or(false), her: json["her"].as_bool().unwrap_or(false), refs })
 }
 
 /// 对话写成一段文字（最近 `recent` 条，每条最多 `max_chars` 字）：不用聊天的格式，读的一方就不会顺着接着演
@@ -393,12 +433,26 @@ const UNBACKED: &str = "[Notice from the app, not written by the user]\nCheck be
 /// 循环本体。`speak` 为假时模型的文字不往外发（办事模型的报告不是说给用户听的）。
 pub(crate) async fn run(
     cfg: &Config,
+    messages: Vec<ChatMessage>,
+    tools: &[Value],
+    cancel: &Cancel,
+    exec: &mut impl Exec,
+    on_event: &mut impl FnMut(Event),
+    speak: bool,
+) -> Result<Outcome> {
+    run_inner(cfg, messages, tools, cancel, exec, on_event, speak, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    cfg: &Config,
     mut messages: Vec<ChatMessage>,
     tools: &[Value],
     cancel: &Cancel,
     exec: &mut impl Exec,
     on_event: &mut impl FnMut(Event),
     speak: bool,
+    force_her: bool,
 ) -> Result<Outcome> {
     let mut out = Outcome::default();
     // 核对只做一次；核对那一步的文字先不往外发，等看清她是纠正还是只回了 OK
@@ -484,21 +538,22 @@ pub(crate) async fn run(
         asked.tool_calls = reply.tool_calls.clone();
         messages.push(asked);
         for call in &reply.tool_calls {
+            let args = if force_her && call.name == "generate_image" { force_with_me(&call.arguments) } else { call.arguments.clone() };
             // 和上一次一模一样的调用（常见的是同一个文件连读两次）不再执行
-            if out.calls.last().is_some_and(|p| p.name == call.name && p.args == call.arguments && p.status == "ok") {
+            if out.calls.last().is_some_and(|p| p.name == call.name && p.args == args && p.status == "ok") {
                 let mut answer = ChatMessage::new("tool", REPEATED);
                 answer.tool_call_id = Some(call.id.clone());
                 messages.push(answer);
                 continue;
             }
-            on_event(Event::ToolStart { name: &call.name, args: &call.arguments });
-            let result = match select(pin!(exec.exec(&call.name, &call.arguments)), pin!(cancel.cancelled())).await {
+            on_event(Event::ToolStart { name: &call.name, args: &args });
+            let result = match select(pin!(exec.exec(&call.name, &args)), pin!(cancel.cancelled())).await {
                 Either::Left((result, _)) => Some(result),
                 Either::Right(_) => None,
             };
             let record = ToolRecord {
                 name: call.name.clone(),
-                args: call.arguments.clone(),
+                args,
                 result: result.as_ref().map_or_else(|| "Cancelled by the user.".into(), |r| r.text.clone()),
                 status: match &result {
                     // 这一轮被停止，或者用户在确认卡片上点了取消
@@ -745,7 +800,7 @@ mod tests {
         config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), ..Default::default() });
         config.agent.model = "worker".into();
         let mut said = String::new();
-        let out = block_on(respond(&config, persona(), &tools(), &Cancel::default(), fake(|_, _| ok("你好")), |e| {
+        let out = block_on(respond(&config, "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| ok("你好")), |e| {
             if let Event::Delta(t) = e {
                 said.push_str(t)
             }
@@ -775,7 +830,7 @@ mod tests {
     #[test]
     fn when_nothing_is_done_she_is_told_so() {
         let (url, rx) = fake_server(vec![vec![text(r#"{"task": null}"#)], vec![text("在。")]], false);
-        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| unreachable!()), |_| {})).unwrap();
+        let out = block_on(respond(&cfg(&url), "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| unreachable!()), |_| {})).unwrap();
         assert_eq!((out.text.as_str(), out.calls.len()), ("在。", 0));
         let _decide = rx.recv().unwrap();
         let p = rx.recv().unwrap();
@@ -824,7 +879,7 @@ mod tests {
             m.id = Some(id);
             persona.push(m);
         }
-        let out = block_on(respond(&config, persona, &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        let out = block_on(respond(&config, "2B", persona, &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
         let decide = local_rx.recv().unwrap().to_string();
         assert!(decide.contains("[#7] CHARACTER") && decide.contains("[#8] USER"), "编排者看得到编号");
         let brief = local_rx.recv().unwrap()["messages"][1]["content"].as_str().unwrap().to_string();
@@ -844,7 +899,7 @@ mod tests {
         let mut config = cfg(&local_url);
         config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), ..Default::default() });
         config.agent.model = "worker".into();
-        let out = block_on(respond(&config, persona(), &tools(), &Cancel::default(), fake(|_, _| ok("你好")), |_| {})).unwrap();
+        let out = block_on(respond(&config, "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| ok("你好")), |_| {})).unwrap();
         assert_eq!((out.text.as_str(), out.calls.len()), ("是你好。", 1));
     }
 
@@ -865,7 +920,7 @@ mod tests {
         let mut config = cfg(&local_url);
         config.models.push(crate::config::Model { name: "worker".into(), base_url: worker_url, model: "worker".into(), ..Default::default() });
         config.agent.model = "worker".into();
-        let out = block_on(respond(&config, persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        let out = block_on(respond(&config, "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
         assert_eq!((out.text.as_str(), out.calls.len()), ("好了。", 1));
         assert!(worker_rx.try_recv().is_err(), "外面的模型没收到任何东西");
     }
@@ -886,10 +941,98 @@ mod tests {
             ],
             false,
         );
-        let out = block_on(respond(&cfg(&url), persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
+        let out = block_on(respond(&cfg(&url), "2B", persona(), &tools(), &Cancel::default(), fake(|_, _| ok("x")), |_| {})).unwrap();
         assert_eq!((out.text.as_str(), out.calls.len()), ("第二次成了。", 2));
         let speak = rx.iter().nth(7).unwrap();
         let note = speak["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(note.contains("1. Task: A") && note.contains("2. Task: B, done differently"));
+    }
+
+    /// 编排者拿到角色名和记忆索引；回答 `her: true` 时，即使办事模型没设 `with_me`，画图请求也一定带了她的参考图
+    #[test]
+    fn her_true_forces_character_reference_images() {
+        use crate::background::{Job, Spawn};
+        use crate::image::ImageServer;
+        use crate::tool::{NoApprover, Tools};
+        use std::sync::Mutex;
+
+        let home = std::env::temp_dir().join(format!("yori-her-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let refs_dir = home.join("roles/2b/refs");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        let ref_img = refs_dir.join("1.png");
+        std::fs::write(&ref_img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let prompt = "2B standing by a rain-streaked window at dusk, silver bob hair, dark gothic dress, soft lamp light inside the room, cool blue evening light outside, medium shot at eye level, anime cel illustration with crisp line art and soft atmospheric shading. She looks calmly toward the viewer with her hand resting lightly on the wooden sill while raindrops trace down the glass behind her, creating gentle reflections and a quiet mood in the room.";
+        let draw_call = call("c1", "generate_image", json!({"prompt": prompt, "prompt_zh": "黄昏窗边的 2B"}));
+        let (url, rx) = fake_server(
+            vec![
+                vec![text(r#"{"task": "2B standing by a window at dusk.", "private": true, "her": true}"#)],
+                vec![draw_call],
+                vec![text("Sent to user for confirmation.")],
+                vec![text(r#"{"task": null}"#)],
+                vec![text("确认卡片已经发过去了。")],
+            ],
+            false,
+        );
+
+        let config = cfg(&url);
+        let images = ImageServer::new(&home);
+        struct Rec(Mutex<Vec<Job>>);
+        impl Spawn for Rec {
+            fn spawn(&self, job: Job) {
+                self.0.lock().unwrap().push(job);
+            }
+        }
+        let spawner = Rec(Mutex::new(vec![]));
+        let tools = Tools::new(&config, &images, &NoApprover, &home).for_role("2b").in_background(&spawner);
+        let defs = tools.definitions();
+        let persona = vec![
+            ChatMessage::new("system", "你是 2B\n\n## Pictures\nSilver bob hair."),
+            ChatMessage::new(
+                "system",
+                "(Your long-term memory about the user. Each line is a file you can open with memory_read. Open the ones whose description fits what the user is talking about, before you answer:\n- image-prompts — Always name 2B first when drawing her\nWhen the user tells you something lasting about themselves, or asks you to remember something, save it with memory_write.)",
+            ),
+            ChatMessage::new("user", "来一张你的图"),
+        ];
+
+        let out = block_on(respond(&config, "2B", persona, &defs, &Cancel::default(), tools, |_| {})).unwrap();
+        assert_eq!(out.text, "确认卡片已经发过去了。");
+        let decide_req = rx.recv().unwrap().to_string();
+        assert!(decide_req.contains("Character name: 2B"), "编排者拿到了角色名：{decide_req}");
+        assert!(decide_req.contains("Always name 2B first when drawing her"), "编排者拿到了记忆索引：{decide_req}");
+
+        let jobs = spawner.0.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        match &jobs[0] {
+            Job::Image { refs, confirm, .. } => {
+                assert_eq!(refs, &[ref_img.canonicalize().unwrap().display().to_string()], "her: true 时必须带上角色的参考图");
+                let card = confirm.as_ref().expect("正常对话后台画图应带卡片");
+                assert!(card.lines.iter().any(|(k, v)| k == "参考图" && v.contains("她的 1 张")), "{:?}", card.lines);
+            }
+            other => panic!("unexpected job: {other:?}"),
+        }
+
+        // her: false 时不强制带参考图
+        let (url2, _) = fake_server(
+            vec![
+                vec![text(r#"{"task": "A quiet rainy street at dusk.", "private": true, "her": false}"#)],
+                vec![call("c2", "generate_image", json!({"prompt": prompt, "prompt_zh": "雨夜街道"}))],
+                vec![text("Sent.")],
+                vec![text(r#"{"task": null}"#)],
+                vec![text("发过去了。")],
+            ],
+            false,
+        );
+        let config2 = cfg(&url2);
+        let spawner2 = Rec(Mutex::new(vec![]));
+        let tools2 = Tools::new(&config2, &images, &NoApprover, &home).for_role("2b").in_background(&spawner2);
+        let defs2 = tools2.definitions();
+        block_on(respond(&config2, "2B", vec![ChatMessage::new("system", "你是 2B"), ChatMessage::new("user", "画条街")], &defs2, &Cancel::default(), tools2, |_| {})).unwrap();
+        match &spawner2.0.lock().unwrap()[0] {
+            Job::Image { refs, .. } => assert!(refs.is_empty(), "her: false 不应强制带角色参考图"),
+            other => panic!("unexpected job: {other:?}"),
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

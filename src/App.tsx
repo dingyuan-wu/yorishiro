@@ -91,7 +91,7 @@ export default function App() {
   /** 这个窗口里显示着的消息，给全局事件判断「是不是我这边的」用 */
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
-  const [confirms, setConfirms] = useState<{ id: number; card: Card; decision?: Decision; edit?: CardEdit }[]>([]);
+  const [confirms, setConfirms] = useState<{ id: number; card: Card; role?: string; bg?: boolean; decision?: Decision; edit?: CardEdit }[]>([]);
   const [mood, setMoodState] = useState<Mood>("idle");
   const [bubble, setBubble] = useState({ text: "", on: false });
   const [toast, setToast] = useState({ text: "", on: false });
@@ -116,6 +116,8 @@ export default function App() {
   const [, setTick] = useState(0);
   const slugRef = useRef<string>();
   slugRef.current = slug;
+  const rolesRef = useRef<Role[]>([]);
+  rolesRef.current = roles;
   /** 可用的模型名，和这次运行里选的主模型（不存盘，重开应用回到默认的） */
   const [models, setModels] = useState<{ name: string; thinking: boolean }[]>([]);
   const [model, setModel] = useState<string>();
@@ -282,13 +284,22 @@ export default function App() {
     stick.current = true;
   }, [slug]);
 
-  // 后台任务：开始时挂一条进度，结束时去掉；做完后她主动说的话接到对话后面
+  // 后台任务：开始/等确认时挂一条进度，结束/取消时去掉；后台确认卡片独立于本轮回复保留；做完后她主动说的话接到对话后面
   useEffect(() => {
     const offJob = api.onBackground((job) => {
-      setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(job.state === "running" ? [{ ...job, since: Date.now() }] : [])]);
-      // 做完了提醒一声：结果随后会由她说出来；失败了也要让人知道
-      if (job.state !== "running") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
+      const active = job.state === "waiting" || job.state === "running";
+      setJobs((l) => [...l.filter((j) => j.id !== job.id), ...(active ? [{ ...job, since: Date.now() }] : [])]);
+      // 做完了提醒一声：结果随后会由她说出来；失败了也要让人知道；主动取消不打扰
+      if (!active && job.state !== "cancelled") flash(`${jobLabel(job)}${job.state === "done" ? "做完了" : "没做成"}：${job.title}`);
     });
+    const offConfirm = api.onConfirm(({ id, role, card }) => {
+      setConfirms((l) => (l.some((c) => c.id === id) ? l : [...l, { id, card, role, bg: true }]));
+      if (role !== slugRef.current) {
+        const name = rolesRef.current.find((r) => r.slug === role)?.name ?? role;
+        flash(`${name}在等你确认，切回去看看`);
+      }
+    });
+    const offResolved = api.onConfirmResolved((id) => setConfirms((l) => l.filter((c) => c.id !== id)));
     const offSuggested = api.onSuggested((s) => s.role === slugRef.current && setSuggestion({ after: s.after, text: s.text }));
     const offSpoke = api.onSpoke((role, message) => {
       if (role !== slugRef.current) return;
@@ -297,15 +308,18 @@ export default function App() {
     });
     return () => {
       void offJob.then((f) => f());
+      void offConfirm.then((f) => f());
+      void offResolved.then((f) => f());
       void offSuggested.then((f) => f());
       void offSpoke.then((f) => f());
     };
   }, []);
+  const runningJobs = jobs.some((j) => j.state === "running");
   useEffect(() => {
-    if (!jobs.length) return;
+    if (!runningJobs) return;
     const t = window.setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(t);
-  }, [jobs.length]);
+  }, [runningJobs]);
   // 任务清单：换角色、每一轮开始和结束时重新读（做完了的清单后端不再给）。晚回来的旧请求不盖掉现在这个角色的
   useEffect(() => {
     if (slug) api.plan(slug).then((p) => slugRef.current === slug && setPlan(p)).catch(() => {});
@@ -517,7 +531,8 @@ export default function App() {
       setActivity(undefined);
       setLiveImages([]);
       setLiveThinking("");
-      setConfirms([]);
+      // 后台任务的卡片不随这一轮结束清掉，留到用户点为止
+      setConfirms((l) => l.filter((c) => c.bg));
       setLibVersion((v) => v + 1);
     }
   }
@@ -755,13 +770,34 @@ export default function App() {
             ))}
             {live && liveThinking && <Thought text={liveThinking} live />}
             {live && streaming && <Reply text={streaming} />}
-            {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行 */}
-            {live && !activity && !confirms.some((c) => !c.decision) && (
+            {/* 这一轮没结束就一直亮着：模型在写工具参数、在两段话之间停顿时都没有别的东西可看。工具在跑时有它自己的进度行；只受本轮阻塞卡片影响 */}
+            {live && !activity && !confirms.some((c) => !c.decision && !c.bg) && (
               <div className="msg her typing" role="status" aria-label={`${current?.name ?? "她"}正在回复`}><i /><i /><i /></div>
             )}
             {live && liveImages.map((b64, i) => <Fold key={i} on={prefs.foldImages}><span className="msg-img"><img src={`data:image/png;base64,${b64}`} alt="生成的图片" /></span></Fold>)}
-            {/* 答过的卡片收起来，不然连着几条命令会把正在输出的内容顶出屏幕 */}
-            {live && confirms.filter((c) => !c.decision).map(({ id, card, decision, edit }) => (
+            {queue.filter((q) => q.role === slug).map((q) => (
+              <div className="queued" key={q.key}>
+                <div className="msg me">{q.text}{q.images.length > 0 && `${q.text ? " " : ""}[图片×${q.images.length}]`}</div>
+                <small>
+                  {busy && replying !== slug ? `排队中，等${roles.find((r) => r.slug === replying)?.name ?? "别人"}说完` : "排队中"}
+                  <button type="button" onClick={() => setQueue((l) => l.filter((x) => x.key !== q.key))}>撤回</button>
+                </small>
+              </div>
+            ))}
+            {plan.length > 0 && (
+              <div className="plan">
+                <ol aria-label="任务清单">
+                  {plan.map((line, i) => {
+                    const done = /^\[[xX]\]/.test(line);
+                    return <li key={i} className={done ? "done" : ""}><i aria-hidden="true" />{line.slice(3).trim()}<span className="sr">{done ? "（已完成）" : "（未完成）"}</span></li>;
+                  })}
+                </ol>
+                <button type="button" className="plan-x" aria-label="关掉任务清单" title="关掉任务清单" onClick={() => slug && api.clearPlan(slug).then(() => setPlan([]), (e) => setError(String(e)))}>×</button>
+              </div>
+            )}
+            {live && activity && !confirms.some((c) => !c.decision && !c.bg) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
+            {/* 答过的卡片收起来；后台画图卡片按角色固定留在对话流底部，未点前继续发消息也一直可见 */}
+            {confirms.filter((c) => !c.decision && (c.bg ? c.role === slug : live)).map(({ id, card, decision, edit }) => (
               <section className="card" key={id} aria-label={`系统：${card.title}前确认`}>
                 <header><span>SYSTEM</span><span>{card.risk === "external" ? "每次都要确认" : "执行前确认"}</span></header>
                 <strong>{card.title}</strong>
@@ -813,27 +849,6 @@ export default function App() {
                 </div>
               </section>
             ))}
-            {queue.filter((q) => q.role === slug).map((q) => (
-              <div className="queued" key={q.key}>
-                <div className="msg me">{q.text}{q.images.length > 0 && `${q.text ? " " : ""}[图片×${q.images.length}]`}</div>
-                <small>
-                  {busy && replying !== slug ? `排队中，等${roles.find((r) => r.slug === replying)?.name ?? "别人"}说完` : "排队中"}
-                  <button type="button" onClick={() => setQueue((l) => l.filter((x) => x.key !== q.key))}>撤回</button>
-                </small>
-              </div>
-            ))}
-            {plan.length > 0 && (
-              <div className="plan">
-                <ol aria-label="任务清单">
-                  {plan.map((line, i) => {
-                    const done = /^\[[xX]\]/.test(line);
-                    return <li key={i} className={done ? "done" : ""}><i aria-hidden="true" />{line.slice(3).trim()}<span className="sr">{done ? "（已完成）" : "（未完成）"}</span></li>;
-                  })}
-                </ol>
-                <button type="button" className="plan-x" aria-label="关掉任务清单" title="关掉任务清单" onClick={() => slug && api.clearPlan(slug).then(() => setPlan([]), (e) => setError(String(e)))}>×</button>
-              </div>
-            )}
-            {live && activity && !confirms.some((c) => !c.decision) && <div className="tool-live"><i />正在{toolName(activity)}…</div>}
             {error && <div className="err-line">{error}</div>}
             </div>
           </div>
@@ -859,9 +874,9 @@ export default function App() {
                     <details>
                       <summary title="点开看全部参数">
                         <i aria-hidden="true" />
-                        <b>{jobLabel(j)}正在{j.kind === "image" ? "画" : "办"}</b>
+                        <b>{jobLabel(j)}{j.state === "waiting" ? "等你确认" : `正在${j.kind === "image" ? "画" : "办"}`}</b>
                         <span>{j.title}</span>
-                        <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>
+                        {j.state !== "waiting" && <time>{Math.floor(sec / 60)}:{String(sec % 60).padStart(2, "0")}</time>}
                       </summary>
                       <pre>{j.detail}</pre>
                     </details>
