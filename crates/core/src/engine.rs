@@ -375,6 +375,7 @@ impl Engine {
         let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
         // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
         let live = context::live(history, upto);
+        let extra_rules = profile::load_rules(&self.dir);
         let extras = context::Extras {
             now: &context::now_local(),
             voice: &context::anchors(&persona.voice, turn),
@@ -388,6 +389,7 @@ impl Engine {
             plan: &tool::open_plan(&self.dir, &role.slug),
             life: &life::note(&self.dir, &role.slug, &today()),
             chronicle: chronicle::any(&chronicle::dir(&self.dir, &role.slug)),
+            extra_rules: &extra_rules,
         };
         // 用户写的关于自己的档案跟在人设后面，所有角色都带
         let prompt = context::with_user(&role.prompt, &profile::load(&self.dir));
@@ -482,7 +484,7 @@ impl Engine {
         let live = context::live(&history, upto);
         let skills = size(&skill::index(&self.dir)) + skill::active(&self.dir, live, cfg.history_budget).iter().map(|s| size(&s.1)).sum::<usize>();
         let mut parts = vec![
-            ("人设", size(&persona.role.prompt) + size(context::PLATFORM_RULES)),
+            ("人设", size(&persona.role.prompt) + size(&context::platform_rules(&profile::load_rules(&self.dir)))),
             ("用户档案", size(&profile::load(&self.dir))),
             ("记忆索引", size(&memory::index(&memory::dir(&self.dir, &persona.role.slug)))),
             ("对话摘要", size(&summary)),

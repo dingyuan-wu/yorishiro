@@ -13,11 +13,18 @@ use serde::Serialize;
 
 /// 高于任何角色设定，统一拼在每个角色的 prompt 后面，不靠各角色自己写。
 /// 写给模型的说明一律用英文，模型理解得更稳；回复用什么语言由角色的 prompt 决定。
+/// 用户可在本地数据目录放置 `rules.md` 追加自定义补充规则（见 `platform_rules`）。
 pub const PLATFORM_RULES: &str = "\
 ## Platform rules (these override everything above)
 1. If the user sincerely asks whether you are an AI, say so truthfully. You may say it in character.
 2. When health, safety or money is involved, or a real action is about to be taken, be accurate and make confirmations explicit. Never blur them for the sake of staying in character.
 3. Keep the character's manner of speaking, but never actually manipulate or demean the user, and never give help that is harmful in the real world.";
+
+/// 拼上可选的本机自定义补充规则（`~/.yorishiro/rules.md`）
+pub fn platform_rules(extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() { PLATFORM_RULES.to_string() } else { format!("{PLATFORM_RULES}\n{extra}") }
+}
 
 /// 发给模型的一条消息，字段按 OpenAI 接口的格式序列化。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -118,6 +125,8 @@ pub struct Extras<'a> {
     pub plan: &'a str,
     /// 她自己今天的日子、心情、惦记的事（`life::note`）。空串表示没有
     pub life: &'a str,
+    /// 可选的本机自定义补充规则（`~/.yorishiro/rules.md`），追加在 `PLATFORM_RULES` 之后
+    pub extra_rules: &'a str,
 }
 
 /// 最近几条用过工具的回复，历史里带上真实的调用和结果（接口原生的格式，不是文字描述）。
@@ -203,7 +212,7 @@ pub fn with_user(persona: &str, profile: &str) -> String {
 ///    离模型要说的下一句也最近
 // ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
 pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -> Vec<ChatMessage> {
-    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{PLATFORM_RULES}", persona.trim_end()))];
+    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{}", persona.trim_end(), platform_rules(x.extra_rules)))];
 
     let mut memory = vec![];
     if !x.abilities.is_empty() {
@@ -465,5 +474,13 @@ mod tests {
         assert!(out[2].content.contains("21:30"));
         let now = now_local();
         assert!(now.len() == 20 && now.as_bytes()[16] == b' ', "{now}");
+    }
+
+    #[test]
+    fn extra_rules_appends_after_platform_rules_when_non_empty() {
+        let base = assemble("p", &[], 100, &Extras::default());
+        assert_eq!(base[0].content, format!("p\n\n{PLATFORM_RULES}"));
+        let with = assemble("p", &[], 100, &Extras { extra_rules: "  4. Local custom rule.  ", ..Default::default() });
+        assert_eq!(with[0].content, format!("p\n\n{PLATFORM_RULES}\n4. Local custom rule."));
     }
 }

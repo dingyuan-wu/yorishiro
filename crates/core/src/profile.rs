@@ -15,6 +15,12 @@ pub fn load(home: &Path) -> String {
     std::fs::read_to_string(file(home)).unwrap_or_default().trim().to_string()
 }
 
+/// 可选的本机自定义平台补充规则（数据目录下的 `rules.md`），不入库，由用户按需在本地自行编写；没有就是空串。
+pub fn load_rules(home: &Path) -> String {
+    let raw = std::fs::read_to_string(home.join("rules.md")).unwrap_or_default();
+    raw.trim().chars().take(MAX_CHARS).collect()
+}
+
 pub fn save(home: &Path, text: &str) -> crate::Result<()> {
     if text.chars().count() > MAX_CHARS {
         return Err(crate::Error::Msg(format!("太长了，上限 {MAX_CHARS} 个字")));
@@ -31,8 +37,11 @@ mod tests {
         let home = std::env::temp_dir().join(format!("yori-user-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(load(&home), "");
+        assert_eq!(load_rules(&home), "");
         save(&home, "  男  ").unwrap();
         assert_eq!(load(&home), "男");
+        std::fs::write(home.join("rules.md"), "  4. Custom local rule.  \n").unwrap();
+        assert_eq!(load_rules(&home), "4. Custom local rule.");
         assert!(save(&home, &"字".repeat(MAX_CHARS + 1)).is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
