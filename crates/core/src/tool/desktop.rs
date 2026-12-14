@@ -67,7 +67,9 @@ pub(super) async fn calendar(home: &Path, args: &[&str]) -> Result<String, Strin
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     match text.strip_prefix("ERR ") {
         Some(e) => Err(e.to_string()),
-        None if text.is_empty() => Err(format!("the calendar helper gave no output. {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>())),
+        None if text.is_empty() => {
+            Err(format!("the calendar helper gave no output. {}", String::from_utf8_lossy(&out.stderr).chars().take(300).collect::<String>()))
+        }
         None => Ok(text),
     }
 }

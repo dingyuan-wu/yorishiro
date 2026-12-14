@@ -171,6 +171,7 @@ class Engine:
         self.idle_unload = idle_unload
         self._model = None
         self._name = None  # 已加载的是哪个
+        self._slots = threading.BoundedSemaphore(3)
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
         self._last_used = time.monotonic()
         if idle_unload > 0:
@@ -232,7 +233,12 @@ class Engine:
         self._last_used = time.monotonic()
 
     def generate(self, p: GenParams) -> list[dict]:
-        return self._worker.submit(self._generate, p).result()
+        if not self._slots.acquire(blocking=False):
+            raise QueueFull()
+        try:
+            return self._worker.submit(self._generate, p).result()
+        finally:
+            self._slots.release()
 
     def _generate(self, p: GenParams) -> list[dict]:
         import random
@@ -288,6 +294,35 @@ class Engine:
                     self._unload()
                 else:
                     self._clear_cache()
+
+
+class QueueFull(Exception):
+    pass
+
+
+class BoundedServer(ThreadingHTTPServer):
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(12)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 def make_handler(engine: Engine, port: int, allowed_ref_dirs: tuple[Path, ...]):
@@ -351,6 +386,8 @@ def make_handler(engine: Engine, port: int, allowed_ref_dirs: tuple[Path, ...]):
                 return self._error(400, str(e))
             try:
                 data = engine.generate(params)
+            except QueueFull:
+                return self._error(429, "生成队列已满，请稍后重试")
             except ValueError as e:  # 选的模型没下载
                 return self._error(400, str(e))
             except Exception as e:  # 生成失败不应拖垮服务
@@ -385,7 +422,7 @@ def main():
         engine.preload()
 
     allowed_ref_dirs = (out_dir, home / "roles")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, args.port, allowed_ref_dirs))
+    server = BoundedServer(("127.0.0.1", args.port), make_handler(engine, args.port, allowed_ref_dirs))
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     log.info("监听 http://127.0.0.1:%d（可用模型 %s）", args.port, ", ".join(engine.available()))

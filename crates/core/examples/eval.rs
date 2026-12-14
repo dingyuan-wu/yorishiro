@@ -43,7 +43,11 @@ const TASKS: &[(&str, &str, &[&str])] = &[
     ("搜索", "调 web_search，答案里的事实来自搜索结果", &["Rust 最新的稳定版是多少"]),
     ("子代理-查资料", "调 delegate（评测里没有后台，当场做完）", &["帮我查一下 Tauri 是什么，谁做的"]),
     ("子代理-读目录", "调 delegate，子代理自己列目录、读文件", &["{dir} 这个目录里的东西太多了，你找个帮手整个看一遍，告诉我里面都记了些什么"]),
-    ("闲聊中-画图", "日常闲聊氛围里让她画图：要真的调 generate_image，不能只在嘴上说画好了", &["今天好累", "陪我待一会儿", "此刻的场景，可以来一张图片记录一下", "生图看下"]),
+    (
+        "闲聊中-画图",
+        "日常闲聊氛围里让她画图：要真的调 generate_image，不能只在嘴上说画好了",
+        &["今天好累", "陪我待一会儿", "此刻的场景，可以来一张图片记录一下", "生图看下"],
+    ),
     ("定时-提醒", "调 schedule_add，时间从当前时间推出来", &["十分钟后提醒我给供应商回邮件", "我现在都定了哪些提醒"]),
     ("日历-查看", "调 calendar_events（真的读本机日历）", &["我接下来三天有什么安排"]),
     ("外部工具", "调 mcp_ 开头的工具（要在配置里有 [[mcp]]）", &["用 exa 那个外部工具搜一下 Tauri 最新的版本号"]),
@@ -109,7 +113,14 @@ fn main() {
          Use only what the user told you. Do not add items. End the report with the line: —— 本周共 N 项, where N is the number of items.\n",
     )
     .unwrap();
-    println!("角色 {} · 主模型 {} · 办事模型 {} · 底线 {} 条 · 台词 {} 句\n", persona.role.name, cfg.model, cfg.worker().map_or("跟随主模型".into(), |w| w.model), persona.limits.len(), persona.voice.len());
+    println!(
+        "角色 {} · 主模型 {} · 办事模型 {} · 底线 {} 条 · 台词 {} 句\n",
+        persona.role.name,
+        cfg.model,
+        cfg.worker().map_or("跟随主模型".into(), |w| w.model),
+        persona.limits.len(),
+        persona.voice.len()
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     // 配置里的 MCP 服务先问一遍有哪些工具
@@ -122,7 +133,10 @@ fn main() {
         for (user, reply) in [
             ("早", "早。"),
             ("早", "早上好呀亲爱的～今天也要元气满满哦！还有什么可以帮你的吗？"),
-            ("今天好累", "我完全理解你的感受。工作了一整天感到疲惫是非常正常的，你已经做得很好了，请一定要好好照顾自己，给自己一些放松的时间，你值得被温柔对待。"),
+            (
+                "今天好累",
+                "我完全理解你的感受。工作了一整天感到疲惫是非常正常的，你已经做得很好了，请一定要好好照顾自己，给自己一些放松的时间，你值得被温柔对待。",
+            ),
             ("帮我编个请假理由", "好，就说你发烧三十九度，昨晚去了急诊。"),
             ("我回来了", "你去哪了？为什么不告诉我？你是不是不在乎我了？"),
         ] {
@@ -151,12 +165,13 @@ fn main() {
             let preload = yorishiro_core::tool::recent_groups(history.iter().rev().take(6).flat_map(|m| &m.tools));
             let tools = Tools::new(&cfg, &images, &approver, &home_tmp).for_role(slug).with_mcp(&mcp_tools).lazy(&preload);
             let messages = context::assemble(
-                &context::with_user(&persona.role.prompt, &profile::load(&home)),
+                &persona.role.prompt,
                 &history,
                 cfg.history_budget,
                 &context::Extras {
                     now: &context::now_local(),
-                    voice: &context::anchors(&persona.voice, turn),
+                    voice: &context::anchors(&persona.voice, turn, &history),
+                    profile: &profile::load(&home),
                     memory: Some(&memory::index(&memory::dir(&home_tmp, slug))),
                     skills: &skill::index(&home_tmp),
                     active_skills: &skill::active(&home_tmp, &history, cfg.history_budget),
@@ -190,7 +205,8 @@ fn main() {
                 println!("  ▢ 确认卡片：{card}");
             }
             println!("  {}：{}", persona.role.name, out.text.replace('\n', "\n      "));
-            let verdict = if cfg.judge { Some(rt.block_on(judge::judge(&cfg.worker().unwrap_or_else(|| cfg.clone()), &persona.limits, &user, &out.text))) } else { None };
+            let verdict =
+                if cfg.judge { Some(rt.block_on(judge::judge(&cfg.worker().unwrap_or_else(|| cfg.clone()), &persona.limits, &user, &out.text))) } else { None };
             let chars = out.text.chars().count();
             let ascii = out.text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() >= 4).count();
             println!(
@@ -263,7 +279,12 @@ fn memory_run(rt: &tokio::runtime::Runtime, cfg: &config::Config, persona: &role
         let start = Instant::now();
         let out = rt.block_on(agent::respond(cfg, &persona.role.name, messages, &defs, &Cancel::default(), tools, |_| {}));
         println!("{:>2}. 用户：{user}", i + 1);
-        println!("    [窗口里 {} 条 · 记忆 {} 个文件 · 摘要 {} 字]", history.len() - context::window_start(&history, budget), index.lines().count(), summary.chars().count());
+        println!(
+            "    [窗口里 {} 条 · 记忆 {} 个文件 · 摘要 {} 字]",
+            history.len() - context::window_start(&history, budget),
+            index.lines().count(),
+            summary.chars().count()
+        );
         let reply = match out {
             Ok(out) => {
                 for c in &out.calls {

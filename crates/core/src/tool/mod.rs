@@ -3,8 +3,8 @@
 //! 一张固定的表，不做插件系统。给模型看的名字、描述和报错都用英文；
 //! 报错会原样还给模型，让它自己纠正，所以要写清楚错在哪、该怎么改。
 
-use crate::config::Config;
 use crate::background::{Job, Spawn};
+use crate::config::Config;
 use crate::image::{self, Image, ImageRequest, ImageServer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,16 +26,16 @@ mod shell;
 mod specs;
 mod web;
 
-use desktop::*;
-use feishu::*;
-use files::*;
-use shell::*;
-use web::*;
 pub use desktop::calendar_day;
-use drawing::STARTED;
+use desktop::*;
+use drawing::started;
+use feishu::*;
 pub(crate) use files::expand;
+use files::*;
 use plan::write_plan;
 pub use plan::{clear_plan, open_plan, plan_file};
+use shell::*;
+use web::*;
 pub(crate) use web::{fetch_bytes_public, fetch_url};
 
 /// 返回给模型的内容超过这么多字符就截断
@@ -64,6 +64,9 @@ pub struct Spec {
 
 #[derive(Debug, Default)]
 pub struct Output {
+    /// 只供本轮角色回复参考，不写入工具记录。
+    pub(crate) example: Option<&'static str>,
+    pub job_id: Option<String>,
     pub text: String,
     pub ok: bool,
     /// 工具产出的图片，由界面显示；模型只知道画好了
@@ -83,10 +86,16 @@ impl Output {
     }
 }
 
+pub(crate) fn selected_group<'a>(groups: &'a [crate::role::RefGroup], edit: &Value) -> Option<&'a crate::role::RefGroup> {
+    let label = edit["ref_group"].as_str()?;
+    groups.iter().find(|g| g.label == label)
+}
+
 /// 确认卡片：给用户看的，所以是中文。内容由程序从工具的真实参数生成，不是模型写的描述，
 /// 这样模型被网页里的文字带偏时，用户能在卡片上看出来。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Card {
+    pub ref_groups: Vec<crate::role::RefGroup>,
     pub tool: String,
     pub title: String,
     /// （标签，内容）
@@ -136,6 +145,7 @@ impl Approver for NoApprover {
 pub struct Pending {
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Decision>>>,
+    cards: Mutex<HashMap<u64, (String, Card)>>,
     edits: Mutex<HashMap<u64, Value>>,
     /// 后台卡片按角色登记，清空或删角色时用来把还在等的卡片一并拒绝
     roles: Mutex<HashMap<u64, String>>,
@@ -159,10 +169,37 @@ impl Pending {
         (id, rx)
     }
 
+    pub fn register_card(&self, role: &str, card: Card) -> (u64, oneshot::Receiver<Decision>) {
+        let (id, rx) = self.register_for(Some(role));
+        let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
+        if self.waiting.lock().is_ok_and(|w| w.contains_key(&id)) {
+            cards.insert(id, (role.to_owned(), card));
+        }
+        (id, rx)
+    }
+
+    pub fn cards(&self) -> Vec<(u64, String, Card)> {
+        self.cards.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&id, (role, card))| (id, role.clone(), card.clone())).collect()
+    }
+
+    pub async fn wait(&self, id: u64, rx: oneshot::Receiver<Decision>, timeout: Duration) -> Decision {
+        struct Cleanup<'a>(&'a Pending, u64);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.resolve(self.1, Decision::Deny);
+            }
+        }
+        let _cleanup = Cleanup(self, id);
+        tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok).unwrap_or(Decision::Deny)
+    }
+
     /// 等的那一方已经不在了（比如这一轮被停止）就什么都不做。
     /// 带着用户在卡片上改过的内容回应。
     pub fn resolve_with(&self, id: u64, decision: Decision, edit: Option<Value>) {
         let tx = self.waiting.lock().ok().and_then(|mut w| w.remove(&id));
+        if let Ok(mut cards) = self.cards.lock() {
+            cards.remove(&id);
+        }
         if let Ok(mut r) = self.roles.lock() {
             r.remove(&id);
         }
@@ -170,7 +207,9 @@ impl Pending {
             if let (Some(edit), Ok(mut edits)) = (edit, self.edits.lock()) {
                 edits.insert(id, edit);
             }
-            let _ = tx.send(decision);
+            if tx.send(decision).is_err() {
+                self.take_edit(id);
+            }
         }
     }
 
@@ -194,6 +233,7 @@ impl Pending {
 
 pub struct Tools<'a, A> {
     pub cfg: &'a Config,
+    journal: Option<(&'a Mutex<crate::db::Db>, i64)>,
     pub images: &'a ImageServer,
     pub approver: &'a A,
     /// 数据目录。长期记忆的文件在它下面的 `memory/<角色>/`
@@ -206,6 +246,7 @@ pub struct Tools<'a, A> {
     read_web: AtomicBool,
     /// 没人看着的时候（她主动开口、到点的提醒）：「以后不再问」和完全放手的目录都不算数
     unattended: bool,
+    pub(crate) local_delegate: bool,
     /// 用户给过的、之前的结果里出现过的网址。读过网页之后只有这些可以直接去，见 `run`
     seen: Mutex<Vec<String>>,
     /// 哪个角色在用。任务清单按角色分开存
@@ -264,7 +305,22 @@ pub fn taint<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRecord>) -
     records.into_iter().filter(|r| r.status == "ok").fold((false, false), |(local, web), r| {
         let n = r.name.as_str();
         (
-            local || matches!(n, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "schedule_list" | "feishu_chats" | "feishu_messages" | "feishu_search" | "delegate"),
+            local
+                || matches!(
+                    n,
+                    "list_dir"
+                        | "read_file"
+                        | "run_shell"
+                        | "memory_read"
+                        | "chronicle_read"
+                        | "calendar_events"
+                        | "todo_list"
+                        | "schedule_list"
+                        | "feishu_chats"
+                        | "feishu_messages"
+                        | "feishu_search"
+                        | "delegate"
+                ),
             web || matches!(n, "fetch_url" | "web_search" | "delegate") || n.starts_with("mcp_"),
         )
     })
@@ -276,7 +332,14 @@ pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRe
     for r in records {
         let names: Vec<&str> = if r.name == "load_tools" {
             let args: Value = serde_json::from_str(&r.args).unwrap_or_default();
-            args["groups"].as_str().unwrap_or_default().split([',', ' ', '，']).map(str::trim).filter(|g| !g.is_empty()).map(|g| GROUPS.iter().find(|(n, _)| *n == g).map_or("", |(n, _)| *n)).collect()
+            args["groups"]
+                .as_str()
+                .unwrap_or_default()
+                .split([',', ' ', '，'])
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(|g| GROUPS.iter().find(|(n, _)| *n == g).map_or("", |(n, _)| *n))
+                .collect()
         } else {
             group_of(&r.name).into_iter().collect()
         };
@@ -292,7 +355,35 @@ pub fn recent_groups<'r>(records: impl IntoIterator<Item = &'r crate::db::ToolRe
 impl<'a, A: Approver> Tools<'a, A> {
     /// 每一轮对话新建一个：`read_local` 的状态只在一轮之内有效。
     pub fn new(cfg: &'a Config, images: &'a ImageServer, approver: &'a A, home: &'a Path) -> Self {
-        Self { cfg, images, approver, home, read_local: AtomicBool::new(false), read_web: AtomicBool::new(false), unattended: false, seen: Mutex::default(), role: "", background: None, sub: false, mcp: &[], attached: &[], loaded: None, anchor: None }
+        Self {
+            cfg,
+            images,
+            approver,
+            home,
+            journal: None,
+            read_local: AtomicBool::new(false),
+            read_web: AtomicBool::new(false),
+            unattended: false,
+            local_delegate: false,
+            seen: Mutex::default(),
+            role: "",
+            background: None,
+            sub: false,
+            mcp: &[],
+            attached: &[],
+            loaded: None,
+            anchor: None,
+        }
+    }
+
+    pub fn journal(mut self, db: &'a Mutex<crate::db::Db>, thread: i64) -> Self {
+        self.journal = Some((db, thread));
+        self
+    }
+
+    fn intent(&self, name: &str, args: &Value) -> Result<Option<String>, String> {
+        let Some((db, thread)) = self.journal else { return Ok(None) };
+        db.lock().map_err(|e| e.to_string())?.record_intent(thread, name, &args.to_string()).map(Some).map_err(|e| e.to_string())
     }
 
     /// 指定后台画图完成后回挂到哪条历史消息 id
@@ -338,7 +429,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             .collect();
         json!({"type": "function", "function": {
             "name": "load_tools",
-            "description": format!("Load more tools when a task needs them; then call those tools in this same reply. Not needed for ordinary conversation. Groups — {}.", list.join("; ")),
+            "description": format!("{} Groups — {}.", prompt!("tools", "load_tools"), list.join("; ")),
             "parameters": {"type": "object", "properties": {"groups": {"type": "string", "description": "Group names separated by commas, for example files,web"}}, "required": ["groups"]}
         }})
     }
@@ -360,7 +451,8 @@ impl<'a, A: Approver> Tools<'a, A> {
                 }
             }
         }
-        let mut names: Vec<String> = self.offered().iter().filter(|s| group_of(s.name).is_some_and(|g| good.contains(&g))).map(|s| s.name.to_string()).collect();
+        let mut names: Vec<String> =
+            self.offered().iter().filter(|s| group_of(s.name).is_some_and(|g| good.contains(&g))).map(|s| s.name.to_string()).collect();
         if good.contains(&"mcp") {
             names.extend(self.mcp.iter().map(|t| t.name.clone()));
         }
@@ -439,8 +531,12 @@ impl<'a, A: Approver> Tools<'a, A> {
     /// 目的是让它不再许诺做不到的事（比如「我给你送过去」）。
     pub fn abilities(&self) -> String {
         let dirs = file_dirs(self.cfg);
-        let files = if dirs.is_empty() { "You cannot read or write any files on the user's Mac.".to_string() } else { format!("You can read and write files only inside: {}.", dirs.join(", ")) };
-        let mut extra = String::from(" You can save documents you write into the user's library with write_document; the library (资料库) is a panel in the app that lists your pictures, saved documents and the pages you read. write_document is the only way to put a document there: a file written anywhere else, by any other means, does not show up in it. You can set reminders and things to do at a later time (schedule_add), and you will be prompted to speak when they come due.");
+        let files = if dirs.is_empty() {
+            "You cannot read or write any files on the user's Mac.".to_string()
+        } else {
+            format!("You can read and write files only inside: {directories}.", directories = dirs.join(", "))
+        };
+        let mut extra = String::from(" The app can save documents in the library and set reminders.");
         if self.cfg.agent.calendar {
             extra.push_str(" You can read and add to the user's calendar and their Reminders app.");
         }
@@ -450,19 +546,22 @@ impl<'a, A: Approver> Tools<'a, A> {
         let mut services: Vec<&str> = self.mcp.iter().map(|t| t.server.as_str()).collect();
         services.dedup();
         if !services.is_empty() {
-            extra.push_str(&format!(" You also have tools from these connected services: {}; their names start with mcp_.", services.join(", ")));
+            extra.push_str(&format!(
+                " You also have tools from these connected services: {services}; their names start with mcp_.",
+                services = services.join(", ")
+            ));
         }
-        let search = if self.cfg.agent.search_url.is_empty() { "You have no web search: you can only read a page when you know its address." } else { "You can search the web and read web pages." };
-        let shell = if self.cfg.agent.shell { "You can run shell commands; ones that change anything are confirmed by the user first." } else { "You cannot run commands." };
-        format!(
-            "(What can actually be done for the user, through the app and nothing else: remember things about the user; {files} {shell} \
-             {search} You can open a web page or an app on the user's Mac, draw pictures, and hand a task that only needs reading (web pages, and files in those folders) to a helper.{extra} \
-             You cannot send messages, email or make calls, no payments or orders, and nothing in the physical world. \
-             Never say you will do or have done something you have no tool for: say plainly that you cannot. This is about real tasks and errands only; how you express closeness in conversation is up to your character. \
-             The app does these things when the user asks; right before you answer you are told in a note what it actually did in this turn. \
-             A picture, a file, a search result or a saved memory exists only if that note says so: describing it, or writing it as a gesture in parentheses or a narration line, does not make it happen, \
-             and nothing is ever loading, drawing or in progress unless the note says it is. This list is only so you know your limits: do not bring up tasks or offer help unless the user asks for something.)"
-        )
+        let search = if self.cfg.agent.search_url.is_empty() {
+            "You have no web search: you can only read a page when you know its address."
+        } else {
+            "You can search the web and read web pages."
+        };
+        let shell = if self.cfg.agent.shell {
+            "You can run shell commands; ones that change anything are confirmed by the user first."
+        } else {
+            "You cannot run commands."
+        };
+        format!("{}\nAvailable capabilities: {files} {shell} {search}{extra}", prompt!("character"))
     }
 
     /// OpenAI 接口要的工具定义。懒加载时只有核心工具、已加载的分组，和还有分组没加载时的 load_tools
@@ -480,7 +579,12 @@ impl<'a, A: Approver> Tools<'a, A> {
             .collect();
         // 外面接进来的工具不给子代理：它没人可问，而这些工具做什么我们并不清楚
         if !self.sub {
-            out.extend(self.mcp.iter().filter(|t| shown(&t.name)).map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})));
+            out.extend(
+                self.mcp
+                    .iter()
+                    .filter(|t| shown(&t.name))
+                    .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})),
+            );
         }
         if let Some(loaded) = &loaded {
             let missing: Vec<&str> = self.available_groups().into_iter().filter(|g| !loaded.contains(g)).collect();
@@ -503,7 +607,13 @@ impl<'a, A: Approver> Tools<'a, A> {
         // 服务声明只读的直接调；别的都当作会改东西，先问，可以选以后不再问。
         // 读过本机数据或网页之后，往外发的任何外部工具调用都要问（参数里可能带着本机内容或受网页指令诱导）
         let tainted = self.read_local.load(Ordering::SeqCst) || self.read_web.load(Ordering::SeqCst);
-        let risk = if tainted { Risk::External } else if tool.read_only { Risk::Read } else { Risk::Write };
+        let risk = if tainted {
+            Risk::External
+        } else if tool.read_only {
+            Risk::Read
+        } else {
+            Risk::Write
+        };
         let skip = risk == Risk::Write && !self.unattended && self.cfg.agent.auto_approve.contains(&tool.name);
         if risk != Risk::Read && !skip {
             let shown: String = args.to_string().chars().take(400).collect();
@@ -511,11 +621,31 @@ impl<'a, A: Approver> Tools<'a, A> {
             if risk == Risk::External {
                 lines.push(("为什么问".into(), "这一轮里已经读过本机数据或网页，调用外部工具前需要你确认".into()));
             }
-            let card = Card { tool: tool.name.clone(), title: "调用外部工具".into(), lines, risk, can_always: risk == Risk::Write, editable: false, sizes: vec![], size: String::new(), resolutions: vec![], resolution: String::new() };
+            let card = Card {
+                tool: tool.name.clone(),
+                title: "调用外部工具".into(),
+                lines,
+                risk,
+                can_always: risk == Risk::Write,
+                editable: false,
+                ref_groups: vec![],
+                sizes: vec![],
+                size: String::new(),
+                resolutions: vec![],
+                resolution: String::new(),
+            };
             if self.approver.ask(card).await == Decision::Deny {
-                return Output { text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(), declined: true, ..Default::default() };
+                return Output { text: prompt!("responses", "Declined").into(), declined: true, ..Default::default() };
             }
         }
+        let intent = if tool.read_only {
+            None
+        } else {
+            match self.intent(&tool.name, &args) {
+                Ok(id) => id,
+                Err(e) => return Output::err(e),
+            }
+        };
         let mut out = match tokio::time::timeout(Duration::from_secs(90), crate::mcp::call(server, &tool.remote, &args)).await {
             Ok(Ok(text)) => {
                 // 外部服务的输出和网页一样，可能藏着给模型的指令
@@ -526,6 +656,7 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(Err(e)) => Output::err(e),
             Err(_) => Output::err(format!("`{}` timed out.", tool.name)),
         };
+        out.job_id = intent;
         out.confirmed = risk != Risk::Read && !skip && !self.unattended;
         out
     }
@@ -534,7 +665,7 @@ impl<'a, A: Approver> Tools<'a, A> {
     fn offered(&self) -> Vec<Spec> {
         let mut specs = self.specs();
         if self.sub {
-            specs.retain(|s| matches!(s.name, "list_dir" | "read_file" | "web_search" | "fetch_url"));
+            specs.retain(|s| matches!(s.name, "list_dir" | "read_file") || (!self.local_delegate && matches!(s.name, "web_search" | "fetch_url")));
         }
         specs
     }
@@ -565,7 +696,12 @@ impl<'a, A: Approver> Tools<'a, A> {
         let (local, web) = (self.read_local.load(Ordering::SeqCst), self.read_web.load(Ordering::SeqCst));
         let read_only_shell = name == "run_shell" && shell_read_only(self.cfg, s("command"));
         // 完全放手的目录里的命令不问，但放进沙箱跑；读过网页之后或模型说要出沙箱（联网、写别处）就照常问
-        let sandboxed = name == "run_shell" && !read_only_shell && !self.unattended && !web && !args["outside_sandbox"].as_bool().unwrap_or(false) && shell_in_trusted(self.cfg, s("command"));
+        let sandboxed = name == "run_shell"
+            && !read_only_shell
+            && !self.unattended
+            && !web
+            && !args["outside_sandbox"].as_bool().unwrap_or(false)
+            && shell_in_trusted(self.cfg, s("command"));
         let url = match name {
             "fetch_url" => Some((s("url").trim(), false)),
             "open" if is_url(s("target").trim()) => Some((s("target").trim(), true)),
@@ -596,8 +732,12 @@ impl<'a, A: Approver> Tools<'a, A> {
         let skip = risk == Risk::Write && escalated.is_none() && !self.unattended && !web && self.cfg.agent.auto_approve.iter().any(|n| n == name);
         // 正常对话且有后台时，画图不在这一轮里阻塞等用户确认：这里仍先跑 card() 校验词数与中文，
         // 通过后把卡片交给后台任务发全局事件等用户点。主动开口（unattended）不走这里，继续走 Allow 直接画
+        if name == "generate_image" && self.unattended && !self.cfg.image.local_only() {
+            return Output::err("无人值守时只允许本机生图");
+        }
         let deferred_image = name == "generate_image" && self.background.is_some() && !self.unattended;
         let mut deferred_card = None;
+        let mut groups = vec![];
         if risk != Risk::Read && !skip {
             // 生成卡片时会把参数解析一遍，不合法的在这里就报错，不拿去打扰用户
             let mut card = match self.card(name, &args, risk) {
@@ -607,36 +747,62 @@ impl<'a, A: Approver> Tools<'a, A> {
             if escalated.is_some() {
                 card.can_always = false;
             }
+            groups = card.ref_groups.clone();
             if deferred_image {
                 deferred_card = Some(card);
             } else if self.approver.ask(card).await == Decision::Deny {
-                return Output {
-                    text: "The user declined this action, so it was not done. Do not try it again; tell the user it was not done.".into(),
-                    declined: true,
-                    ..Default::default()
-                };
+                return Output { text: prompt!("responses", "Declined").into(), declined: true, ..Default::default() };
             }
         }
 
+        let intent = if matches!(
+            name,
+            "write_file"
+                | "write_document"
+                | "open"
+                | "memory_write"
+                | "chronicle_write"
+                | "chronicle_delete"
+                | "plan"
+                | "schedule_add"
+                | "schedule_cancel"
+                | "calendar_add"
+                | "todo_add"
+        ) || (name == "run_shell" && !read_only_shell)
+        {
+            match self.intent(name, &args) {
+                Ok(id) => id,
+                Err(e) => return Output::err(e),
+            }
+        } else {
+            None
+        };
         let work = async {
             match name {
                 "skill" => crate::skill::read(self.home, s("name")),
                 "plan" => write_plan(self.home, self.role, s("steps")),
                 "delegate" => match self.background.filter(|_| args["background"].as_bool().unwrap_or(true)) {
                     Some(spawner) => {
-                        spawner.spawn(Job::Task { task: s("task").into() });
-                        Ok(STARTED.into())
+                        let job_id = uuid::Uuid::new_v4().to_string();
+                        spawner.spawn(Job::Task { local_only: self.local_delegate, task: s("task").into(), job_id: job_id.clone() });
+                        return started(job_id, false);
                     }
                     // 当场做：子代理里又会用到这里的工具，是递归的，所以把它装箱
                     None => {
                         let work: std::pin::Pin<Box<dyn Future<Output = crate::Result<String>> + Send + '_>> =
-                            Box::pin(crate::subagent::run(self.cfg, self.images, self.home, s("task")));
+                            Box::pin(crate::subagent::run(self.cfg, self.images, self.home, s("task"), self.local_delegate));
                         work.await.map_err(|e| e.to_string())
                     }
                 },
                 "write_document" => crate::library::save_document(self.home, self.role, s("name"), s("content")),
                 "memory_read" => crate::memory::read(&crate::memory::dir(self.home, self.role), s("name")),
-                "memory_write" => crate::memory::write(&crate::memory::dir(self.home, self.role), s("name"), s("description"), s("content")),
+                "memory_write" => crate::memory::propose(&crate::memory::dir(self.home, self.role), s("name"), s("description"), s("content")).map(|saved| {
+                    if saved {
+                        "Saved to memory.".into()
+                    } else {
+                        "Original memory unchanged. Identical content is ignored and changes require user review in settings.".into()
+                    }
+                }),
                 "chronicle_read" => crate::chronicle::search(&crate::chronicle::dir(self.home, self.role), s("id"), s("date"), s("query")),
                 "chronicle_write" => crate::chronicle::update(&crate::chronicle::dir(self.home, self.role), s("id"), Some(s("title")), s("content")),
                 "chronicle_delete" => crate::chronicle::delete(&crate::chronicle::dir(self.home, self.role), s("id")),
@@ -656,30 +822,54 @@ impl<'a, A: Approver> Tools<'a, A> {
                 "calendar_events" => calendar(self.home, &["events", s("from"), s("to")]).await,
                 "calendar_add" => calendar(self.home, &["add-event", s("title"), s("start"), s("end")]).await,
                 "todo_list" => calendar(self.home, &["todos"]).await,
-                "todo_add" => calendar(self.home, &if s("due").is_empty() { vec!["add-todo", s("title")] } else { vec!["add-todo", s("title"), s("due")] }).await,
+                "todo_add" => {
+                    calendar(self.home, &if s("due").is_empty() { vec!["add-todo", s("title")] } else { vec!["add-todo", s("title"), s("due")] }).await
+                }
                 "feishu_chats" => {
                     let query = s("query");
-                    let args: Vec<&str> = if query.is_empty() { vec!["im", "+chat-list", "--types=p2p,group", "--sort", "active_time", "--page-size", "30"] } else { vec!["im", "+chat-search", "--query", query] };
+                    let args: Vec<&str> = if query.is_empty() {
+                        vec!["im", "+chat-list", "--types=p2p,group", "--sort", "active_time", "--page-size", "30"]
+                    } else {
+                        vec!["im", "+chat-search", "--query", query]
+                    };
                     feishu(&self.cfg.agent.feishu_cli, &args, FEISHU_CHATS, "No chats found.").await
                 }
                 "feishu_messages" => {
-                    feishu(&self.cfg.agent.feishu_cli, &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "20", "--no-reactions"], FEISHU_MESSAGES, "No messages in this chat.").await
+                    feishu(
+                        &self.cfg.agent.feishu_cli,
+                        &["im", "+chat-messages-list", "--chat-id", s("chat_id"), "--page-size", "20", "--no-reactions"],
+                        FEISHU_MESSAGES,
+                        "No messages in this chat.",
+                    )
+                    .await
                 }
-                "feishu_search" => feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.").await,
+                "feishu_search" => {
+                    feishu(&self.cfg.agent.feishu_cli, &["im", "+messages-search", "--query", s("query"), "--no-reactions"], FEISHU_FOUND, "No messages match.")
+                        .await
+                }
                 "generate_image" => {
                     let orig = s("prompt");
-                    let refs = self.refs(&args);
+                    let mut refs = self.sent_refs(&args);
+                    refs.truncate(4);
+                    if let Some(group) = groups.first() {
+                        refs = group.paths.clone();
+                    }
                     if let Some(card) = deferred_card {
                         // 后台确认：这一轮尚未确认，confirmed 为 false；真正确认后的记录在后台完成时标 true
-                        return self.generate_image(orig, s("prompt_zh"), &self.cfg.image.size, None, refs, Some(card), orig).await;
+                        return self.generate_image(orig, s("prompt_zh"), &self.cfg.image.size, None, refs, Some(card)).await;
                     }
                     // 同步画图或主动开口：用户在卡片上改过提示词、换过规格就按改过的来；英文改过了，中文就对不上了，不再留
                     let edit = self.approver.edited().unwrap_or_default();
+                    if !self.unattended {
+                        if let Some(group) = selected_group(&groups, &edit) {
+                            refs = group.paths.clone();
+                        }
+                    }
                     let prompt = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(orig).to_string();
                     let zh = if prompt == orig { s("prompt_zh") } else { "" };
                     let size = edit["size"].as_str().filter(|z| image::known_size(z)).unwrap_or(&self.cfg.image.size);
                     let resolution = edit["resolution"].as_str().filter(|r| image::RESOLUTIONS.contains(r)).map(String::from);
-                    return self.generate_image(&prompt, zh, size, resolution, refs, None, orig).await;
+                    return self.generate_image(&prompt, zh, size, resolution, refs, None).await;
                 }
                 _ => unreachable!("specs 里有的名字这里都要有"),
             }
@@ -689,8 +879,27 @@ impl<'a, A: Approver> Tools<'a, A> {
             Ok(out) => out,
             Err(_) => Output::err(format!("`{name}` timed out after {} seconds.", spec.timeout.as_secs())),
         };
+        if intent.is_some() {
+            out.job_id = intent;
+        }
         // 记忆、完整记录、帮手（能读本机文件）都可能带出用户的私事，读过它们都算读过本机数据
-        if out.ok && matches!(name, "list_dir" | "read_file" | "run_shell" | "memory_read" | "chronicle_read" | "calendar_events" | "todo_list" | "schedule_list" | "feishu_chats" | "feishu_messages" | "feishu_search" | "delegate") {
+        if out.ok
+            && matches!(
+                name,
+                "list_dir"
+                    | "read_file"
+                    | "run_shell"
+                    | "memory_read"
+                    | "chronicle_read"
+                    | "calendar_events"
+                    | "todo_list"
+                    | "schedule_list"
+                    | "feishu_chats"
+                    | "feishu_messages"
+                    | "feishu_search"
+                    | "delegate"
+            )
+        {
             self.read_local.store(true, Ordering::SeqCst);
         }
         if out.ok && matches!(name, "fetch_url" | "web_search" | "delegate") {
@@ -708,8 +917,6 @@ impl<'a, A: Approver> Tools<'a, A> {
         out.confirmed = risk != Risk::Read && !skip && !deferred_image && !self.unattended;
         out
     }
-
-
 }
 
 pub(crate) fn truncate(text: String) -> String {
@@ -749,7 +956,6 @@ fn validate(schema: &Value, args: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)

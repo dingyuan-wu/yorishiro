@@ -119,3 +119,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert engine.loaded is None and engine._model is None
 
 print("ok")
+
+# 队列满时不再提交推理任务。
+with tempfile.TemporaryDirectory() as tmp:
+    worker = Engine(Path(tmp), "z-image-turbo", Path(tmp), 0)
+    for _ in range(3):
+        assert worker._slots.acquire(blocking=False)
+    try:
+        worker.generate(p)
+    except server.QueueFull:
+        pass
+    else:
+        raise AssertionError("queue overflow")
+    worker._slots.release()
+    with patch.object(worker, "_generate", return_value=[]):
+        assert worker.generate(p) == []
+    worker._worker.shutdown()

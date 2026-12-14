@@ -2,7 +2,7 @@
 //!
 //! - 索引（每个技能一行说明）每轮都带，角色觉得用得上时用 `skill` 工具打开。
 //! - 用户在对话里以 `/名字` 开头，就是指定用这个技能：程序直接把说明放进上下文，不靠模型自己去开。
-//!   这条消息还在历史窗口里的时候一直带着。
+//!   仅最近一条用户消息激活正文。
 
 use crate::context::window_start;
 use crate::db::Message;
@@ -66,7 +66,10 @@ pub fn read(home: &Path, name: &str) -> Result<String, String> {
         Some(text) => Ok(crate::memory::split(&text).1.trim().to_string()),
         None => {
             let index = index(home);
-            Err(format!("there is no skill named `{name}`. {}", if index.is_empty() { "No skills are installed.".into() } else { format!("Available:\n{index}") }))
+            Err(format!(
+                "there is no skill named `{name}`. {}",
+                if index.is_empty() { "No skills are installed.".into() } else { format!("Available:\n{index}") }
+            ))
         }
     }
 }
@@ -77,17 +80,16 @@ pub fn invoked(text: &str) -> Option<&str> {
     valid(name).then_some(name)
 }
 
-/// 历史窗口里用户指定过的技能（名字，正文），按第一次出现的顺序，不重复。不存在的名字忽略。
+/// 仅显式调用的这一轮加载正文，避免后续无关任务继承旧指令。
 pub fn active(home: &Path, history: &[Message], budget: usize) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = vec![];
-    for m in history[window_start(history, budget)..].iter().filter(|m| m.in_context && m.sender == "user") {
-        if let Some(name) = invoked(&m.content).filter(|n| out.iter().all(|(seen, _)| seen != n)) {
-            if let Ok(body) = read(home, name) {
-                out.push((name.to_string(), body));
-            }
-        }
-    }
-    out
+    history[window_start(history, budget)..]
+        .iter()
+        .rev()
+        .find(|m| m.in_context && m.sender == "user")
+        .and_then(|m| invoked(&m.content))
+        .and_then(|name| read(home, name).ok().map(|body| (name.to_owned(), body)))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -95,7 +97,19 @@ mod tests {
     use super::*;
 
     fn msg(id: i64, sender: &str, content: &str) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context: true, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new(), steps: String::new(), channel: "role".into() }
+        Message {
+            id,
+            sender: sender.into(),
+            content: content.into(),
+            in_context: true,
+            created_at: 0,
+            tools: vec![],
+            images: vec![],
+            thinking: String::new(),
+            model: String::new(),
+            steps: String::new(),
+            channel: "role".into(),
+        }
     }
 
     #[test]
@@ -125,6 +139,7 @@ mod tests {
 
         let history = [msg(1, "user", "/weekly 写一下"), msg(2, "assistant", "/weekly 不算"), msg(3, "user", "/nope 没有这个"), msg(4, "user", "/weekly 再来")];
         assert_eq!(active(&home, &history, 10_000), [("weekly".to_string(), "先列提纲。".to_string())]);
+        assert!(active(&home, &history[..3], 10_000).is_empty());
         assert!(active(&home, &history[1..3], 10_000).is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }

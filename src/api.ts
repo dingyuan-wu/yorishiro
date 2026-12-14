@@ -1,7 +1,18 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+export interface Maintenance {
+  role: string;
+  kind: "memory" | "day" | "compact";
+  stage: "waiting" | "generating" | "saving" | "done" | "paused" | "partial" | "failed";
+  started: number;
+  done: number;
+  total: number;
+  batch: number;
+}
+
 export interface Role {
+  pokes?: string[];
   slug: string;
   name: string;
   description: string;
@@ -22,6 +33,7 @@ export interface ToolRecord {
 
 /** 确认卡片：内容由程序从工具的真实参数生成 */
 export interface Card {
+  ref_groups: { label: string; count: number }[];
   tool: string;
   title: string;
   /** [标签, 内容] */
@@ -42,6 +54,7 @@ export interface Card {
 
 /** 确认时随卡片送回的改动 */
 export interface CardEdit {
+  ref_group?: string;
   prompt?: string;
   /** 由卡片内「AI 补充」同步更新的中文说明 */
   prompt_zh?: string;
@@ -59,6 +72,7 @@ export type Decision = "approve" | "always" | "deny";
 
 /** 回复之后的检查结果 */
 export interface Judged {
+  excluded: boolean;
   /** 哪条回复 */
   id: number;
   mood: "calm" | "pleased" | "annoyed";
@@ -118,8 +132,9 @@ export interface Config {
   models: Model[];
   /** 默认的主模型，models 里的一个名字 */
   default_model: string;
-  /** 后台的事（摘要、猜下一句、情绪、整理记忆、写她的一天）用的模型。为空跟随办事模型或主模型 */
+  /** 后台的事（摘要、猜下一句、情绪、整理记忆、写她的一天）用的模型。为空跟随主模型 */
   background_model: string;
+  orchestrator_model: string;
   /** 接进来的外部工具服务 */
   mcp?: McpServer[];
   history_budget: number;
@@ -131,6 +146,9 @@ export interface Config {
   suggest: boolean;
   /** 隔一阵没说话时角色自己开口 */
   greet: boolean;
+  greet_image: boolean;
+  greet_hours: [number, number];
+  greet_muted: string[];
   image: { url: string; command: string[]; autostart: boolean; model: string; local_model: string; size: string; resolution: string; api_key: string; api_url: string };
   /** 办事（调用工具）相关。model 是 models 里的一个名字，为空表示办事也用主模型 */
   agent: {
@@ -142,6 +160,10 @@ export interface Config {
     auto_approve: string[];
     /** 是否开放执行命令的工具 */
     shell: boolean;
+    calendar: boolean;
+    search_url: string;
+    search_key: string;
+    feishu_cli: string;
   };
 }
 
@@ -149,13 +171,18 @@ export interface Config {
 export interface ConfigPatch {
   /** 整个模型列表，给了就整体替换 */
   models?: Model[];
+  previous_models?: Model[];
   default_model?: string;
   background_model?: string;
+  orchestrator_model?: string;
   history_budget?: number;
   context_limit?: number;
   judge?: boolean;
   suggest?: boolean;
   greet?: boolean;
+  greet_image?: boolean;
+  greet_hours?: [number, number];
+  greet_muted?: string[];
   /** 整个外部工具服务的列表，给了就整体替换 */
   mcp?: McpServer[];
   image_url?: string;
@@ -165,12 +192,17 @@ export interface ConfigPatch {
   image_size?: string;
   image_resolution?: string;
   image_api_key?: string;
+  image_key_endpoint?: string;
   image_api_url?: string;
   agent_model?: string;
   agent_allowed_dirs?: string[];
   agent_trusted_dirs?: string[];
-  agent_auto_approve?: string[];
+  revoke_approval?: string;
   agent_shell?: boolean;
+  agent_calendar?: boolean;
+  agent_search_url?: string;
+  agent_search_key?: string;
+  agent_feishu_cli?: string;
 }
 
 /** [相对路径, 内容] */
@@ -239,7 +271,7 @@ export interface RoleData {
   state: { mood: string; on_mind: string[]; dates: { date: string; what: string }[] };
   /** 最近写过的一天：[日期, 内容] */
   day: [string, string] | null;
-  memories: { name: string; description: string; content: string }[];
+  memories: { name: string; description: string; content: string; expires: string; expired: boolean; proposal?: string; queued: string[] }[];
 }
 
 /** 资料库里的一项：对话里画的图、写的文件、看过的网页 */
@@ -267,6 +299,7 @@ export interface FailedTask {
 }
 
 export type StreamEvent =
+  | { type: "warning"; text: string }
   | { type: "delta"; text: string }
   /** 思考过程的一段 */
   | { type: "thinking"; text: string }
@@ -298,11 +331,13 @@ export const api = {
   imageStart: () => invoke<void>("image_start"),
   imageStop: () => invoke<void>("image_stop"),
   /** 一张约 20–30 秒；服务没在跑时会先自动拉起 */
-  generateImage: (prompt: string, size?: string, seed?: number) =>
-    invoke<GeneratedImage[]>("generate_image", { req: { prompt, size, seed } }),
+  generateImage: (prompt: string, size?: string, seed?: number, idleRole?: string) =>
+    invoke<GeneratedImage[]>("generate_image", { idleRole, req: { prompt, size, seed } }),
 
   getConfig: () => invoke<Config>("get_config"),
   /** 用户写的关于自己的档案，所有角色共用，每轮都发给模型 */
+  localRules: () => invoke<string>("local_rules"),
+  saveLocalRules: (previous: string, text: string) => invoke<void>("save_local_rules", { previous, text }),
   userProfile: () => invoke<string>("user_profile"),
   saveUserProfile: (text: string) => invoke<void>("save_user_profile", { text }),
   saveConfig: (patch: ConfigPatch) => invoke<Config>("save_config", { patch }),
@@ -313,6 +348,8 @@ export const api = {
   /** role 只对 memory 有用：直接打开这个角色的那一份 */
   openDataDir: (sub?: "memory" | "skills" | "images" | "roles", role?: string) => invoke<void>("open_data_dir", { sub, role }),
   dataOverview: () => invoke<DataOverview>("data_overview"),
+  editMemory: (role: string, previous: RoleData["memories"][number], content: string | null, expires: string) =>
+    invoke<void>("edit_memory", { role, previous, content, expires, delete: content === null }),
   roleData: (role: string) => invoke<RoleData>("role_data", { role }),
   chronicleSave: (role: string, id: string, title: string, content: string) => invoke<void>("chronicle_save", { role, id, title, content }),
   chronicleDelete: (role: string, id: string) => invoke<void>("chronicle_delete", { role, id }),
@@ -323,7 +360,7 @@ export const api = {
   /** 数据目录 skills/ 下的技能；对话里以 /名字 开头就是指定用它 */
   listSkills: () => invoke<{ name: string; description: string }[]>("list_skills"),
   /** files 里必须有 prompt.md */
-  createRole: (slug: string, files: RoleFile[]) => invoke<void>("create_role", { slug, files }),
+  createRole: (slug: string, files: RoleFile[], restore: boolean) => invoke<void>("create_role", { slug, files, restore }),
   /** 移到废纸篓；最后一个角色不能删 */
   deleteRole: (slug: string) => invoke<void>("delete_role", { slug }),
   roleFiles: (slug: string) => invoke<string[]>("role_files", { slug }),
@@ -333,6 +370,7 @@ export const api = {
 
   /** 停止当前的生成。已收到的部分会存为一条回复；一个字都没有时 send 直接结束、不发 done */
   /** 停止界面编号是 key 的那一轮，排在后端队里的也停 */
+  cancelJob: (id: number) => invoke<void>("cancel_job", { id }),
   cancel: (key: string) => invoke<void>("cancel", { key }),
   /** 再开一个对话窗口，打开就是这个角色 */
   newWindow: (role: string) => invoke<void>("new_window", { role }),
@@ -345,6 +383,7 @@ export const api = {
   resolveConfirm: (id: number, decision: Decision, edit?: CardEdit) => invoke<void>("resolve_confirm", { id, decision, edit }),
   library: (role: string) => invoke<LibraryItem[]>("library", { role }),
   /** 用系统默认的方式打开资料库里的文件或网页 */
+  openChatLink: (target: string) => invoke<void>("open_chat_link", { target }),
   openLibraryItem: (role: string, target: string) => invoke<void>("open_library_item", { role, target }),
   /** 读历史消息里工具产出的图片 */
   toolImage: (path: string) => invoke<ArrayBuffer>("tool_image", { path }),
@@ -357,30 +396,39 @@ export const api = {
   /** 用还没保存的配置试连一个服务，返回它有哪些工具 */
   testMcp: (server: McpServer) => invoke<string[]>("test_mcp", { server }),
   /** 现在排着的定时任务，所有角色的 */
-  schedules: () => invoke<{ id: number; role: string; at: number; repeat: string; text: string }[]>("schedules"),
+  schedules: () => invoke<{ id: number; role: string; at: number; repeat: string; text: string; claim?: string }[]>("schedules"),
   cancelSchedule: (id: number) => invoke<void>("cancel_schedule", { id }),
   /** 还没做完的任务清单，一行一步，以 [ ] 或 [x] 开头 */
   plan: (role: string) => invoke<string[]>("plan", { role }),
   /** 关掉任务清单 */
   clearPlan: (role: string) => invoke<void>("clear_plan", { role }),
   /** 后台任务开始、确认和结束 */
+  recoveringImages: () => invoke<BackgroundJob[]>("recovering_images"),
+  maintenance: (role: string) => invoke<Maintenance | null>("maintenance", { role }),
+  onMaintenance: (fn: (state: Maintenance) => void) => listen<Maintenance>("maintenance", (e) => fn(e.payload)),
   onBackground: (fn: (job: BackgroundJob) => void) => listen<BackgroundJob>("background", (e) => fn(e.payload)),
   /** 后台任务（如画图）发来的确认卡片，不随这一轮结束清掉 */
+  pendingCards: () => invoke<{ id: number; role: string; card: Card }[]>("pending_cards"),
   onConfirm: (fn: (c: { id: number; role: string; card: Card }) => void) => listen<{ id: number; role: string; card: Card }>("confirm", (e) => fn(e.payload)),
   /** 某张确认卡片已被回应或取消（多窗口与清空角色时同步收起） */
   onConfirmResolved: (fn: (id: number) => void) => listen<number>("confirm_resolved", (e) => fn(e.payload)),
   /** 后台任务做完后她主动说的话 */
   onSpoke: (fn: (role: string, message: Message) => void) => listen<{ role: string; message: Message }>("spoke", (e) => fn(e.payload.role, e.payload.message)),
   contextUsage: (role: string) => invoke<ContextUsage>("context_usage", { role }),
-  history: (role: string) => invoke<Message[]>("history", { role }),
+  history: (role: string, before?: number, query?: string, limit = 100) => invoke<Message[]>("history", { role, before, query, limit }),
   /** 每个角色的最后一条消息（内容截到 80 个字），会话列表用。没说过话的角色不在里面 */
   previews: () => invoke<{ role: string; sender: "user" | "assistant"; content: string; created_at: number }[]>("previews"),
   /** 流式回复；出错时 reject，错误信息是字符串。model 是这一轮用的主模型，不给就用默认的 */
   /** thinking：思考开关的状态。只对标了可以开关思考的模型传，别的模型不传。key 是这一轮的编号，停止时用 */
-  send(key: string, role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {
+  regenerate(key: string, role: string, id: number, model: string | undefined, onEvent: (e: StreamEvent) => void) {
     const channel = new Channel<StreamEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("send", { key, role, text, model, images, thinking, onEvent: channel });
+    return invoke<string | null>("regenerate", { key, role, id, model, onEvent: channel });
+  },
+  send(key: string, role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void, chatOnly = false) {
+    const channel = new Channel<StreamEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("send", { key, role, text, model, images, thinking, chatOnly, onEvent: channel });
   },
   /** `@旁白` 通道：直接指挥场外旁白，默认角色无感 */
   sendNarrator(key: string, role: string, text: string, model: string | undefined, images: string[], thinking: boolean | undefined, onEvent: (e: StreamEvent) => void) {

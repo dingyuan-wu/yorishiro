@@ -11,7 +11,7 @@ use yorishiro_core::agent;
 use yorishiro_core::background::{Job, Spawn};
 use yorishiro_core::config::{Config, Patch};
 use yorishiro_core::db::Message;
-use yorishiro_core::engine::{ContextUsage, Engine, Event, Ticker, Tidy};
+use yorishiro_core::engine::{ContextUsage, Engine, Event, Maintenance, Ticker, Tidy};
 use yorishiro_core::image::{self, Image, ImageRequest, Status};
 use yorishiro_core::role::Role;
 use yorishiro_core::tool::{Approver, Card, Decision, Pending};
@@ -20,12 +20,15 @@ use yorishiro_core::{chronicle, config, library, life, llm, mcp, memory, profile
 /// 内核的运行时，加上只和界面有关的几样。字段和方法大多在 `Engine` 上，借 Deref 直接用
 struct App {
     engine: Engine,
+    _instance: std::fs::File,
     /// 多开的对话窗口的编号
     windows: AtomicU64,
     /// 等用户在确认卡片上回应的工具调用
     pending: Pending,
     /// 后台任务的编号
     jobs: AtomicU64,
+    recovering: Mutex<Vec<Background>>,
+    job_cancels: Mutex<std::collections::HashMap<u64, std::sync::Arc<agent::Cancel>>>,
 }
 
 impl std::ops::Deref for App {
@@ -38,19 +41,39 @@ impl std::ops::Deref for App {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum StreamEvent {
-    Delta { text: String },
+    Warning {
+        text: String,
+    },
+    Delta {
+        text: String,
+    },
     /// 思考过程的一段
-    Thinking { text: String },
+    Thinking {
+        text: String,
+    },
     /// 工具调用的进度。status：start / ok / error / cancelled
-    Tool { name: String, status: String, args: Option<String> },
+    Tool {
+        name: String,
+        status: String,
+        args: Option<String>,
+    },
     /// 工具产出的图片（PNG 的 base64），生成完立刻显示
-    Image { b64: String },
+    Image {
+        b64: String,
+    },
     /// 有后果的操作，等用户确认。用 resolve_confirm 带着 id 回应
-    Confirm { id: u64, card: Card },
+    Confirm {
+        id: u64,
+        card: Card,
+    },
     /// 办事模型拒绝/未调用任何工具导致任务未执行，暴露给界面让用户决策和重试
     #[serde(rename = "task_failed")]
-    TaskFailed { task: agent::FailedTask },
-    Done { message: Message },
+    TaskFailed {
+        task: agent::FailedTask,
+    },
+    Done {
+        message: Message,
+    },
 }
 
 fn emit_agent_event(on_event: &Channel<StreamEvent>, event: agent::Event) {
@@ -80,13 +103,13 @@ fn list_roles(app: State<App>) -> Result<Vec<Role>, String> {
 }
 
 #[tauri::command]
-fn create_role(app: State<App>, slug: String, files: Vec<(String, String)>) -> Result<(), String> {
-    role::create(&app.dir, &slug, &files).map_err(err)
+fn create_role(app: State<App>, slug: String, files: Vec<(String, String)>, restore: Option<bool>) -> Result<(), String> {
+    app.create_role(&slug, &files, restore.unwrap_or(false))
 }
 
 #[tauri::command]
 fn delete_role(handle: AppHandle, app: State<App>, slug: String) -> Result<(), String> {
-    role::delete(&app.dir, &slug).map_err(err)?;
+    app.delete_role(&slug)?;
     for id in app.pending.cancel_role(&slug) {
         let _ = handle.emit("confirm_resolved", id);
     }
@@ -127,7 +150,9 @@ fn save_config(app: State<App>, patch: Patch) -> Result<Config, String> {
 /// 用设置页里还没保存的值测试，所以三个值由前端传
 #[tauri::command]
 async fn test_connection(app: State<'_, App>, base_url: String, model: String, api_key: String) -> Result<(), String> {
-    let cfg = Config { base_url, model, api_key, ..config::load(&app.dir).map_err(err)? };
+    let current = config::load(&app.dir).map_err(err)?;
+    config::check_key(&current, &base_url, &api_key).map_err(err)?;
+    let cfg = Config { base_url, model, api_key, ..current };
     llm::ping(&cfg).await.map_err(err)
 }
 
@@ -138,6 +163,8 @@ fn set_in_context(app: State<App>, id: i64, on: bool) -> Result<(), String> {
 
 /// 把确认卡片发给界面，等用户点按钮。
 struct Ask<'a> {
+    role: &'a str,
+    handle: &'a AppHandle,
     /// 用户在最近一张卡片上改过的内容
     edit: Mutex<Option<serde_json::Value>>,
     pending: &'a Pending,
@@ -145,26 +172,38 @@ struct Ask<'a> {
     dir: &'a Path,
 }
 
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct CloseCard<'a>(&'a AppHandle, u64, &'a Pending);
+impl Drop for CloseCard<'_> {
+    fn drop(&mut self) {
+        self.2.resolve(self.1, Decision::Deny);
+        self.2.take_edit(self.1);
+        let _ = self.0.emit("confirm_resolved", self.1);
+    }
+}
+
+#[tauri::command]
+fn pending_cards(app: State<App>) -> Vec<ConfirmEvent> {
+    app.pending.cards().into_iter().map(|(id, role, card)| ConfirmEvent { id, role, card }).collect()
+}
+
 impl Approver for Ask<'_> {
     async fn ask(&self, card: Card) -> Decision {
-        let (id, answer) = self.pending.register();
+        let (id, answer) = self.pending.register_card(self.role, card.clone());
+        let _close = CloseCard(self.handle, id, self.pending);
         let (tool, can_always) = (card.tool.clone(), card.can_always);
         if self.channel.send(StreamEvent::Confirm { id, card }).is_err() {
             return Decision::Deny;
         }
         // 这一轮被停止时这里直接被丢弃；发送端没了也按拒绝算
-        let decision = answer.await.unwrap_or(Decision::Deny);
+        let decision = self.pending.wait(id, answer, CONFIRM_TIMEOUT).await;
         if let Ok(mut edit) = self.edit.lock() {
             *edit = self.pending.take_edit(id);
         }
         if decision == Decision::Always && can_always {
-            // 记进配置，下一轮起这个工具不再问。写失败不影响这一次
-            if let Ok(cfg) = config::load(self.dir) {
-                let mut list = cfg.agent.auto_approve;
-                if !list.contains(&tool) {
-                    list.push(tool);
-                    let _ = config::save(self.dir, &Patch { agent_auto_approve: Some(list), ..Default::default() });
-                }
+            if let Err(error) = config::approve_tool(self.dir, &tool) {
+                let _ = self.channel.send(StreamEvent::Warning { text: format!("仅本次允许，无法保存自动批准设置：{error}") });
             }
         }
         decision
@@ -187,6 +226,7 @@ struct Suggested {
 /// 回复之后判断出的情绪，作为全局事件 `judged` 发给界面
 #[derive(Clone, Serialize)]
 struct Judged {
+    excluded: bool,
     /// 哪条回复
     id: i64,
     /// calm / pleased / annoyed
@@ -255,7 +295,7 @@ async fn tool_image(app: State<'_, App>, path: String) -> Result<Response, Strin
 fn library_of(app: &App, role: &str) -> Result<Vec<library::Item>, String> {
     let db = app.db.lock().map_err(err)?;
     let thread = db.main_thread(role).map_err(err)?;
-    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.history(thread).map_err(err)?, &app.dir, role))
+    Ok(library::items(&db.tool_calls(thread).map_err(err)?, &db.uploads(thread).map_err(err)?, &app.dir, role))
 }
 
 /// 界面传来的角色目录名只能是字母、数字、- 和 _：它会拼进数据目录下的路径，`../` 就出去了
@@ -271,6 +311,16 @@ fn slug(role: &str) -> Result<&str, String> {
 #[tauri::command]
 fn library(app: State<App>, role: String) -> Result<Vec<library::Item>, String> {
     library_of(&app, slug(&role)?)
+}
+
+#[tauri::command]
+fn open_chat_link(target: String) -> Result<(), String> {
+    let url = tauri::Url::parse(&target).map_err(err)?;
+    if !matches!(url.scheme(), "https" | "http") || !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+        return Err("仅支持不含登录信息的 HTTP 或 HTTPS 链接".into());
+    }
+    spawn_and_reap("/usr/bin/open", vec!["--".into(), url.to_string()]);
+    Ok(())
 }
 
 /// 用系统默认的方式打开资料库里的一项。只认资料库里有的，界面传别的路径进来打不开
@@ -296,7 +346,9 @@ fn open_library_item(app: State<App>, role: String, target: String) -> Result<()
         let real = path.canonicalize().map_err(err)?;
         // 常见的文档、图片直接打开；别的只在访达里选中，由用户自己决定：.command、.terminal 点开就会执行，
         // 她存的 .html、.svg 会交给浏览器跑里面的脚本（内容可能是网页让她写的）
-        const OPEN: [&str; 20] = ["md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic"];
+        const OPEN: [&str; 20] = [
+            "md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "log", "tex", "rtf", "pdf", "png", "jpg", "jpeg", "gif", "webp", "heic",
+        ];
         let ext = real.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !OPEN.contains(&ext.as_str()) {
             args.push("-R".into());
@@ -391,7 +443,13 @@ async fn data_overview(app: State<'_, App>) -> Result<Overview, String> {
     let dir = app.dir.clone();
     let parts = tauri::async_runtime::spawn_blocking(move || {
         let named = [("对话", "yorishiro.db"), ("图片", "images"), ("角色", "roles"), ("记忆", "memory"), ("技能", "skills")];
-        let mut parts: Vec<_> = named.iter().map(|(name, sub)| { let (bytes, files) = usage(&dir.join(sub)); (*name, bytes, files) }).collect();
+        let mut parts: Vec<_> = named
+            .iter()
+            .map(|(name, sub)| {
+                let (bytes, files) = usage(&dir.join(sub));
+                (*name, bytes, files)
+            })
+            .collect();
         let (total, files) = usage(&dir);
         let (known, known_files) = parts.iter().fold((0, 0), |a, p| (a.0 + p.1, a.1 + p.2));
         parts.push(("其他", total.saturating_sub(known), files.saturating_sub(known_files)));
@@ -404,10 +462,10 @@ async fn data_overview(app: State<'_, App>) -> Result<Overview, String> {
     let mut roles = vec![];
     for r in role::list(d).map_err(err)? {
         let thread = db.main_thread(&r.slug).map_err(err)?;
-        let (history, digested) = (db.history(thread).map_err(err)?, db.digested(thread).map_err(err)?);
+        let (messages, summarized) = db.thread_counts(thread, 0, db.digested(thread).map_err(err)?).map_err(err)?;
         roles.push(RoleStat {
-            messages: history.len(),
-            summarized: history.iter().filter(|m| m.id <= digested).count(),
+            messages,
+            summarized,
             memories: memory::list(&memory::dir(d, &r.slug)).len(),
             mood: life::state(d, &r.slug).mood,
             slug: r.slug,
@@ -434,6 +492,18 @@ struct RoleData {
 }
 
 #[tauri::command]
+fn edit_memory(app: State<App>, role: String, previous: memory::Entry, content: Option<String>, delete: bool, expires: String) -> Result<(), String> {
+    let role = slug(&role)?;
+    if app.busy(role) {
+        return Err("角色正忙，请稍后再试".into());
+    }
+    if delete != content.is_none() {
+        return Err("请明确选择保存或删除".into());
+    }
+    memory::edit(&memory::dir(&app.dir, role), &previous, content.as_deref(), &expires)
+}
+
+#[tauri::command]
 fn role_data(app: State<App>, role: String) -> Result<RoleData, String> {
     let (d, r) = (&app.dir, slug(&role)?);
     let db = app.db.lock().map_err(err)?;
@@ -444,7 +514,7 @@ fn role_data(app: State<App>, role: String) -> Result<RoleData, String> {
     entries.reverse();
     Ok(RoleData {
         summary,
-        summarized: db.history(thread).map_err(err)?.iter().filter(|m| m.id <= digested).count(),
+        summarized: db.thread_counts(thread, 0, digested).map_err(err)?.1,
         chronicle: entries,
         state: life::state(d, r),
         day: life::latest_day(d, r),
@@ -467,6 +537,11 @@ fn chronicle_delete(app: State<App>, role: String, id: String) -> Result<(), Str
 #[tauri::command]
 async fn compact(app: State<'_, App>, role: String) -> Result<usize, String> {
     app.engine.compact(&role).await
+}
+
+#[tauri::command]
+fn maintenance(app: State<App>, role: String) -> Option<Maintenance> {
+    app.engine.maintenance(&role)
 }
 
 /// 下一次发给模型的上下文由哪几部分组成、各有多大
@@ -501,6 +576,16 @@ fn previews(app: State<App>) -> Result<Vec<Preview>, String> {
 
 /// 用户写的关于自己的档案（数据目录的 user.md），所有角色共用
 #[tauri::command]
+fn local_rules(app: State<App>) -> Result<String, String> {
+    profile::read_rules(&app.dir).map_err(err)
+}
+
+#[tauri::command]
+fn save_local_rules(app: State<App>, previous: String, text: String) -> Result<(), String> {
+    profile::save_rules(&app.dir, &previous, &text).map_err(err)
+}
+
+#[tauri::command]
 fn user_profile(app: State<App>) -> String {
     profile::load(&app.dir)
 }
@@ -511,10 +596,10 @@ fn save_user_profile(app: State<App>, text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn history(app: State<App>, role: String) -> Result<Vec<Message>, String> {
+fn history(app: State<App>, role: String, before: Option<i64>, query: Option<String>, limit: Option<u16>) -> Result<Vec<Message>, String> {
     let db = app.db.lock().map_err(err)?;
     let thread = db.main_thread(&role).map_err(err)?;
-    db.history(thread).map_err(err)
+    db.history_page(thread, before, query.as_deref().unwrap_or("").trim(), limit.unwrap_or(100).clamp(1, 101).into()).map_err(err)
 }
 
 /// 后台任务的状态，作为全局事件 `background` 发给界面
@@ -559,9 +644,71 @@ struct Spawner {
     model: Option<String>,
 }
 
+#[tauri::command]
+fn cancel_job(app: State<App>, id: u64) -> Result<(), String> {
+    if let Some(cancel) = app.job_cancels.lock().map_err(err)?.get(&id) {
+        cancel.cancel();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn recovering_images(app: State<App>) -> Result<Vec<Background>, String> {
+    Ok(app.recovering.lock().map_err(err)?.clone())
+}
+
+fn resume_image(handle: AppHandle, job: yorishiro_core::db::CloudJob) {
+    let app = handle.state::<App>();
+    let id = app.jobs.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancel = std::sync::Arc::new(agent::Cancel::default());
+    app.job_cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(id, cancel.clone());
+    let mut event = Background {
+        id,
+        role: job.role.clone(),
+        kind: "image",
+        title: "查询云端原任务".into(),
+        detail: "只查询已有任务，不会再次提交".into(),
+        state: "running",
+        message_id: None,
+        image: None,
+        error: None,
+    };
+    app.recovering.lock().unwrap_or_else(|e| e.into_inner()).push(event.clone());
+    let _ = handle.emit("background", event.clone());
+    tauri::async_runtime::spawn(async move {
+        let app = handle.state::<App>();
+        match app.resume_cloud_image(&job, &cancel).await {
+            Ok(out) => {
+                event.state = if out.error.is_some() { "failed" } else { "done" };
+                event.message_id = out.message_id;
+                event.image = out.image;
+                event.error = out.error;
+            }
+            Err(e) => {
+                app.log_error(&e);
+                event.state = "failed";
+                event.error = Some(e);
+            }
+        }
+        app.job_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        app.recovering.lock().unwrap_or_else(|e| e.into_inner()).retain(|item| item.id != id);
+        let _ = handle.emit("background", event);
+    });
+}
+
+async fn record_failure(app: &App, role: &str, job: &Job, reason: &str) -> Option<i64> {
+    app.log_error(&format!("后台任务失败（{role} / {}）：{reason}", job.kind()));
+    app.fail_job(role, job, reason).await.unwrap_or_else(|e| {
+        app.log_error(&format!("后台任务状态保存失败：{e}"));
+        None
+    })
+}
+
 impl Spawn for Spawner {
     fn spawn(&self, mut job: Job) {
         let (handle, role, model) = (self.handle.clone(), self.role.clone(), self.model.clone());
+        let waiting = matches!(job, Job::Image { confirm: Some(_), .. });
+        let tracked = handle.state::<App>().db.lock().map_err(err).and_then(|db| db.track_job(&role, &job, !waiting).map_err(err));
         tauri::async_runtime::spawn(async move {
             let id = handle.state::<App>().jobs.fetch_add(1, Ordering::SeqCst) + 1;
             let emit_bg = |job: &Job, state: &'static str, message_id: Option<i64>, image: Option<String>, error: Option<String>| {
@@ -570,29 +717,69 @@ impl Spawn for Spawner {
                     Background { id, role: role.clone(), kind: job.kind(), title: job.title(), detail: job.detail(), state, message_id, image, error },
                 );
             };
+            let app = handle.state::<App>();
+            if let Err(e) = tracked {
+                let mid = record_failure(&app, &role, &job, &e).await;
+                emit_bg(&job, "failed", mid, None, Some(e));
+                return;
+            }
+            let job_key = job.id().to_owned();
+            let finish = || {
+                if let Err(e) = app.db.lock().map_err(err).and_then(|db| db.finish_job(&job_key).map_err(err)) {
+                    app.log_error(&e);
+                }
+            };
             if let Job::Image { confirm: Some(card), .. } = &job {
-                let card = card.clone();
-                let (cid, rx) = handle.state::<App>().pending.register_for(Some(&role));
+                let card = card.as_ref().clone();
+                let (cid, rx) = app.pending.register_card(&role, card.clone());
+                let _close = CloseCard(&handle, cid, &app.pending);
                 emit_bg(&job, "waiting", job.anchor_message_id(), None, None);
-                let _ = handle.emit("confirm", ConfirmEvent { id: cid, role: role.clone(), card });
-                if rx.await.unwrap_or(Decision::Deny) == Decision::Deny {
+                if handle.emit("confirm", ConfirmEvent { id: cid, role: role.clone(), card }).is_err()
+                    || app.pending.wait(cid, rx, CONFIRM_TIMEOUT).await == Decision::Deny
+                {
                     let mid = handle.state::<App>().settle_declined(&role, &job).await.or_else(|| job.anchor_message_id());
+                    finish();
                     emit_bg(&job, "cancelled", mid, None, None);
                     return;
                 }
                 let edit = handle.state::<App>().pending.take_edit(cid);
                 let default_size = config::load(&handle.state::<App>().dir).map(|c| c.image.size).unwrap_or_default();
                 job.apply_edit(edit.as_ref(), &default_size);
+                let started = app.db.lock().map_err(err).and_then(|db| db.begin_job(&job).map_err(err));
+                match started {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        emit_bg(&job, "cancelled", None, None, None);
+                        return;
+                    }
+                    Err(e) => {
+                        let mid = record_failure(&app, &role, &job, &e).await;
+                        emit_bg(&job, "failed", mid, None, Some(e));
+                        return;
+                    }
+                }
             }
+            let cancel = std::sync::Arc::new(agent::Cancel::default());
+            app.job_cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(id, cancel.clone());
             emit_bg(&job, "running", job.anchor_message_id(), None, None);
-            match handle.state::<App>().run_job(&role, model.as_deref(), &job).await {
-                Ok(out) => {
+            let outcome = app.run_cancellable_job(&role, model.as_deref(), &job, &cancel).await;
+            app.job_cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            match outcome {
+                Ok(None) => {
+                    let mid = app.settle_declined(&role, &job).await.or_else(|| job.anchor_message_id());
+                    finish();
+                    emit_bg(&job, "cancelled", mid, None, None);
+                }
+                Ok(Some(out)) => {
+                    if !out.resume_on_restart {
+                        finish();
+                    }
                     let state = if out.error.is_none() { "done" } else { "failed" };
                     emit_bg(&job, state, out.message_id, out.image, out.error);
                 }
                 Err(e) => {
-                    handle.state::<App>().log_error(&format!("后台任务失败（{role} / {}）：{e}", job.kind()));
-                    emit_bg(&job, "failed", None, None, Some(e));
+                    let mid = record_failure(&app, &role, &job, &e).await;
+                    emit_bg(&job, "failed", mid, None, Some(e));
                 }
             }
         });
@@ -621,9 +808,10 @@ fn notify(title: &str, body: &str) {
 /// 内核的事件推给界面：她主动说的话、猜的下一句、情绪；系统通知直接发
 fn forward(handle: &AppHandle, event: Event) {
     let _ = match event {
+        Event::Maintenance(state) => handle.emit("maintenance", state),
         Event::Spoke { role, message } => handle.emit("spoke", Spoke { role, message }),
         Event::Suggested { role, after, text } => handle.emit("suggested", Suggested { role, after, text }),
-        Event::Judged { id, mood } => handle.emit("judged", Judged { id, mood }),
+        Event::Judged { id, mood, excluded } => handle.emit("judged", Judged { id, mood, excluded }),
         Event::Notify { title, body } => {
             notify(&title, &body);
             Ok(())
@@ -649,7 +837,7 @@ async fn test_mcp(server: mcp::Server) -> Result<Vec<String>, String> {
 
 /// 现在排着的定时任务，所有角色的
 #[tauri::command]
-fn schedules(app: State<App>) -> Vec<schedule::Entry> {
+fn schedules(app: State<App>) -> Result<Vec<schedule::Entry>, String> {
     schedule::list(&app.dir)
 }
 
@@ -686,11 +874,13 @@ async fn send(
     images: Vec<String>,
     // 选模型时选没选「思考」。只对标了可以开关思考的模型有效，别的模型忽略
     thinking: Option<bool>,
+    chat_only: Option<bool>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let ask = Ask { role: &role, handle: &handle, edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
-    let reply = app.reply(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| emit_agent_event(&on_event, event));
+    let reply = app
+        .reply(&key, &role, &text, model.as_deref(), &images, thinking, chat_only.unwrap_or(false), &ask, &spawner, |event| emit_agent_event(&on_event, event));
     // 一个字都没说就被停止：不发 Done
     let Some((message, after)) = reply.await? else { return Ok(()) };
     // 概括、猜下一句、判断情绪放到后台，不让用户等。先交出去再发 Done：Done 发不出去（窗口关了）也得做完，
@@ -699,6 +889,25 @@ async fn send(
     tauri::async_runtime::spawn(async move { after.run(&handle.state::<App>()).await });
     on_event.send(StreamEvent::Done { message }).map_err(err)?;
     Ok(())
+}
+
+#[tauri::command]
+async fn regenerate(
+    app: State<'_, App>,
+    key: String,
+    role: String,
+    id: i64,
+    model: Option<String>,
+    on_event: Channel<StreamEvent>,
+) -> Result<Option<String>, String> {
+    let result = app.regenerate(&key, slug(&role)?, id, model.as_deref(), |event| emit_agent_event(&on_event, event)).await?;
+    if let Some(message) = result {
+        if message.id == id {
+            return Ok(Some(message.content));
+        }
+        on_event.send(StreamEvent::Done { message }).map_err(err)?;
+    }
+    Ok(None)
 }
 
 /// `@旁白` 通道：直接指挥场外旁白（角色完全无感），不触发角色情绪/猜下一句/记忆消化
@@ -715,7 +924,7 @@ async fn send_narrator(
     thinking: Option<bool>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let ask = Ask { role: &role, handle: &handle, edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
     let reply = app.direct_narrator(&key, &role, &text, model.as_deref(), &images, thinking, &ask, &spawner, |event| emit_agent_event(&on_event, event));
     let Some(message) = reply.await? else { return Ok(()) };
@@ -734,7 +943,7 @@ async fn draw_message(
     model: Option<String>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let ask = Ask { role: &role, handle: &handle, edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: model.clone() };
     app.draw_message(&key, &role, message_id, model.as_deref(), &ask, &spawner, |event| emit_agent_event(&on_event, event)).await
 }
@@ -777,7 +986,7 @@ async fn retry_task(
     anchor_message_id: Option<i64>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    let ask = Ask { edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
+    let ask = Ask { role: &role, handle: &handle, edit: Mutex::new(None), pending: &app.pending, channel: &on_event, dir: &app.dir };
     let spawner = Spawner { handle: handle.clone(), role: role.clone(), model: main_model.clone() };
     let reply = app.retry_task(
         &key,
@@ -821,6 +1030,17 @@ async fn queue_image_task(
     source_step_index: Option<usize>,
     source_tool_index: Option<usize>,
 ) -> Result<(), String> {
+    if let (Some(mid), Some(idx)) = (source_message_id, source_tool_index) {
+        let db = app.db.lock().map_err(err)?;
+        if let Some(saved) = db.cloud_for_tool(&role, mid, idx).map_err(err)? {
+            if !db.restart_query(&saved).map_err(err)? {
+                return Err("任务已在查询或已结束".into());
+            }
+            drop(db);
+            resume_image(handle, saved);
+            return Ok(());
+        }
+    }
     let job = app.build_image_job(&role, &prompt, prompt_zh.as_deref().unwrap_or(""), size, resolution, with_me, use_attached, source_message_id)?;
     Spawner { handle, role, model }.spawn(job);
     if let (Some(mid), Some(idx)) = (source_message_id, source_step_index) {
@@ -856,7 +1076,7 @@ async fn image_stop(handle: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn generate_image(app: State<'_, App>, mut req: ImageRequest) -> Result<Vec<Image>, String> {
+async fn generate_image(app: State<'_, App>, mut req: ImageRequest, idle_role: Option<String>) -> Result<Vec<Image>, String> {
     // 校验前端传入的参考图路径：最多 4 张，且只能是应用数据目录下 images/ 或 roles/*/refs/ 内的常规图片文件（<=10 MB）
     if req.refs.len() > 4 {
         return Err("一次最多带 4 张参考图".into());
@@ -884,6 +1104,12 @@ async fn generate_image(app: State<'_, App>, mut req: ImageRequest) -> Result<Ve
     }
     req.refs = checked;
     let cfg = config::load(&app.dir).map_err(err)?;
+    if let Some(role) = idle_role {
+        if !req.refs.is_empty() || !image::takes_refs(cfg.image.active_model()) {
+            return Err("请选择支持参考图的模型，且不要同时指定其他参考图".into());
+        }
+        req.refs.push(role::idle_reference(&app.dir, slug(&role)?).map_err(err)?.display().to_string());
+    }
     image::generate(&app.images, &cfg.image, &req, "").await.map_err(err)
 }
 
@@ -891,11 +1117,26 @@ async fn generate_image(app: State<'_, App>, mut req: ImageRequest) -> Result<Ve
 pub fn run() {
     let dir = config::data_dir();
     std::fs::create_dir_all(&dir).expect("无法创建数据目录");
+    // 恢复只针对已退出的进程，禁止两个应用实例同时管理一个数据目录。
+    let instance = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("instance.lock")).expect("无法打开实例锁");
+    if let Err(error) = instance.try_lock() {
+        eprintln!("无法独占该数据目录，请检查是否已有运行中的 Yorishiro 实例。{error}");
+        return;
+    }
     skill::seed(&dir);
     let engine = Engine::new(dir).expect("无法打开数据库");
 
+    engine.db.lock().unwrap().recover_jobs().expect("无法恢复中断任务");
     tauri::Builder::default()
-        .manage(App { engine, windows: AtomicU64::new(0), pending: Pending::default(), jobs: AtomicU64::new(0) })
+        .manage(App {
+            engine,
+            _instance: instance,
+            windows: AtomicU64::new(0),
+            pending: Pending::default(),
+            jobs: AtomicU64::new(0),
+            recovering: Default::default(),
+            job_cancels: Default::default(),
+        })
         .invoke_handler(tauri::generate_handler![
             list_roles,
             list_skills,
@@ -906,12 +1147,15 @@ pub fn run() {
             save_role_files,
             get_config,
             user_profile,
+            local_rules,
+            save_local_rules,
             save_user_profile,
             save_config,
             test_connection,
             history,
             previews,
             context_usage,
+            maintenance,
             plan,
             clear_plan,
             schedules,
@@ -920,23 +1164,29 @@ pub fn run() {
             cancel_schedule,
             compact,
             send,
+            regenerate,
             send_narrator,
             draw_message,
             refine_image_prompt,
             cancel,
+            cancel_job,
+            recovering_images,
             new_window,
             reset_role,
             resolve_confirm,
+            pending_cards,
             set_avatar,
             set_in_context,
             tool_image,
             open_data_dir,
             data_overview,
             role_data,
+            edit_memory,
             chronicle_save,
             chronicle_delete,
             library,
             open_library_item,
+            open_chat_link,
             image_status,
             image_start,
             image_stop,
@@ -969,10 +1219,20 @@ pub fn run() {
             memory::migrate(home, &slugs);
             // 她存的文档原来也是共用的，现在每个角色一个目录：谁存过的归谁
             if let Ok(db) = app.state::<App>().db.lock() {
-                let saved = |slug: &String| db.main_thread(slug).and_then(|t| db.tool_calls(t)).map(|calls| library::saved_names(&calls)).unwrap_or_default();
-                library::migrate(home, &slugs.iter().map(|s| (s.clone(), saved(s))).collect::<Vec<_>>());
+                let owners = slugs
+                    .iter()
+                    .map(|s| db.main_thread(s).and_then(|t| db.tool_calls(t)).map(|calls| (s.clone(), library::saved_names(&calls))))
+                    .collect::<yorishiro_core::Result<Vec<_>>>();
+                match owners {
+                    Ok(owners) => library::migrate(home, &owners),
+                    Err(_) => app.state::<App>().log_error("文档归属查询失败，跳过迁移"),
+                }
                 // 图片也是：谁的记录里用到归谁
                 library::migrate_images(home, &db);
+            }
+            let recovered = app.state::<App>().db.lock().unwrap().cloud_jobs()?;
+            for job in recovered {
+                resume_image(app.handle().clone(), job);
             }
             // 启动时先把外面接进来的工具问一遍，第一句话就不用等
             let dir = app.state::<App>().dir.clone();
@@ -994,7 +1254,8 @@ pub fn run() {
                 loop {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                     // 某一次出了没料到的错（panic）也不能让提醒、主动开口从此停掉
-                    let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tick(now, &mut ticker))));
+                    let tick =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tick(now, &mut ticker))));
                     if tick.is_err() {
                         handle.state::<App>().log_error("后台循环出错（panic），二十秒后接着跑");
                     }
@@ -1007,7 +1268,8 @@ pub fn run() {
                 let mut tidy = Tidy::default();
                 loop {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tidy(now, &mut tidy))));
+                    let run =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tauri::async_runtime::block_on(handle.state::<App>().tidy(now, &mut tidy))));
                     if run.is_err() {
                         handle.state::<App>().log_error("后台整理出错（panic），二十秒后接着跑");
                     }

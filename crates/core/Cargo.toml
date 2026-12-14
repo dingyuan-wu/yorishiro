@@ -5,6 +5,7 @@ edition = "2021"
 description = "Yorishiro 的内核：角色、存储、上下文拼装、模型调用。不依赖任何界面框架。"
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -13,6 +14,7 @@ futures-util = "0.3"
 # preserve_order：配置里的键按文件里的先后保留，写回去时不会被排成字母序
 toml = { version = "0.8", features = ["preserve_order"] }
 serde-saphyr = "2.2"
+granit-parser = { version = "2.2", features = ["comments"] }
 thiserror = "2"
 dirs = "6"
 tokio = { version = "1", features = ["time", "sync", "process", "io-util", "net"] }

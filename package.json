@@ -1,6 +1,7 @@
 {
   "name": "yorishiro",
   "private": true,
+  "packageManager": "pnpm@10.34.9",
   "version": "0.1.0",
   "type": "module",
   "scripts": {
@@ -8,6 +9,7 @@
     "build": "tauri build",
     "build:frontend": "tsc && vite build",
     "tauri": "tauri",
+    "test:desktop": "pnpm build:frontend && python3 tests/desktop.py",
     "test:rust": "cargo test --workspace"
   },
   "dependencies": {

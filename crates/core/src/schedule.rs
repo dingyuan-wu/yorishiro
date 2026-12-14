@@ -23,18 +23,24 @@ pub struct Entry {
     pub repeat: String,
     /// 到时候要提醒或要做的事
     pub text: String,
+    #[serde(default)]
+    pub claim: Option<String>,
 }
 
 fn file(home: &Path) -> PathBuf {
     home.join("schedule.json")
 }
 
-fn load(home: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(file(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+fn load(home: &Path) -> Result<Vec<Entry>, String> {
+    match std::fs::read_to_string(file(home)) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("定时任务文件损坏，已保留原文件：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn save(home: &Path, entries: &[Entry]) -> Result<(), String> {
-    std::fs::write(file(home), serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    crate::config::atomic_write(&file(home), &serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 fn period(repeat: &str) -> Option<i64> {
@@ -97,25 +103,35 @@ fn spoken(ts: i64) -> String {
     format!("{} ({}:{m:02} {})", format_local(ts), if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
 }
 
-pub fn list(home: &Path) -> Vec<Entry> {
-    let mut all = load(home);
+pub fn list(home: &Path) -> Result<Vec<Entry>, String> {
+    let mut all = load(home)?;
     all.sort_by_key(|e| e.at);
-    all
+    Ok(all)
 }
 
 /// 给模型看的清单。`role` 为空就列全部。
 pub fn describe(home: &Path, role: &str) -> String {
-    let lines: Vec<String> = list(home)
+    let entries = match list(home) {
+        Ok(entries) => entries,
+        Err(e) => return e,
+    };
+    let lines: Vec<String> = entries
         .iter()
+        .filter(|e| e.claim.is_none())
         .filter(|e| role.is_empty() || e.role == role)
         .map(|e| format!("#{} {}{} — {}", e.id, format_local(e.at), if e.repeat.is_empty() { String::new() } else { format!(" ({})", e.repeat) }, e.text))
         .collect();
-    if lines.is_empty() { "Nothing is scheduled.".into() } else { lines.join("\n") }
+    if lines.is_empty() {
+        "Nothing is scheduled.".into()
+    } else {
+        lines.join("\n")
+    }
 }
 
 /// 加一条。`when` 是本地时间 `YYYY-MM-DD HH:MM`，`now` 是现在（unix 秒）。报错是给模型看的。
 pub fn add(home: &Path, role: &str, when: &str, repeat: &str, text: &str, now: i64) -> Result<String, String> {
-    let at = parse_local(when).ok_or_else(|| format!("`{when}` is not a valid time. Use local time in the form YYYY-MM-DD HH:MM, for example 2026-12-05 09:30."))?;
+    let at =
+        parse_local(when).ok_or_else(|| format!("`{when}` is not a valid time. Use local time in the form YYYY-MM-DD HH:MM, for example 2026-12-05 09:30."))?;
     let repeat = repeat.trim().to_lowercase();
     if !repeat.is_empty() && period(&repeat).is_none() {
         return Err(format!("`{repeat}` is not a valid repeat. Leave it out for once, or use hourly, daily or weekly."));
@@ -127,12 +143,12 @@ pub fn add(home: &Path, role: &str, when: &str, repeat: &str, text: &str, now: i
         return Err(format!("{} is already in the past. The current time is {}.", format_local(at), format_local(now)));
     }
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
-    let mut all = load(home);
+    let mut all = load(home)?;
     if all.len() >= MAX_ENTRIES {
         return Err("too many scheduled items. Cancel some first.".into());
     }
     let id = all.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-    all.push(Entry { id, role: role.into(), at, repeat: repeat.clone(), text: text.trim().into() });
+    all.push(Entry { claim: None, id, role: role.into(), at, repeat: repeat.clone(), text: text.trim().into() });
     save(home, &all)?;
     Ok(format!("Scheduled as #{id} for {}{}.", spoken(at), if repeat.is_empty() { String::new() } else { format!(", repeating {repeat}") }))
 }
@@ -140,7 +156,7 @@ pub fn add(home: &Path, role: &str, when: &str, repeat: &str, text: &str, now: i
 /// 取消一条定时任务。`role` 给了就只能取消该角色自己的，避免角色间越权取消或报错泄露别的角色的提醒
 pub fn cancel(home: &Path, role: Option<&str>, id: u64) -> Result<String, String> {
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
-    let mut all = load(home);
+    let mut all = load(home)?;
     let before = all.len();
     all.retain(|e| !(e.id == id && role.is_none_or(|r| r.is_empty() || e.role == r)));
     if all.len() == before {
@@ -158,33 +174,83 @@ pub fn cancel(home: &Path, role: Option<&str>, id: u64) -> Result<String, String
     Ok(format!("Cancelled #{id}."))
 }
 
-/// 取出现在到点的。只触发一次的从清单里拿掉；重复的把时间推到下一次（应用关了很久也只补一次）。
-pub fn take_due(home: &Path, now: i64) -> Vec<Entry> {
-    let Ok(_guard) = LOCK.lock() else { return vec![] };
-    let mut all = load(home);
-    let due: Vec<Entry> = all.iter().filter(|e| e.at <= now).cloned().collect();
-    if due.is_empty() {
-        return due;
+/// 先持久化本次领取。进程中断后保留领取标记，避免自动重复执行。
+pub fn claim_due(home: &Path, now: i64) -> Result<Option<Entry>, String> {
+    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let mut all = load(home)?;
+    let Some(item) = all.iter_mut().find(|e| e.at <= now && e.claim.is_none()) else { return Ok(None) };
+    item.claim = Some(uuid::Uuid::new_v4().to_string());
+    let claimed = item.clone();
+    save(home, &all)?;
+    Ok(Some(claimed))
+}
+
+pub fn complete(home: &Path, entry: &Entry, now: i64) -> Result<(), String> {
+    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let mut all = load(home)?;
+    let Some(i) = all.iter().position(|e| e == entry && e.claim.is_some()) else { return Ok(()) };
+    if let Some(step) = period(&entry.repeat) {
+        all[i].at += ((now - entry.at).max(0) / step + 1) * step;
+        all[i].claim = None;
+    } else {
+        all.remove(i);
     }
-    all.retain_mut(|e| {
-        if e.at > now {
-            return true;
-        }
-        match period(&e.repeat) {
-            Some(step) => {
-                e.at += ((now - e.at) / step + 1) * step;
-                true
-            }
-            None => false,
-        }
-    });
-    let _ = save(home, &all);
-    due
+    save(home, &all)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_claim_write_does_not_release_work() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = parse_local("2026-12-04 10:00").unwrap();
+        add(&dir, "r", "2026-12-04 11:00", "", "test", now).unwrap();
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o500);
+        std::fs::set_permissions(&dir, perms.clone()).unwrap();
+        let result = claim_due(&dir, now + 3600);
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        if std::process::Command::new("id").arg("-u").output().unwrap().stdout != b"0\n" {
+            assert!(result.is_err());
+            assert!(list(&dir).unwrap()[0].claim.is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_claim_does_not_hide_later_jobs_or_overwrite_corruption() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = parse_local("2026-12-04 10:00").unwrap();
+        for text in ["first", "second"] {
+            add(&dir, "r", "2026-12-04 11:00", "", text, now).unwrap();
+        }
+        let first = claim_due(&dir, now + 3600).unwrap().unwrap();
+        let second = claim_due(&dir, now + 3600).unwrap().unwrap();
+        assert_ne!(first.id, second.id);
+        complete(&dir, &second, now + 3600).unwrap();
+        assert!(claim_due(&dir, now + 3600).unwrap().is_none());
+        assert_eq!(list(&dir).unwrap(), [first]);
+        std::fs::write(file(&dir), "broken").unwrap();
+        assert!(claim_due(&dir, now).is_err());
+        assert!(add(&dir, "r", "2026-12-04 11:00", "", "new", now).is_err());
+        assert_eq!(std::fs::read_to_string(file(&dir)).unwrap(), "broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn take_due(home: &Path, now: i64) -> Vec<Entry> {
+        let mut due = vec![];
+        while let Some(entry) = claim_due(home, now).unwrap() {
+            complete(home, &entry, now).unwrap();
+            due.push(entry);
+        }
+        due
+    }
 
     #[test]
     fn schedules_fire_once_or_repeat() {
@@ -194,14 +260,21 @@ mod tests {
         let now = parse_local("2026-12-04 10:00").unwrap();
         assert_eq!(format_local(now), "2026-12-04 10:00 Fri");
         assert_eq!(parse_local("2026-12-04T10:30"), Some(now + 1800));
-        assert!(parse_local("明天早上").is_none() && parse_local("2026-13-01 10:00").is_none() && parse_local("2026-12-04 25:00").is_none() && parse_local("2026-02-31 09:00").is_none());
+        assert!(
+            parse_local("明天早上").is_none()
+                && parse_local("2026-13-01 10:00").is_none()
+                && parse_local("2026-12-04 25:00").is_none()
+                && parse_local("2026-02-31 09:00").is_none()
+        );
         assert_eq!(describe(&home, ""), "Nothing is scheduled.");
 
         assert!(add(&home, "2b", "2026-12-04 09:00", "", "过期的", now).unwrap_err().contains("already in the past"));
         assert!(add(&home, "2b", "下午三点", "", "x", now).unwrap_err().contains("not a valid time"));
         assert!(add(&home, "2b", "2026-12-04 11:00", "monthly", "x", now).unwrap_err().contains("not a valid repeat"));
         assert!(add(&home, "2b", "2026-12-04 11:00", "", "提醒开会", now).unwrap().contains("#1 for 2026-12-04 11:00 Fri (11:00 AM)"));
-        assert!(spoken(parse_local("2026-12-04 17:28").unwrap()).ends_with("(5:28 PM)") && spoken(parse_local("2026-12-04 00:05").unwrap()).ends_with("(12:05 AM)"));
+        assert!(
+            spoken(parse_local("2026-12-04 17:28").unwrap()).ends_with("(5:28 PM)") && spoken(parse_local("2026-12-04 00:05").unwrap()).ends_with("(12:05 AM)")
+        );
         assert!(add(&home, "2b", "2026-12-04 08:00", "Daily", "喝水", now).unwrap().contains("repeating daily"), "重复的可以从过去的时间起算");
         add(&home, "rem", "2026-12-05 09:00", "", "别的角色的", now).unwrap();
         assert_eq!(describe(&home, "2b"), "#2 2026-12-04 08:00 Fri (daily) — 喝水\n#1 2026-12-04 11:00 Fri — 提醒开会");
@@ -221,7 +294,7 @@ mod tests {
         assert!(err.contains("no scheduled item #2") && !err.contains("喝水"), "{err}");
         assert!(cancel(&home, None, 9).unwrap_err().contains("no scheduled item #9"));
         assert_eq!(cancel(&home, Some("2b"), 2).unwrap(), "Cancelled #2.");
-        assert!(list(&home).is_empty());
+        assert!(list(&home).unwrap().is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

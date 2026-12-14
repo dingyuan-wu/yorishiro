@@ -65,7 +65,9 @@ pub(crate) fn outcome(v: &Value) -> Option<std::result::Result<String, String>> 
     let data = &v["data"];
     match data["status"].as_str().unwrap_or_default() {
         "completed" => Some(data["result"]["images"][0]["url"][0].as_str().map(String::from).ok_or_else(|| "任务完成了，但没有返回图片".to_string())),
-        "failed" | "cancelled" => Some(Err(data["error"]["message"].as_str().or(v["error"]["message"].as_str()).unwrap_or("任务失败，没有说明原因").to_string())),
+        "failed" | "cancelled" => {
+            Some(Err(data["error"]["message"].as_str().or(v["error"]["message"].as_str()).unwrap_or("任务失败，没有说明原因").to_string()))
+        }
         _ => None,
     }
 }
@@ -93,25 +95,46 @@ fn ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) -> Result<Image> {
+pub(crate) async fn submit(cfg: &ImageConfig, req: &ImageRequest) -> Result<String> {
     if cfg.api_key.trim().is_empty() {
         return Err(Error::Msg("还没有填 APIMart 的 API Key（设置 → 生图服务）".into()));
     }
     let base = cfg.api_url.trim_end_matches('/');
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
     let refs = req.refs.iter().take(4).filter_map(|p| data_uri(p)).collect();
 
-    let resp = client.post(format!("{base}/images/generations")).bearer_auth(cfg.api_key.trim()).timeout(Duration::from_secs(120)).json(&body(&cfg.model, req, &cfg.resolution, refs)).send().await?;
+    let resp = client
+        .post(format!("{base}/images/generations"))
+        .bearer_auth(cfg.api_key.trim())
+        .timeout(Duration::from_secs(120))
+        .json(&body(&cfg.model, req, &cfg.resolution, refs))
+        .send()
+        .await?;
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {
         return Err(http_error(status, &v));
     }
     let task = v["data"][0]["task_id"].as_str().ok_or_else(|| Error::Msg(format!("APIMart 没有返回任务号：{v}")))?.to_string();
-    if task.is_empty() || !task.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    validate_task(&task)?;
+    Ok(task)
+}
+
+fn validate_task(task: &str) -> Result<()> {
+    if task.is_empty() || task.len() > 256 || !task.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err(Error::Msg(format!("APIMart 返回了异常的任务号：{task}")));
     }
 
+    Ok(())
+}
+
+pub(crate) async fn collect(images_dir: &Path, cfg: &ImageConfig, task: &str) -> Result<Image> {
+    validate_task(task)?;
+    if cfg.api_key.trim().is_empty() {
+        return Err(Error::Msg("缺少生图服务密钥".into()));
+    }
+    let base = cfg.api_url.trim_end_matches('/');
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
     let deadline = Instant::now() + WAIT;
     let mut consecutive_errs = 0u32;
     let url = loop {
@@ -132,7 +155,7 @@ pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) 
                     consecutive_errs = 0;
                     match outcome(&v) {
                         Some(Ok(url)) => break url,
-                        Some(Err(e)) => return Err(Error::Msg(format!("APIMart 生图失败：{e}"))),
+                        Some(Err(e)) => return Err(Error::ImageRejected(e)),
                         None => {}
                     }
                 }
@@ -153,9 +176,12 @@ pub async fn generate(images_dir: &Path, cfg: &ImageConfig, req: &ImageRequest) 
     let (bytes, _) = crate::tool::fetch_bytes_public(&url, MAX_DOWNLOAD_BYTES, Duration::from_secs(120), false).await.map_err(Error::Msg)?;
     let kind = ext(&bytes).ok_or_else(|| Error::Msg("APIMart 返回的文件不是有效的 PNG/JPEG/WebP 图片".into()))?;
     std::fs::create_dir_all(images_dir)?;
-    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = images_dir.join(format!("{millis}-{}.{kind}", cfg.model));
-    std::fs::write(&path, &bytes)?;
+    let path = images_dir.join(format!("{}-{}.{kind}", uuid::Uuid::new_v4(), cfg.model));
+    let temp = path.with_extension("partial");
+    if let Err(error) = std::fs::write(&temp, &bytes).and_then(|_| std::fs::rename(&temp, &path)) {
+        let _ = std::fs::remove_file(temp);
+        return Err(error.into());
+    }
     use base64::Engine;
     Ok(Image { path: path.display().to_string(), seed: 0, b64: base64::engine::general_purpose::STANDARD.encode(&bytes) })
 }

@@ -554,6 +554,14 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 
 /* ---- 放大看图 */
 .zoom { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 28px; background: rgba(13,13,13,.82); cursor: zoom-out; animation: fade .2s both; }
+.chat-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; text-align: left; font: inherit; }
+.alternate-reply { max-height: 32vh; overflow: auto; padding: 12px 24px; background: var(--white); font-size: 13px; }
+.alternate-reply button { margin-left: 12px; }
+.history-search { display: flex; align-items: center; gap: 12px; padding: 8px 24px; font-size: 13px; }
+.history-search input { flex: 1; min-width: 0; padding: 6px; }
+.zoom button { position: absolute; bottom: 16px; padding: 10px 18px; background: white; color: #222; border-radius: 20px; }
+.msg.me .unlike { margin-left: 8px; color: inherit; }
+pre .unlike { float: right; color: inherit; }
 .zoom img { max-width: 100%; max-height: calc(100vh - 56px); border-radius: 14px; box-shadow: 0 30px 80px -20px #000; }
 
 /* ---- 侧栏顶部的两个标签，和资料库这一页 */
@@ -616,6 +624,7 @@ button.msg-img:focus-visible { outline: 2px solid var(--red); outline-offset: 3p
 .data-list b { flex: none; font: 500 12px var(--mono); }
 .data-list span { min-width: 0; font-size: 12px; color: var(--mute); }
 .data-list details[open] summary span { white-space: normal; }
+.data-list textarea { display: block; width: calc(100% - 24px); margin: 10px 12px; padding: 10px; resize: vertical; font: inherit; }
 .data-list pre { margin: 0 12px 10px; padding: 10px 12px; border-radius: 10px; background: rgba(13,13,13,.05); font-family: inherit; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .data-empty { margin: 0 0 14px; font-size: 12px; color: var(--mute); }
 
@@ -742,7 +751,7 @@ img.dp-av { object-fit: cover; object-position: 50% 15%; }
 
 /* 窗口窄的时候顶栏放不下：侧栏按钮只留图标，再窄就不显示“主线对话” */
 @media (max-width: 1100px) { .toggle { padding: 0 13px; } .toggle span { display: none; } }
-@media (max-width: 900px) { .bar .sub { display: none; } }
+@media (max-width: 900px) { .bar .sub { flex-shrink: 0; letter-spacing: 0; } .bar .sub i { display: none; } }
 
 /* ---- 模型选择和思考开关：一个胶囊里的两段 */
 .model-group { display: inline-flex; align-items: center; border-radius: 99px; background: rgba(13,13,13,.08); }
@@ -783,6 +792,12 @@ img.dp-av { object-fit: cover; object-position: 50% 15%; }
 .jobs li { min-width: 0; }
 .jobs summary { display: flex; align-items: center; gap: 9px; min-width: 0; cursor: pointer; list-style: none; }
 .jobs summary::-webkit-details-marker { display: none; }
+.job-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 10px 0 10px 17px; }
+.job-actions small { font-size: 12px; line-height: 1.5; color: #d4d4ce; }
+.job-cancel { appearance: none; display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 13px; border: 1px solid #ff918b; border-radius: 9px; background: #481d1c; color: #ffe1df; font-size: 13px; font-weight: 600; }
+.job-cancel:hover { background: #762926; color: #fff; }
+.job-cancel:active { background: #992f2a; }
+.job-cancel:focus-visible { outline: 2px solid var(--lit); outline-offset: 3px; }
 .jobs pre { margin: 6px 0 2px 17px; max-height: 40vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.6 var(--mono); opacity: .85; user-select: text; }
 .jobs i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--red); animation: pulse .9s infinite; }
 .jobs b { flex: none; font-weight: 500; }
@@ -823,3 +838,18 @@ textarea.lines:focus { box-shadow: inset 0 0 0 1.5px var(--ink), 0 0 0 4px color
   .bar .new { display: grid; }
 }
 #settings .win:focus { outline: none; }
+
+.maintenance { flex: none; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px 10px; margin: 0 14px 8px; padding: 9px 14px; border-radius: 14px; background: var(--ink); color: var(--lit); font-size: 12px; }
+.maintenance div { display: flex; flex-wrap: wrap; gap: 3px 12px; align-items: baseline; }
+.maintenance span, .maintenance time { opacity: .85; }
+.maintenance time { font-variant-numeric: tabular-nums; }
+.maintenance progress { grid-column: 1 / -1; width: 100%; height: 4px; accent-color: var(--red); }
+.maintenance[data-stage="failed"] { box-shadow: inset 3px 0 var(--red); }
+
+.draft-mode, .draft-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
+.draft-mode { margin: 0 24px 8px; cursor: pointer; }
+.draft-mode input { accent-color: var(--ink); }
+.draft-mode small { color: var(--mute); font-size: 12px; }
+.draft-actions { margin: 8px 0; }
+.draft-actions button { border: 0; border-radius: 16px; padding: 7px 13px; background: var(--ink); color: var(--lit); font-size: 13px; }
+.draft-actions button:disabled { opacity: .45; cursor: default; }

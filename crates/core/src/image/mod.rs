@@ -12,10 +12,29 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-mod apimart;
+pub(crate) mod apimart;
 
-/// 开发期 mflux-server 就在仓库里。ponytail: 编译期路径，打包分发时改成 config 里显式配置
-const SERVER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../mflux-server");
+fn server_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("YORISHIRO_MFLUX_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return dir;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos) = exe.parent().filter(|p| p.ends_with("Contents/MacOS")) {
+            let bundled = macos.join("../Resources/mflux-server");
+            if bundled.join("server.py").is_file() {
+                return bundled.canonicalize().unwrap_or(bundled);
+            }
+        }
+        #[cfg(debug_assertions)]
+        for parent in exe.ancestors().take(6).filter(|p| p.ends_with("target")) {
+            let repo = parent.join("../mflux-server");
+            if repo.join("server.py").is_file() {
+                return repo;
+            }
+        }
+    }
+    crate::config::data_dir().join("mflux-server")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,9 +85,28 @@ pub fn known_size(size: &str) -> bool {
 pub const LOCAL: &str = "local";
 
 impl ImageConfig {
+    pub fn local_only(&self) -> bool {
+        !is_api(&self.model) && crate::agent::is_local_url(&self.url)
+    }
+
+    pub fn destination(&self) -> (String, String) {
+        let url = if is_api(&self.model) { &self.api_url } else { &self.url };
+        (self.active_model().into(), url.clone())
+    }
+
+    pub fn destination_line(&self) -> (String, String) {
+        let (model, url) = self.destination();
+        let origin = reqwest::Url::parse(&url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        ("生图服务".into(), format!("{model} · {origin}"))
+    }
+
     /// 实际画图用的模型名：走本机时是 `local_model`，否则就是云端模型名
     pub fn active_model(&self) -> &str {
-        if is_api(&self.model) { &self.model } else { &self.local_model }
+        if is_api(&self.model) {
+            &self.model
+        } else {
+            &self.local_model
+        }
     }
 }
 
@@ -102,7 +140,7 @@ pub fn prompt_words(model: &str) -> PromptWords {
 
 impl Default for ImageConfig {
     fn default() -> Self {
-        let dir = Path::new(SERVER_DIR);
+        let dir = server_dir();
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         Self {
             url: "http://127.0.0.1:8188".into(),
@@ -129,16 +167,11 @@ impl Default for ImageConfig {
 /// 从 Finder 打开的应用 PATH 里没有 Homebrew，按常见位置找 uv。
 fn find_uv() -> String {
     let home = dirs::home_dir().unwrap_or_default();
-    [
-        PathBuf::from("/opt/homebrew/bin/uv"),
-        PathBuf::from("/usr/local/bin/uv"),
-        home.join(".local/bin/uv"),
-        home.join(".cargo/bin/uv"),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
-    .map(|p| p.display().to_string())
-    .unwrap_or_else(|| "uv".into())
+    [PathBuf::from("/opt/homebrew/bin/uv"), PathBuf::from("/usr/local/bin/uv"), home.join(".local/bin/uv"), home.join(".cargo/bin/uv")]
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "uv".into())
 }
 
 /// 这个模型能不能用参考图。和 mflux-server 的 MODELS 对应
@@ -222,10 +255,7 @@ impl ImageServer {
     /// `dir` 是数据目录。会尝试认回上次拉起、仍在运行的服务。
     pub fn new(dir: &Path) -> Self {
         let pid_file = dir.join("mflux-server.pid");
-        let adopted = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|&pid| alive(pid) && is_server_process(pid));
+        let adopted = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&pid| alive(pid) && is_server_process(pid));
         if adopted.is_none() {
             let _ = std::fs::remove_file(&pid_file);
         }
@@ -273,16 +303,18 @@ impl ImageServer {
         if self.managed_pid().is_some() || health(cfg).await.is_some() {
             return Ok(());
         }
-        let (program, args) = cfg
-            .command
-            .split_first()
-            .ok_or_else(|| Error::Msg("config.yaml 里 image 的 command 为空，应用不负责拉起服务".into()))?;
+        let (program, args) = cfg.command.split_first().ok_or_else(|| Error::Msg("config.yaml 里 image 的 command 为空，应用不负责拉起服务".into()))?;
 
         std::fs::create_dir_all(self.log_file.parent().unwrap())?;
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&self.log_file)?;
         let mut child = {
             use std::os::unix::process::CommandExt;
-            Command::new(program)
+            let mut command = Command::new(program);
+            if args.iter().any(|arg| arg.ends_with("/Contents/Resources/mflux-server/server.py")) {
+                command.env("UV_PROJECT_ENVIRONMENT", crate::config::data_dir().join("mflux-venv"));
+                command.env("UV_FROZEN", "1");
+            }
+            command
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
@@ -308,12 +340,8 @@ impl ImageServer {
         loop {
             match self.status(cfg).await {
                 Status::Running { .. } => return Ok(()),
-                Status::Stopped { error } => {
-                    return Err(Error::Msg(error.unwrap_or_else(|| "生图服务没有在运行".into())))
-                }
-                Status::Starting if Instant::now() > deadline => {
-                    return Err(Error::Msg(format!("生图服务启动超时，日志：{}", self.log_file.display())))
-                }
+                Status::Stopped { error } => return Err(Error::Msg(error.unwrap_or_else(|| "生图服务没有在运行".into()))),
+                Status::Starting if Instant::now() > deadline => return Err(Error::Msg(format!("生图服务启动超时，日志：{}", self.log_file.display()))),
                 Status::Starting => tokio::time::sleep(Duration::from_millis(500)).await,
             }
         }
@@ -384,7 +412,8 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     }
     let dir = server.images_dir.join(role);
     if is_api(&cfg.model) {
-        return apimart::generate(&dir, cfg, req).await.map(|img| vec![img]);
+        let task = apimart::submit(cfg, req).await?;
+        return apimart::collect(&dir, cfg, &task).await.map(|img| vec![img]);
     }
     if health(cfg).await.is_none() {
         if !cfg.autostart {
@@ -395,12 +424,8 @@ pub async fn generate(server: &ImageServer, cfg: &ImageConfig, req: &ImageReques
     }
 
     let _busy = LOCAL_BUSY.lock().await;
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(600)).build()?;
-    let resp = client
-        .post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/')))
-        .json(&request_body(cfg.active_model(), req))
-        .send()
-        .await?;
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(600)).build()?;
+    let resp = client.post(format!("{}/v1/images/generations", cfg.url.trim_end_matches('/'))).json(&request_body(cfg.active_model(), req)).send().await?;
     let status = resp.status();
     let v: serde_json::Value = resp.json().await.unwrap_or_default();
     if !status.is_success() {

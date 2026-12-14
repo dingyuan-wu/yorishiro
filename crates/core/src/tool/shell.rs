@@ -50,17 +50,13 @@ pub(super) fn sandbox_profile(cfg: &Config, trusted: bool) -> String {
     )
 }
 
-/// 沙箱里出错时附在结果后面的说明：让模型知道是沙箱拦的，需要的话换成要确认的跑法
-const SANDBOX_NOTE: &str = "\n[This ran in the trusted-folder sandbox: no network, no opening apps or URLs, and it can write only inside the trusted folders and temp/cache folders. \
-If it failed because of that (\"Operation not permitted\", a network or DNS error), call run_shell again with outside_sandbox set to true; the user will be asked first.]";
-
 /// 在沙箱里跑。`trusted` 见 `sandbox_profile`：完全放手目录里的命令为真，不用问的只读命令为假。
 /// 只读命令也进沙箱：参数和路径的检查只是第一道，万一漏了（git 的 `--output`、仓库配置里的 filter），也写不了、发不出去。
 /// 传 `-f` 跳过 `/etc/zshenv` 与 `~/.zshenv`，免得用户环境改变静态检查看到的语义
 pub(super) async fn run_shell_sandboxed(cfg: &Config, command: &str, trusted: bool) -> Result<String, String> {
     let profile = sandbox_profile(cfg, trusted);
     let out = run(tokio::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &profile, "/bin/zsh", "-f", "-c", command])).await?;
-    Ok(if !trusted || out.starts_with("exit code: 0") { out } else { format!("{out}{SANDBOX_NOTE}") })
+    Ok(if !trusted || out.starts_with("exit code: 0") { out } else { format!("{out}\n{}", prompt!("tools", "Sandbox restrictions")) })
 }
 
 pub(super) async fn run_shell(command: &str) -> Result<String, String> {
@@ -112,7 +108,13 @@ async fn run(cmd: &mut tokio::process::Command) -> Result<String, String> {
         // 只读的 git 不执行仓库自带配置里的程序（core.fsmonitor、diff.external），免得解压来的仓库借 git status 跑东西。
         // 这和命令行上的 -c 同级，比仓库里的配置优先
         // textconv 这类按驱动名配的关不掉，由 `runs_programs` 在判断只读时看仓库配置，有就去问
-        .envs([("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.fsmonitor"), ("GIT_CONFIG_VALUE_0", "false"), ("GIT_CONFIG_KEY_1", "diff.external"), ("GIT_CONFIG_VALUE_1", "")])
+        .envs([
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            ("GIT_CONFIG_KEY_1", "diff.external"),
+            ("GIT_CONFIG_VALUE_1", ""),
+        ])
         // 自成进程组，超时或取消时整组一起停
         .process_group(0)
         .kill_on_drop(true)
@@ -136,7 +138,10 @@ async fn run(cmd: &mut tokio::process::Command) -> Result<String, String> {
 
 pub(super) enum Tok {
     /// 去掉引号之后的词；`glob` 是说里面有没加引号的通配符
-    Word { text: String, glob: bool },
+    Word {
+        text: String,
+        glob: bool,
+    },
     Op(&'static str),
 }
 
@@ -233,37 +238,161 @@ fn known_flags(cmd: &str) -> Option<(&'static str, &'static str, &'static [&'sta
         "head" => ("", "nc", &[]),
         "tail" => ("r", "nc", &[]),
         "wc" => ("lwcm", "", &[]),
-        "grep" => ("iInrlLcvwxEFoshHqz", "ABCme", &[
-            "--include", "--exclude", "--exclude-dir", "--color", "--colour", "--line-number", "--ignore-case", "--count", "--files-with-matches",
-            "--recursive", "--max-count", "--context", "--after-context", "--before-context", "--fixed-strings", "--extended-regexp", "--word-regexp",
-            "--invert-match", "--only-matching", "--no-filename", "--with-filename", "--regexp",
-        ]),
-        "rg" => ("inlcvwFsSoHN", "gtTABCme", &[
-            "--glob", "--type", "--type-not", "--ignore-case", "--smart-case", "--line-number", "--count", "--files", "--files-with-matches", "--fixed-strings",
-            "--word-regexp", "--invert-match", "--max-count", "--context", "--after-context", "--before-context", "--only-matching", "--no-heading", "--heading",
-            "--color", "--json", "--regexp", "--max-depth",
-        ]),
+        "grep" => (
+            "iInrlLcvwxEFoshHqz",
+            "ABCme",
+            &[
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+                "--color",
+                "--colour",
+                "--line-number",
+                "--ignore-case",
+                "--count",
+                "--files-with-matches",
+                "--recursive",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+                "--fixed-strings",
+                "--extended-regexp",
+                "--word-regexp",
+                "--invert-match",
+                "--only-matching",
+                "--no-filename",
+                "--with-filename",
+                "--regexp",
+            ],
+        ),
+        "rg" => (
+            "inlcvwFsSoHN",
+            "gtTABCme",
+            &[
+                "--glob",
+                "--type",
+                "--type-not",
+                "--ignore-case",
+                "--smart-case",
+                "--line-number",
+                "--count",
+                "--files",
+                "--files-with-matches",
+                "--fixed-strings",
+                "--word-regexp",
+                "--invert-match",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+                "--only-matching",
+                "--no-heading",
+                "--heading",
+                "--color",
+                "--json",
+                "--regexp",
+                "--max-depth",
+            ],
+        ),
         "stat" => ("xsnq", "ft", &[]),
         "du" => ("shkcax", "d", &[]),
-        "diff" => ("uqrNwbiyBEcta", "U", &["--brief", "--recursive", "--unified", "--ignore-all-space", "--ignore-case", "--new-file", "--side-by-side", "--color"]),
-        "sort" => ("nrufhbdMVsRmc", "kt", &["--numeric-sort", "--reverse", "--unique", "--ignore-case", "--human-numeric-sort", "--key", "--field-separator", "--stable", "--version-sort"]),
+        "diff" => {
+            ("uqrNwbiyBEcta", "U", &["--brief", "--recursive", "--unified", "--ignore-all-space", "--ignore-case", "--new-file", "--side-by-side", "--color"])
+        }
+        "sort" => (
+            "nrufhbdMVsRmc",
+            "kt",
+            &["--numeric-sort", "--reverse", "--unique", "--ignore-case", "--human-numeric-sort", "--key", "--field-separator", "--stable", "--version-sort"],
+        ),
         "uniq" => ("cdui", "fs", &[]),
         "cut" => ("sn", "dfcb", &["--delimiter", "--fields", "--characters", "--bytes"]),
         "basename" | "dirname" => ("a", "s", &[]),
-        "git" => ("pnsuqbzw", "", &[
-            "--oneline", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--graph", "--all", "--cached", "--staged", "--since", "--until",
-            "--after", "--before", "--author", "--grep", "--format", "--pretty", "--max-count", "--short", "--porcelain", "--branch", "--decorate", "--abbrev-ref",
-            "--show-toplevel", "--abbrev-commit", "--date", "--reverse", "--no-merges", "--merges", "--first-parent", "--follow", "--patch", "--unified",
-            "--word-diff", "--color", "--no-color", "--others", "--modified", "--deleted", "--ignored", "--exclude-standard", "--untracked-files", "--no-ext-diff", "--no-textconv",
-        ]),
+        "git" => (
+            "pnsuqbzw",
+            "",
+            &[
+                "--oneline",
+                "--stat",
+                "--shortstat",
+                "--numstat",
+                "--name-only",
+                "--name-status",
+                "--graph",
+                "--all",
+                "--cached",
+                "--staged",
+                "--since",
+                "--until",
+                "--after",
+                "--before",
+                "--author",
+                "--grep",
+                "--format",
+                "--pretty",
+                "--max-count",
+                "--short",
+                "--porcelain",
+                "--branch",
+                "--decorate",
+                "--abbrev-ref",
+                "--show-toplevel",
+                "--abbrev-commit",
+                "--date",
+                "--reverse",
+                "--no-merges",
+                "--merges",
+                "--first-parent",
+                "--follow",
+                "--patch",
+                "--unified",
+                "--word-diff",
+                "--color",
+                "--no-color",
+                "--others",
+                "--modified",
+                "--deleted",
+                "--ignored",
+                "--exclude-standard",
+                "--untracked-files",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        ),
         _ => return None,
     })
 }
 
 /// find 认得的条件。-exec、-delete、-fprint、-L 这类都不在里面
 const FIND: &[&str] = &[
-    "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-mtime", "-mmin", "-size", "-newer", "-empty", "-print", "-print0", "-not",
-    "-and", "-or", "-o", "-a", "!", "-prune", "-depth", "-regex", "-iregex", "-user", "-group", "-perm", "-links",
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-type",
+    "-maxdepth",
+    "-mindepth",
+    "-mtime",
+    "-mmin",
+    "-size",
+    "-newer",
+    "-empty",
+    "-print",
+    "-print0",
+    "-not",
+    "-and",
+    "-or",
+    "-o",
+    "-a",
+    "!",
+    "-prune",
+    "-depth",
+    "-regex",
+    "-iregex",
+    "-user",
+    "-group",
+    "-perm",
+    "-links",
 ];
 
 /// 这条只读命令的参数是不是都认得
@@ -322,12 +451,21 @@ fn flags_ok(cmd: &str, args: &[&str]) -> bool {
 /// 按白名单看：只认常见的几节，core 里再排除会执行程序的几项；别的节、`config.worktree`、
 /// `.git` 是个文件（工作树、子模块）、裸仓库，都当作会执行程序，去问。根本不是仓库的，git 什么也不会做
 fn runs_programs(dir: &Path) -> bool {
-    const SECTIONS: &[&str] = &["core", "remote", "branch", "user", "init", "color", "advice", "gc", "pack", "fetch", "pull", "push", "http", "submodule", "lfs"];
+    const SECTIONS: &[&str] =
+        &["core", "remote", "branch", "user", "init", "color", "advice", "gc", "pack", "fetch", "pull", "push", "http", "submodule", "lfs"];
     const CORE_RUNS: &[&str] = &["fsmonitor", "pager", "sshcommand", "hookspath", "editor", "askpass", "gitproxy", "attributesfile"];
     let Ok(start) = dir.canonicalize() else { return true };
     // 裸仓库：目录本身有 HEAD、objects、config，git 会把它当仓库
     let bare = |d: &Path| d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("config").is_file();
-    let Some(git) = start.ancestors().find_map(|d| if d.join(".git").exists() { Some(d.join(".git")) } else if bare(d) { Some(d.to_path_buf()) } else { None }) else {
+    let Some(git) = start.ancestors().find_map(|d| {
+        if d.join(".git").exists() {
+            Some(d.join(".git"))
+        } else if bare(d) {
+            Some(d.to_path_buf())
+        } else {
+            None
+        }
+    }) else {
         return false;
     };
     if !git.is_dir() || git.join("config.worktree").exists() || git.file_name().is_some_and(|n| n != ".git") {
@@ -412,13 +550,18 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
             let real = p.canonicalize().map_err(|_| e.clone())?;
             let mut rest = real.strip_prefix(&home).map_err(|_| e.clone())?.components().map(|c| c.as_os_str().to_string_lossy().into_owned());
             let plain = rest.clone().all(|c| !c.starts_with('.')) && rest.next().as_deref() != Some("Library");
-            if plain { Ok(real) } else { Err(e) }
+            if plain {
+                Ok(real)
+            } else {
+                Err(e)
+            }
         })
     };
     let segments: Vec<&[Tok]> = tokens.split(|t| matches!(t, Tok::Op(_))).collect();
     let ops: Vec<&str> = tokens.iter().filter_map(|t| if let Tok::Op(op) = t { Some(*op) } else { None }).collect();
     for (i, segment) in segments.iter().enumerate() {
-        let words: Vec<(&str, bool)> = segment.iter().filter_map(|t| if let Tok::Word { text, glob } = t { Some((text.as_str(), *glob)) } else { None }).collect();
+        let words: Vec<(&str, bool)> =
+            segment.iter().filter_map(|t| if let Tok::Word { text, glob } = t { Some((text.as_str(), *glob)) } else { None }).collect();
         let Some((&(cmd, false), args)) = words.split_first() else { return false };
         let piped_in = i > 0 && ops[i - 1] == "|";
         let next = ops.get(i).copied();
@@ -459,7 +602,8 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
         }
         // 递归扫描命令不能直接对着家目录 ~ 跑，否则会顺路扫进 ~/.ssh、~/.yorishiro、~/Library
         let recursive = matches!(cmd, "find" | "rg")
-            || (cmd == "grep" && texts.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && (a.contains('r') || a.contains('R')))))
+            || (cmd == "grep"
+                && texts.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && (a.contains('r') || a.contains('R')))))
             || (cmd == "diff" && texts.iter().any(|a| *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))));
         // 每个指到真实文件的参数都得在允许的目录里
         let mut paths = 0;
@@ -499,9 +643,7 @@ pub(super) fn shell_read_only(cfg: &Config, command: &str) -> bool {
                 }
                 let bad_link = std::fs::read_dir(&parent).ok().is_some_and(|entries| {
                     entries.flatten().any(|e| {
-                        e.file_type().is_ok_and(|ft| ft.is_symlink())
-                            && glob_match(pat, &e.file_name().to_string_lossy())
-                            && inside(&e.path()).is_err()
+                        e.file_type().is_ok_and(|ft| ft.is_symlink()) && glob_match(pat, &e.file_name().to_string_lossy()) && inside(&e.path()).is_err()
                     })
                 });
                 if bad_link {

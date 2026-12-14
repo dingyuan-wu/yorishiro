@@ -65,7 +65,11 @@ pub(super) fn list_dir(cfg: &Config, path: &str) -> Result<String, String> {
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            if e.path().is_dir() { format!("{name}/") } else { name }
+            if e.path().is_dir() {
+                format!("{name}/")
+            } else {
+                name
+            }
         })
         .collect();
     names.sort();
@@ -87,8 +91,7 @@ pub(super) fn read_file(cfg: &Config, path: &str) -> Result<String, String> {
     if size > MAX_FILE_BYTES {
         return Err(format!("`{path}` is too large to read ({} KB; the limit is {} KB).", size / 1024, MAX_FILE_BYTES / 1024));
     }
-    String::from_utf8(std::fs::read(&file).map_err(|e| e.to_string())?)
-        .map_err(|_| format!("`{path}` is not a text file."))
+    String::from_utf8(std::fs::read(&file).map_err(|e| e.to_string())?).map_err(|_| format!("`{path}` is not a text file."))
 }
 
 /// 要写的文件可能还不存在，所以校验的是它所在的目录：目录必须存在、解析符号链接后在允许的范围里。

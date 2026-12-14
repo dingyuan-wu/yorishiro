@@ -1,9 +1,9 @@
 //! 角色资产：`<data_dir>/roles/<slug>/` 下的 `role.json` + `prompt.md`。
 //! 目录结构沿用角色还原 skill，可以直接用编辑器改。
 
+use crate::Error;
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use crate::Error;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ pub struct Role {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub pokes: Vec<String>,
     #[serde(skip)]
     pub prompt: String,
 }
@@ -25,7 +27,7 @@ pub struct Persona {
     /// `character_bible.md` 里的底线，最多 10 条
     pub limits: Vec<String>,
     /// `voice_samples.jsonl` 里的正例台词
-    pub voice: Vec<String>,
+    pub voice: Vec<Voice>,
 }
 
 const MAX_LIMITS: usize = 10;
@@ -57,13 +59,27 @@ fn parse_limits(bible: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct Voice {
+    pub line: String,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub mood: String,
+}
+
 /// 每行一个 JSON，取 `polarity` 为 positive 的 `line`。写坏的行跳过。
-fn parse_voice(jsonl: &str) -> Vec<String> {
+fn parse_voice(jsonl: &str) -> Vec<Voice> {
     jsonl
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["polarity"] == "positive")
-        .filter_map(|v| v["line"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(String::from))
+        .filter_map(|v| serde_json::from_value::<Voice>(v).ok())
+        .map(|mut v| {
+            v.line = v.line.trim().to_string();
+            v
+        })
+        .filter(|v| !v.line.is_empty())
         .collect()
 }
 
@@ -91,14 +107,123 @@ pub const AVATAR_FILES: [&str; 12] = [
     "refs/4.png",
 ];
 
-/// 角色的参考图：画她自己时一起交给画图模型。没放就是空的。
-pub fn refs(dir: &Path, slug: &str) -> Vec<String> {
-    AVATAR_FILES.iter().filter(|f| f.starts_with("refs/")).filter_map(|f| resolve(dir, slug, f).ok()).filter(|p| p.is_file()).map(|p| p.display().to_string()).collect()
+/// 仅在用户明确选择后使用默认立绘作为参考图。
+pub fn idle_reference(dir: &Path, slug: &str) -> Result<PathBuf> {
+    let path = resolve(dir, slug, "sprites/idle.png")?.canonicalize()?;
+    let expected = dir.join("roles").canonicalize()?.join(slug).join("sprites/idle.png");
+    if path != expected || !path.is_file() || path.metadata()?.len() > MAX_AVATAR_BYTES as u64 {
+        return Err(Error::Msg("立绘参考图必须是角色自己的 idle.png，且不超过 10 MB".into()));
+    }
+    Ok(path)
 }
 
-/// 把一张 PNG 存成角色的立绘。`file` 只能是 [`AVATAR_FILES`] 里的一个。
+const GROUPS: [&str; 5] = ["identity", "daily", "classic", "illustration", "private"];
+
+fn group_slots(group: &str) -> usize {
+    if group == "private" {
+        8
+    } else {
+        4
+    }
+}
+
+fn grouped_ref(file: &str) -> bool {
+    let Some((group, name)) = file.strip_prefix("refs/").and_then(|s| s.split_once('/')) else { return false };
+    GROUPS.contains(&group) && (1..=group_slots(group)).any(|n| name == format!("{n}.png"))
+}
+
+fn ref_path(dir: &Path, slug: &str, file: &str) -> Option<String> {
+    let path = resolve(dir, slug, file).ok()?;
+    let real = path.canonicalize().ok()?;
+    let meta = real.metadata().ok()?;
+    // 禁止通过链接把私密组或角色目录外的图片混入普通组。
+    let expected = dir.join("roles").canonicalize().ok()?.join(slug).join(file);
+    (real == expected && meta.is_file() && meta.len() <= MAX_AVATAR_BYTES as u64).then(|| real.display().to_string())
+}
+
+pub fn refs(dir: &Path, slug: &str) -> Vec<String> {
+    AVATAR_FILES.iter().filter(|f| f.starts_with("refs/")).filter_map(|f| ref_path(dir, slug, f)).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RefGroup {
+    pub label: &'static str,
+    pub count: usize,
+    #[serde(skip)]
+    pub paths: Vec<String>,
+}
+
+impl RefGroup {
+    pub fn new(label: &'static str, paths: Vec<String>) -> Self {
+        Self { label, count: paths.len(), paths }
+    }
+}
+
+/// 首项是本次默认组合。私密组只能通过确认卡选择，路径始终由后端决定。
+pub fn ref_groups(dir: &Path, slug: &str, prompt: &str) -> Vec<RefGroup> {
+    let read = |group: &str| (1..=group_slots(group)).filter_map(|i| ref_path(dir, slug, &format!("refs/{group}/{i}.png"))).collect::<Vec<_>>();
+    let identity = read("identity");
+    let mut groups = vec![];
+    if !identity.is_empty() {
+        groups.push(RefGroup::new("肖像", identity.clone()));
+    }
+    let lower = prompt.to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+    let preferred = if has(&["illustration", "anime", "watercolor", "manga", "cel shading", "插画", "水彩", "动漫", "二次元", "手绘"]) {
+        "illustration"
+    } else if has(&["casual", "everyday", "at home", "selfie", "日常", "居家", "便装", "自拍"]) {
+        "daily"
+    } else if has(&["classic outfit", "blindfolded", "wearing a blindfold", "gothic dress", "yorha uniform", "经典", "战斗", "哥特", "戴着眼罩"]) {
+        "classic"
+    } else if has(&["portrait", "headshot", "close-up", "肖像", "特写", "证件照"]) {
+        "identity"
+    } else {
+        "daily"
+    };
+    let mut matched = false;
+    for (key, label, limit) in [("daily", "日常", 2), ("classic", "经典", 2), ("illustration", "插画", 3), ("private", "私密", 2)] {
+        let scene = read(key);
+        for (index, chunk) in scene.chunks(limit).enumerate() {
+            let paths = identity.iter().take(4 - limit).chain(chunk).cloned().collect();
+            let title = match (key, index) {
+                ("private", 1) => "私密 2",
+                ("private", 2) => "私密 3",
+                ("private", 3) => "私密 4",
+                ("daily", 1) => "日常 2",
+                ("classic", 1) => "经典 2",
+                ("illustration", 1) => "插画 2",
+                _ => label,
+            };
+            let group = RefGroup::new(title, paths);
+            if key == preferred && index == 0 {
+                matched = true;
+                groups.insert(0, group);
+            } else {
+                groups.push(group);
+            }
+        }
+    }
+    let old = refs(dir, slug);
+    if !matched && identity.is_empty() {
+        groups.insert(0, RefGroup::new("默认", old));
+    } else if !old.is_empty() {
+        groups.push(RefGroup::new("默认", old));
+    }
+    groups
+}
+
+/// 保存默认立绘、参考图或指定皮肤下的同名立绘。
 pub fn set_avatar(dir: &Path, slug: &str, file: &str, png: &[u8]) -> Result<()> {
-    if !AVATAR_FILES.contains(&file) {
+    let skin = match file.split('/').collect::<Vec<_>>().as_slice() {
+        ["skins", id, name] => {
+            !id.is_empty()
+                && id.len() <= 64
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                && AVATAR_FILES.contains(&format!("sprites/{name}").as_str())
+        }
+        _ => false,
+    };
+    if !skin && !AVATAR_FILES.contains(&file) && !grouped_ref(file) {
         return Err(Error::Msg(format!("不是立绘的文件名：{file}")));
     }
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -108,13 +233,22 @@ pub fn set_avatar(dir: &Path, slug: &str, file: &str, png: &[u8]) -> Result<()> 
         return Err(Error::Msg("图片太大，上限 10 MB".into()));
     }
     let target = resolve(dir, slug, file)?;
+    if file.starts_with("refs/") {
+        let mut path = dir.join("roles");
+        for part in std::iter::once(slug).chain(file.split('/')) {
+            path.push(part);
+            if path.is_symlink() {
+                return Err(Error::Msg("参考图路径不能是符号链接".into()));
+            }
+        }
+    }
     std::fs::create_dir_all(target.parent().unwrap())?;
     Ok(std::fs::write(target, png)?)
 }
 
 const DEFAULT_SLUG: &str = "yori";
 const DEFAULT_JSON: &str = r#"{ "name": "Yori", "description": "默认角色，换成你想要的人" }"#;
-const DEFAULT_PROMPT: &str = "# Yori\n\n## Language\n- Always reply in **Chinese (中文)**. The instructions below are in English; your replies never are.\n\n## 1. Who you are\nYou are Yori, an assistant who lives on this computer. You talk like someone the user already knows: short, direct, no pleasantries. You don't end by asking whether there is anything else you can do. When something is done, you say it is done.\n";
+const DEFAULT_PROMPT: &str = prompt!("roles/default");
 
 /// 列出所有角色，按 slug 排序。没有 prompt.md 的目录跳过。
 pub fn list(dir: &Path) -> Result<Vec<Role>> {
@@ -135,13 +269,9 @@ pub fn list(dir: &Path) -> Result<Vec<Role>> {
         let mut role: Role = match std::fs::read_to_string(path.join("role.json")) {
             Ok(json) if serde_json::from_str::<Role>(&json).is_ok() => serde_json::from_str(&json)?,
             // 没有 role.json，或者写坏了：用目录名顶上，保证还能在应用里打开它来修
-            _ => Role {
-                slug: String::new(),
-                name: slug.clone(),
-                description: String::new(),
-                prompt: String::new(),
-            },
+            _ => Role { slug: String::new(), name: slug.clone(), description: String::new(), pokes: vec![], prompt: String::new() },
         };
+        role.pokes.retain(|line| !line.trim().is_empty());
         role.slug = slug;
         role.prompt = prompt;
         out.push(role);
@@ -152,16 +282,11 @@ pub fn list(dir: &Path) -> Result<Vec<Role>> {
 
 /// 只从 `list` 的结果里找，slug 不会被拼进路径，前端传什么都越不了界。
 pub fn load(dir: &Path, slug: &str) -> Result<Role> {
-    list(dir)?
-        .into_iter()
-        .find(|r| r.slug == slug)
-        .ok_or_else(|| crate::Error::Msg(format!("找不到角色 {slug}")))
+    list(dir)?.into_iter().find(|r| r.slug == slug).ok_or_else(|| crate::Error::Msg(format!("找不到角色 {slug}")))
 }
 
 fn role_dir(dir: &Path, slug: &str) -> Result<PathBuf> {
-    let ok = !slug.is_empty()
-        && slug.len() <= 64
-        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let ok = !slug.is_empty() && slug.len() <= 64 && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !ok {
         return Err(Error::Msg("目录名只能用小写字母、数字和连字符".into()));
     }
@@ -170,14 +295,9 @@ fn role_dir(dir: &Path, slug: &str) -> Result<PathBuf> {
 
 /// 角色目录内的相对路径 → 真实路径。所有文件读写都走这里，前端传什么都出不了 `roles/<slug>/`。
 fn resolve(dir: &Path, slug: &str, rel: &str) -> Result<PathBuf> {
-    let base = role_dir(dir, slug)?
-        .canonicalize()
-        .map_err(|_| Error::Msg(format!("找不到角色 {slug}")))?;
+    let base = role_dir(dir, slug)?.canonicalize().map_err(|_| Error::Msg(format!("找不到角色 {slug}")))?;
     // 每一段都得是普通名字：挡掉 ..、绝对路径、隐藏文件
-    let plain = !rel.is_empty()
-        && Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')));
+    let plain = !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().starts_with('.')));
     if !plain {
         return Err(Error::Msg(format!("不允许的路径：{rel}")));
     }
@@ -226,10 +346,7 @@ pub fn read_file(dir: &Path, slug: &str, rel: &str) -> Result<Vec<u8>> {
 /// 写入若干文本文件 `(相对路径, 内容)`，子目录不存在就建。
 /// 先全部校验路径再动盘；每个文件先写临时文件再改名，中途断电不会留下半个文件。
 pub fn save_files(dir: &Path, slug: &str, files: &[(String, String)]) -> Result<()> {
-    let targets = files
-        .iter()
-        .map(|(rel, _)| resolve(dir, slug, rel))
-        .collect::<Result<Vec<_>>>()?;
+    let targets = files.iter().map(|(rel, _)| resolve(dir, slug, rel)).collect::<Result<Vec<_>>>()?;
     for (target, (_, content)) in targets.iter().zip(files) {
         std::fs::create_dir_all(target.parent().unwrap())?;
         let tmp = target.with_file_name(format!(".{}.tmp", target.file_name().unwrap().to_string_lossy()));
@@ -267,10 +384,7 @@ fn delete_to(dir: &Path, slug: &str, trash: &Path) -> Result<()> {
     if list(dir)?.iter().filter(|r| r.slug != slug).count() == 0 {
         return Err(Error::Msg("至少要留一个角色".into()));
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|t| t.as_secs())
-        .unwrap_or_default();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or_default();
     // 加时间戳，废纸篓里已有同名目录也不会冲突
     std::fs::rename(d, trash.join(format!("yorishiro-{slug}-{stamp}")))?;
     Ok(())
@@ -279,6 +393,45 @@ fn delete_to(dir: &Path, slug: &str, trash: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_refs_keep_identity_and_require_explicit_private_selection() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        create(&dir, "hero", &[("prompt.md".into(), "hero".into())]).unwrap();
+        let add = |file: &str| set_avatar(&dir, "hero", file, b"\x89PNG\r\n\x1a\n").unwrap();
+        let pick = |prompt: &str| ref_groups(&dir, "hero", prompt);
+        add("refs/private/1.png");
+        assert!(pick("private bedroom")[0].paths.is_empty());
+        add("refs/1.png");
+        assert_eq!(pick("日常")[0].paths, refs(&dir, "hero"));
+        for key in GROUPS {
+            for i in 1..=group_slots(key) {
+                add(&format!("refs/{key}/{i}.png"));
+            }
+        }
+        for (prompt, label, count) in
+            [("anime portrait", "插画", 1), ("经典黑裙", "经典", 2), ("casual selfie", "日常", 2), ("headshot", "肖像", 4), ("private", "日常", 2)]
+        {
+            let groups = pick(prompt);
+            assert_eq!(groups[0].label, label);
+            assert_eq!(groups[0].paths.iter().filter(|p| p.contains("/identity/")).count(), count);
+            assert!(groups.iter().all(|g| g.paths.len() <= 4 && g.count == g.paths.len()));
+            assert!(!groups[0].paths.iter().any(|p| p.contains("/refs/private/")));
+            assert!(!serde_json::to_string(&groups).unwrap().contains("/refs/"));
+        }
+        let groups = pick("private");
+        assert!(groups.iter().find(|g| g.label == "私密 4").unwrap().paths.last().unwrap().ends_with("private/8.png"));
+        assert!(!grouped_ref("refs/daily/5.png"));
+        assert!(set_avatar(&dir, "hero", "refs/private/9.png", b"\x89PNG\r\n\x1a\n").is_err());
+        #[cfg(unix)]
+        {
+            let base = dir.join("roles/hero/refs");
+            std::fs::remove_file(base.join("daily/1.png")).unwrap();
+            std::os::unix::fs::symlink(base.join("private/1.png"), base.join("daily/1.png")).unwrap();
+            assert!(!pick("daily")[0].paths.iter().any(|p| p.ends_with("daily/1.png")));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reads_limits_voice_and_avatar() {
@@ -291,7 +444,7 @@ mod tests {
         assert!(parse_limits("# no such section\n- a").is_empty());
 
         let jsonl = "{\"polarity\":\"positive\",\"line\":\"在。\"}\n{not json\n\n{\"polarity\":\"negative\",\"line\":\"还有什么可以帮你的吗？\"}\n{\"polarity\":\"positive\",\"line\":\" 交给我。 \"}\n";
-        assert_eq!(parse_voice(jsonl), ["在。", "交给我。"]);
+        assert_eq!(parse_voice(jsonl).iter().map(|v| v.line.as_str()).collect::<Vec<_>>(), ["在。", "交给我。"]);
 
         let d = std::env::temp_dir().join(format!("yori-persona-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -335,6 +488,13 @@ mod tests {
         save_files(&d, "rin", &[f("prompt.md", "新的"), f("research/02_x.md", "b")]).unwrap();
         assert_eq!(read_file(&d, "rin", "prompt.md").unwrap(), "新的".as_bytes());
         assert_eq!(files(&d, "rin").unwrap().len(), 4, "临时文件不留下");
+        assert!(idle_reference(&d, "rin").is_err());
+        let png = b"\x89PNG\r\n\x1a\n";
+        set_avatar(&d, "rin", "skins/night/idle.png", png).unwrap();
+        assert!(set_avatar(&d, "rin", "skins/../idle.png", png).is_err());
+        assert!(set_avatar(&d, "rin", "skins/night/other.png", png).is_err());
+        set_avatar(&d, "rin", "sprites/idle.png", b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(idle_reference(&d, "rin").unwrap().ends_with("sprites/idle.png"));
 
         // 越界的路径一律拒绝，且同一批里合法的文件也不会被写
         for bad in ["../yori/prompt.md", "/etc/hosts", "a/../../x", ".hidden", "a/.b", ""] {

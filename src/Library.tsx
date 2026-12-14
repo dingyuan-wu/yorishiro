@@ -4,7 +4,7 @@ import { api, LibraryItem } from "./api";
 type ImageCacheEntry = { url?: string; promise?: Promise<string>; refs: number };
 const imageCache = new Map<string, ImageCacheEntry>();
 
-function mimeOf(path: string): string {
+export function mimeOf(path: string): string {
   const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
   if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
   if (ext === "webp") return "image/webp";

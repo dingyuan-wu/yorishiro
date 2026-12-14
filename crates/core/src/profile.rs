@@ -21,6 +21,27 @@ pub fn load_rules(home: &Path) -> String {
     raw.trim().chars().take(MAX_CHARS).collect()
 }
 
+pub fn read_rules(home: &Path) -> crate::Result<String> {
+    match std::fs::read_to_string(home.join("rules.md")) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn save_rules(home: &Path, previous: &str, text: &str) -> crate::Result<()> {
+    if text.chars().count() > MAX_CHARS {
+        return Err(crate::Error::Msg(format!("规则上限 {MAX_CHARS} 字")));
+    }
+    let path = home.join("rules.md");
+    if path.is_symlink() || read_rules(home)? != previous {
+        return Err(crate::Error::Msg("规则文件已变化或为符号链接，请检查文件后重新打开设置".into()));
+    }
+    let tmp = home.join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&tmp, text)?;
+    Ok(std::fs::rename(tmp, path)?)
+}
+
 pub fn save(home: &Path, text: &str) -> crate::Result<()> {
     if text.chars().count() > MAX_CHARS {
         return Err(crate::Error::Msg(format!("太长了，上限 {MAX_CHARS} 个字")));
@@ -42,6 +63,9 @@ mod tests {
         assert_eq!(load(&home), "男");
         std::fs::write(home.join("rules.md"), "  4. Custom local rule.  \n").unwrap();
         assert_eq!(load_rules(&home), "4. Custom local rule.");
+        assert!(save_rules(&home, "", "过期").is_err());
+        save_rules(&home, &read_rules(&home).unwrap(), "简洁").unwrap();
+        assert_eq!(load_rules(&home), "简洁");
         assert!(save(&home, &"字".repeat(MAX_CHARS + 1)).is_err());
         std::fs::remove_dir_all(home).unwrap();
     }

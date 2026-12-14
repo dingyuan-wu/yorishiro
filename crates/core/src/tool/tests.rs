@@ -1,6 +1,6 @@
 use super::*;
-use std::path::{Path, PathBuf};
 use crate::llm::tests::block_on;
+use std::path::{Path, PathBuf};
 
 fn setup(name: &str) -> (PathBuf, Config, ImageServer) {
     let d = std::env::temp_dir().join(format!("yori-tool-{name}-{}", std::process::id()));
@@ -67,7 +67,28 @@ fn no_file_tools_without_allowed_dirs() {
     cfg.agent.allowed_dirs.clear();
     let tools = Tools::new(&cfg, &images, &NoApprover, &d);
     let names: Vec<_> = tools.specs().iter().map(|s| s.name).collect();
-    assert_eq!(names, ["plan", "write_document", "memory_read", "memory_write", "open", "schedule_add", "schedule_list", "schedule_cancel", "calendar_events", "calendar_add", "todo_list", "todo_add", "delegate", "web_search", "fetch_url", "generate_image"], "没有文件工具，执行命令默认不开");
+    assert_eq!(
+        names,
+        [
+            "plan",
+            "write_document",
+            "memory_read",
+            "memory_write",
+            "open",
+            "schedule_add",
+            "schedule_list",
+            "schedule_cancel",
+            "calendar_events",
+            "calendar_add",
+            "todo_list",
+            "todo_add",
+            "delegate",
+            "web_search",
+            "fetch_url",
+            "generate_image"
+        ],
+        "没有文件工具，执行命令默认不开"
+    );
     let can = tools.abilities();
     assert!(can.contains("cannot read or write any files") && can.contains("cannot run commands"), "能力说明跟着配置走");
     assert!(block_on(tools.run("read_file", r#"{"path":"/etc/hosts"}"#)).text.contains("unknown tool"));
@@ -156,6 +177,7 @@ fn memory_tools_write_and_read_without_asking() {
     let run = |name: &str, args: Value| block_on(tools.run(name, &args.to_string()));
     let out = run("memory_write", json!({"name": "pets", "description": "The user's cat", "content": "年糕，橘猫，三岁。"}));
     assert!(out.ok, "{}", out.text);
+    assert!(run("memory_write", json!({"name":"pets","description":"Cat","content":"年糕四岁。"})).text.contains("review"));
     assert_eq!(run("memory_read", json!({"name": "pets"})).text, "年糕，橘猫，三岁。");
     assert!(run("memory_read", json!({"name": "../config"})).text.contains("not a valid memory name"));
     assert!(run("memory_write", json!({"name": "pets"})).text.contains("missing required parameter"));
@@ -237,7 +259,9 @@ fn slow_tools_are_handed_to_the_background() {
     // 有后台且非 unattended 时，画图不在本轮阻塞问用户：先校验参数，合格后把确认卡片交给后台
     let short = block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", r#"{"prompt":"a cat","prompt_zh":"猫"}"#));
     assert!(!short.ok && short.text.contains("has 2 words"), "{}", short.text);
-    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", &draw(json!({"prompt_zh": " "})))).text.contains("prompt_zh is empty"));
+    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).in_background(&spawner).run("generate_image", &draw(json!({"prompt_zh": " "}))))
+        .text
+        .contains("prompt_zh is empty"));
     assert!(spawner.0.lock().unwrap().is_empty());
 
     // 通过校验后直接起后台任务（不调 approver.ask），卡片挂在 Job::Image.confirm 里，这一轮 confirmed 为 false
@@ -247,20 +271,33 @@ fn slow_tools_are_handed_to_the_background() {
     let b = block_on(tools.run("delegate", r#"{"task":"年糕的做法"}"#));
     assert!(a.ok && !a.confirmed && a.image.is_none() && a.text.starts_with("Sent to the user for confirmation"), "{}", a.text);
     assert!(b.ok && b.image.is_none() && b.text.contains("NOT done yet"), "{}", b.text);
+    assert_eq!(a.example, Some(prompt!("examples", "Awaiting confirmation")));
+    assert_eq!(b.example, Some(prompt!("examples", "Running")));
     let spawned: Vec<Job> = spawner.0.lock().unwrap().drain(..).collect();
     assert_eq!(spawned.len(), 2);
     match &spawned[0] {
-        Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, orig_prompt, anchor_message_id } => {
-            assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str(), *anchor_message_id), (cat, "黄昏时坐在木窗台上的黑猫", cat, None));
+        Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, job_id, anchor_message_id, .. } => {
+            assert_eq!((prompt.as_str(), prompt_zh.as_str(), *anchor_message_id), (cat, "黄昏时坐在木窗台上的黑猫", None));
+            assert_eq!(Some(job_id), a.job_id.as_ref());
             assert_eq!((size.as_deref(), resolution.as_deref(), refs.is_empty()), (Some("1024x1024"), None, true));
             let card = confirm.as_ref().expect("正常对话后台画图应附带确认卡片");
-            assert!(card.editable && !card.can_always && card.lines[0].0 == "提示词" && card.lines[1] == ("中文".to_string(), "黄昏时坐在木窗台上的黑猫".to_string()));
+            assert!(
+                card.editable
+                    && !card.can_always
+                    && card.lines[0].0 == "提示词"
+                    && card.lines[1] == ("中文".to_string(), "黄昏时坐在木窗台上的黑猫".to_string())
+            );
             assert_eq!((card.sizes.len(), card.size.as_str()), (5, "1024x1024"), "可选规格，默认的是设置里的");
             assert!(card.resolutions.is_empty(), "本地模型没有清晰度可选");
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert_eq!(spawned[1], Job::Task { task: "年糕的做法".into() });
+    assert_eq!(spawned[1], Job::Task { local_only: false, task: "年糕的做法".into(), job_id: b.job_id.unwrap() });
+
+    let mut remote = cfg.clone();
+    remote.image.url = "https://example.org".into();
+    let blocked = block_on(Tools::new(&remote, &images, &yes, &d).unattended().in_background(&spawner).run("generate_image", &draw(json!({}))));
+    assert!(!blocked.ok && spawner.0.lock().unwrap().is_empty());
 
     // unattended（主动开口 / 定时任务）：仍走 approver，定时任务（NoApprover）拒绝，主动发图（Approve）免确认直接画
     assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).unattended().in_background(&spawner).run("generate_image", &draw(json!({})))).declined);
@@ -276,7 +313,16 @@ fn slow_tools_are_handed_to_the_background() {
     block_on(tools.run("generate_image", &draw(json!({}))));
     block_on(tools.run("generate_image", &draw(json!({"use_attached": true}))));
     block_on(tools.run("generate_image", &draw(json!({"use_attached": true, "with_me": true}))));
-    let refs: Vec<_> = spawner.0.lock().unwrap().iter().map(|j| match j { Job::Image { refs, .. } => refs.clone(), _ => vec![] }).collect();
+    let refs: Vec<_> = spawner
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|j| match j {
+            Job::Image { refs, .. } => refs.clone(),
+            _ => vec![],
+        })
+        .collect();
     assert_eq!(refs, [vec![], sent.clone(), sent.clone()], "用户给了图就只用用户的");
     std::fs::remove_dir_all(d).unwrap();
 }
@@ -313,7 +359,14 @@ fn lazy_tools_load_groups_on_demand() {
     use crate::mcp;
     let (d, mut cfg, images) = setup("lazy");
     cfg.mcp = vec![mcp::Server { name: "docs".into(), url: "http://127.0.0.1:9/mcp".into(), ..Default::default() }];
-    let catalog = [mcp::Tool { name: "mcp_docs_search".into(), server: "docs".into(), remote: "search".into(), description: "x".into(), schema: json!({"type": "object"}), read_only: true }];
+    let catalog = [mcp::Tool {
+        name: "mcp_docs_search".into(),
+        server: "docs".into(),
+        remote: "search".into(),
+        description: "x".into(),
+        schema: json!({"type": "object"}),
+        read_only: true,
+    }];
     let names = |t: &Tools<NoApprover>| -> Vec<String> { t.definitions().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect() };
     let tools = Tools::new(&cfg, &images, &NoApprover, &d).with_mcp(&catalog).lazy(&[]);
     // 开头：核心工具 + load_tools，分组里的都不给
@@ -328,7 +381,14 @@ fn lazy_tools_load_groups_on_demand() {
     // 没加载的工具照样能调（按完整的工具表校验）
     assert!(block_on(tools.run("plan", r#"{"steps":"[ ] a"}"#)).ok);
     // 最近用过的分组：工具名和 load_tools 的参数都算
-    let rec = |name: &str, args: &str| crate::db::ToolRecord { name: name.into(), args: args.into(), result: String::new(), status: "ok".into(), image: None, confirmed: false };
+    let rec = |name: &str, args: &str| crate::db::ToolRecord {
+        name: name.into(),
+        args: args.into(),
+        result: String::new(),
+        status: "ok".into(),
+        image: None,
+        confirmed: false,
+    };
     assert_eq!(recent_groups(&[rec("read_file", "{}"), rec("load_tools", r#"{"groups":"web,bogus"}"#), rec("memory_write", "{}")]), ["files", "web"]);
     assert!(names(&Tools::new(&cfg, &images, &NoApprover, &d).lazy(&["web".into()])).contains(&"fetch_url".into()));
     // 不懒加载时一次全给，也没有 load_tools
@@ -341,7 +401,14 @@ fn mcp_tools_are_offered_and_ask_unless_read_only() {
     use crate::mcp;
     let (d, mut cfg, images) = setup("mcp");
     cfg.mcp = vec![mcp::Server { name: "docs".into(), url: "http://127.0.0.1:9/mcp".into(), ..Default::default() }];
-    let tool = |remote: &str, read_only| mcp::Tool { name: format!("mcp_docs_{remote}"), server: "docs".into(), remote: remote.into(), description: "x".into(), schema: json!({"type": "object"}), read_only };
+    let tool = |remote: &str, read_only| mcp::Tool {
+        name: format!("mcp_docs_{remote}"),
+        server: "docs".into(),
+        remote: remote.into(),
+        description: "x".into(),
+        schema: json!({"type": "object"}),
+        read_only,
+    };
     let catalog = [tool("search", true), tool("delete", false)];
     let asked = user(Decision::Deny);
     let tools = Tools::new(&cfg, &images, &asked, &d).with_mcp(&catalog);
@@ -388,11 +455,11 @@ fn read_only_shell_inside_allowed_dirs_skips_confirmation() {
         (format!(r#"cd {ok} && grep -rniE "x|y" . --include=*.txt"#), true),
         (format!(r#"grep -rniE "x|y" {ok} --include=*.txt"#), true),
         (format!("cat {ok}/*.txt"), true),
-        ("ls".into(), true),                                    // 家目录本身可以看
-        ("ls -la ~/Library".into(), false),                     // 别的应用的数据
+        ("ls".into(), true),                // 家目录本身可以看
+        ("ls -la ~/Library".into(), false), // 别的应用的数据
         ("cd ~/Library && ls".into(), false),
-        ("cat /etc/hosts".into(), false),                       // 家目录之外
-        (format!("cat {out}/secret.txt"), false),               // 允许目录之外
+        ("cat /etc/hosts".into(), false),         // 家目录之外
+        (format!("cat {out}/secret.txt"), false), // 允许目录之外
         (format!(r#"cat "{out}/secret.txt""#), false),
         (format!("cat {ok}/../secret.txt"), false),
         (format!("cat {ok}/*/../../secret.txt"), false),
@@ -480,11 +547,14 @@ fn read_only_shell_inside_allowed_dirs_skips_confirmation() {
     // 要出沙箱就照常问；没人可问就不做
     assert!(run(format!("cd {ok} && touch b.txt"), json!({"outside_sandbox": true})).declined);
     // 没人看着的时候完全放手的目录不算数
-    let unattended = block_on(Tools::new(&cfg, &images, &NoApprover, &d).unattended().run("run_shell", &json!({"command": format!("cd {ok} && touch c.txt")}).to_string()));
+    let unattended =
+        block_on(Tools::new(&cfg, &images, &NoApprover, &d).unattended().run("run_shell", &json!({"command": format!("cd {ok} && touch c.txt")}).to_string()));
     assert!(unattended.declined, "{}", unattended.text);
     let wrote = block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("write_file", &json!({"path": format!("{ok}/new.md"), "content": "hi"}).to_string()));
     assert!(wrote.ok && !wrote.confirmed, "{}", wrote.text);
-    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("write_file", &json!({"path": format!("{out}/new.md"), "content": "hi"}).to_string())).text.contains("outside"));
+    assert!(block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("write_file", &json!({"path": format!("{out}/new.md"), "content": "hi"}).to_string()))
+        .text
+        .contains("outside"));
     // 免确认的真的不问；没人可问也能跑
     let out = block_on(Tools::new(&cfg, &images, &NoApprover, &d).run("run_shell", &json!({"command": format!("cat {ok}/a.txt")}).to_string()));
     assert_eq!((out.text.as_str(), out.confirmed), ("exit code: 0\nstdout:\nx", false));
@@ -514,6 +584,15 @@ fn open_accepts_only_urls_and_app_names() {
     for bad in ["-a Terminal", "/etc/passwd", "file:///etc/passwd", "Safari; rm -rf ~", "", "../x"] {
         assert!(open_target(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn abandoned_confirmation_is_denied_and_removed() {
+    let pending = Pending::default();
+    let (id, rx) = pending.register_for(Some("r"));
+    assert_eq!(block_on(pending.wait(id, rx, std::time::Duration::ZERO)), Decision::Deny);
+    assert!(pending.cancel_role("r").is_empty());
+    assert!(pending.waiting.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -746,10 +825,7 @@ fn shell_and_taint_hardening_blocks_bypass_vectors() {
 
     // 5. 污点升级：open 前导空格、#fragment、读网页后 plan / 放手目录均需确认
     let no = user(Decision::Deny);
-    let tools = Tools::new(&cfg, &images, &no, &d)
-        .for_role("2b")
-        .tainted(false, true)
-        .seen_urls(vec!["https://example.com/page".into()]);
+    let tools = Tools::new(&cfg, &images, &no, &d).for_role("2b").tainted(false, true).seen_urls(vec!["https://example.com/page".into()]);
     assert!(block_on(tools.run("open", r#"{"target":" https://evil.example/?x=1"}"#)).declined, "前导空格不能绕过污点检查");
     assert!(block_on(tools.run("open", r#"{"target":"https://example.com/page#secret"}"#)).declined, "open 的 #fragment 必须核对");
     assert!(block_on(tools.run("plan", r#"{"steps":"[ ] evil"}"#)).declined, "读过网页后写 plan 需确认");

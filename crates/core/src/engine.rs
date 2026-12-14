@@ -22,17 +22,72 @@ fn err(e: impl std::fmt::Display) -> String {
 /// 推给界面的事
 #[derive(Debug, Clone)]
 pub enum Event {
+    Maintenance(Maintenance),
     /// 她主动说了一句（后台任务做完、到点的提醒、主动开口）
-    Spoke { role: String, message: Message },
+    Spoke {
+        role: String,
+        message: Message,
+    },
     /// 猜的用户下一句。`after` 是接在哪条回复后面：界面上最新的回复不是它时，这条提示已经过时了
-    Suggested { role: String, after: i64, text: String },
+    Suggested {
+        role: String,
+        after: i64,
+        text: String,
+    },
     /// 回复之后判断出的情绪：calm / pleased / annoyed
-    Judged { id: i64, mood: String },
+    Judged {
+        excluded: bool,
+        id: i64,
+        mood: String,
+    },
     /// 发一条系统通知：窗口不在前面时，到点的提醒和她主动说的话靠它让人看到
-    Notify { title: String, body: String },
+    Notify {
+        title: String,
+        body: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Maintenance {
+    role: String,
+    kind: &'static str,
+    stage: &'static str,
+    started: u64,
+    done: usize,
+    total: usize,
+    batch: usize,
+}
+
+// 每个角色同时只能有一个整理任务。取消时 future 会被丢弃，守卫负责收尾。
+struct Progress<'a> {
+    engine: &'a Engine,
+    state: Maintenance,
+}
+
+impl Progress<'_> {
+    fn update(&mut self, stage: &'static str) {
+        self.state.stage = stage;
+        let mut active = self.engine.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(stage, "done" | "paused" | "failed" | "partial") {
+            active.remove(&self.state.role);
+        } else {
+            active.insert(self.state.role.clone(), self.state.clone());
+        }
+        drop(active);
+        self.engine.emit(Event::Maintenance(self.state.clone()));
+    }
+}
+
+impl Drop for Progress<'_> {
+    fn drop(&mut self) {
+        if matches!(self.state.stage, "waiting" | "generating" | "saving") {
+            self.update(if self.state.kind == "compact" || std::thread::panicking() { "failed" } else { "paused" });
+        }
+    }
 }
 
 pub struct Engine {
+    maintenance: Mutex<HashMap<String, Maintenance>>,
     pub dir: PathBuf,
     pub db: Mutex<Db>,
     pub images: ImageServer,
@@ -41,9 +96,8 @@ pub struct Engine {
     running: Mutex<Vec<Busy>>,
     /// 每次登记分配唯一编号，结束时按编号精准移除，避免同名 key 并发误删另一条守卫
     next_busy: AtomicU64,
-    /// 一次只生成一轮：所有角色、所有窗口的回复和她主动说的话，按到达的先后排队（tokio 的锁先到先得）。
-    /// 本机模型同时跑两轮只会互相拖慢、抢内存，同一个角色两轮交错还会把顺序弄乱
-    // ponytail: 全局一把锁，云端模型也跟着排队；要让云端并行，按模型的 base_url 分锁
+    /// 同一角色按顺序落库，本机推理额外共享 turn。
+    role_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub turn: tokio::sync::Mutex<()>,
     emit: OnceLock<Box<dyn Fn(Event) + Send + Sync>>,
     /// 把画图这类事交到后台去做的一方（界面层设的，做完由 `run_job` 让她开口）
@@ -67,19 +121,18 @@ fn quick(cfg: &Config) -> Config {
     cfg.quick()
 }
 
-/// 后台的事依次试哪些模型：配了后台模型（或办事模型）先用它，不通、被拒了退回主模型。
-/// 第二项为真表示和主模型在同一个服务上，要排进队里，不跟对话抢本机模型
-// ponytail: 按服务地址是否和主模型相同判断；主模型在云端、后台用本机时不排队，真遇到再按地址是不是本机来判断
+/// 后台的事依次试哪些模型：配了后台模型先用它，不通、被拒了退回主模型。
+/// 本机端点与主对话共用推理锁。
 fn helpers(cfg: &Config) -> Vec<(Config, bool)> {
     let mut out: Vec<(Config, bool)> = cfg
         .background()
         .map(|c| {
-            let local = c.base_url == cfg.base_url;
+            let local = agent::is_local_url(&c.base_url);
             (c, local)
         })
         .into_iter()
         .collect();
-    out.push((quick(cfg), true));
+    out.push((quick(cfg), agent::is_local_url(&cfg.base_url)));
     out
 }
 
@@ -111,9 +164,7 @@ fn model_name(cfg: &Config) -> String {
 /// 最近几条消息里用过的工具分组：下一轮预先加载。
 /// 角色通道只看 `in_context` 的消息（绝不感知旁白用过的工具）；旁白通道同时看自己的记录。
 fn recent_tool_groups_filtered(history: &[Message], include_narrator: bool) -> Vec<String> {
-    tool::recent_groups(
-        history.iter().rev().filter(|m| m.in_context || (include_narrator && m.channel == "narrator")).take(6).flat_map(|m| &m.tools),
-    )
+    tool::recent_groups(history.iter().rev().filter(|m| m.in_context || (include_narrator && m.channel == "narrator")).take(6).flat_map(|m| &m.tools))
 }
 
 fn recent_tool_groups(history: &[Message]) -> Vec<String> {
@@ -153,8 +204,18 @@ const SPEAK_BUDGET: usize = 4000;
 struct Allow(&'static [&'static str]);
 impl Approver for Allow {
     async fn ask(&self, card: Card) -> Decision {
-        if self.0.contains(&card.tool.as_str()) { Decision::Approve } else { Decision::Deny }
+        if self.0.contains(&card.tool.as_str()) {
+            Decision::Approve
+        } else {
+            Decision::Deny
+        }
     }
+}
+
+enum Activity {
+    Turn,
+    Automatic,
+    Exclusive,
 }
 
 /// 正在进行或排着队的一件事
@@ -164,6 +225,7 @@ struct Busy {
     /// 界面停止它时用的编号。她主动说的话、后台整理用 `speak:`、`tend:` 开头的编号，界面停不了
     key: String,
     cancel: Arc<Cancel>,
+    activity: Activity,
 }
 
 /// 一件事进行期间占着这个角色，结束时（包括出错提前返回）按唯一编号放开
@@ -202,6 +264,7 @@ pub struct ContextUsage {
 
 /// 回复交出去之后在后台做的几件事：整理已经挤出窗口的那一段、猜下一句、判断情绪
 pub struct AfterReply {
+    limits: Vec<String>,
     cfg: Config,
     slug: String,
     name: String,
@@ -218,37 +281,56 @@ pub struct AfterReply {
 
 impl AfterReply {
     pub async fn run(self, engine: &Engine) {
-        let Self { cfg, slug, name, id, text, reply, history, tidy_thread } = self;
+        let Self { cfg, slug, name, id, text, reply, history, tidy_thread, limits } = self;
+        // 人物底线只给本机模型。合并建议和检查时仍只发一次请求。
+        let mut reviewer = cfg.clone();
+        if cfg.judge && !limits.is_empty() && agent::is_local_url(&cfg.base_url) && cfg.background().is_some_and(|c| !agent::is_local_url(&c.base_url)) {
+            reviewer.background_model.clear();
+        }
+        let local_limits = |c: &Config| if agent::is_local_url(&c.base_url) { limits.as_slice() } else { &[] };
+        let judged = |verdict: judge::Verdict| {
+            let excluded = !verdict.violated.is_empty()
+                && engine.db.lock().map_err(err).and_then(|db| db.exclude_reviewed(id, &reply).map_err(err)).unwrap_or_else(|e| {
+                    engine.log_error(&e);
+                    false
+                });
+            engine.emit(Event::Judged { id, mood: verdict.mood, excluded });
+        };
         let summarize = async {
             let Some(thread) = tidy_thread else { return };
-            // 原子检查空闲并占位：她又在回复、清空、或者后台循环正在整理她就让开
-            let Ok(Some((_, _running))) = engine.try_hold_exclusive(&slug, format!("tend:{slug}")) else { return };
-            let stretch = {
-                let Ok(db) = engine.db.lock() else { return };
-                let Ok(history) = db.history(thread) else { return };
-                let Ok(digested) = db.digested(thread) else { return };
-                life::stretch(&history, digested).to_vec()
-            };
-            if stretch.iter().any(|m| m.sender == "user" && m.in_context) {
-                let _ = engine.digest(&cfg, &slug, &name, thread, &stretch).await;
-            }
+            let _ = engine
+                .automatic(&slug, async {
+                    let stretch = engine.db.lock().map_err(err)?.digest_batch(thread).map_err(err)?;
+                    if stretch.iter().any(|m| m.sender == "user" && m.in_context) {
+                        engine.digest(&cfg, &slug, &name, thread, &stretch).await?;
+                    }
+                    Ok(())
+                })
+                .await;
         };
         let guess = async {
             let Some(history) = &history else { return };
             // 猜不出来、调用失败都当作没有提示
-            if let Ok(text) = background!(engine, &cfg, |c| suggest::suggest(&c, &name, history)) {
+            let result = if cfg.judge {
+                background!(engine, &reviewer, |c| suggest::with_mood(&c, &name, history, local_limits(&c))).map(|(text, verdict)| {
+                    judged(verdict);
+                    text
+                })
+            } else {
+                background!(engine, &cfg, |c| suggest::suggest(&c, &name, history))
+            };
+            if let Ok(text) = result {
                 if !text.is_empty() {
                     engine.emit(Event::Suggested { role: slug.clone(), after: id, text });
                 }
             }
         };
         let judge = async {
-            if !cfg.judge {
+            if !cfg.judge || history.is_some() {
                 return;
             }
-            // 只判断情绪，反映到立绘上。判定失败（模型不通等）就当没发生，不打扰对话
-            if let Ok(verdict) = background!(engine, &cfg, |c| judge::judge(&c, &[], &text, &reply)) {
-                engine.emit(Event::Judged { id, mood: verdict.mood });
+            if let Ok(verdict) = background!(engine, &reviewer, |c| judge::judge(&c, local_limits(&c), &text, &reply)) {
+                judged(verdict);
             }
         };
         futures_util::future::join3(summarize, guess, judge).await;
@@ -302,7 +384,11 @@ impl Today {
     fn load(home: &Path) -> Self {
         let date = today();
         let t: Today = std::fs::read_to_string(Self::file(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        if t.date == date { t } else { Today { date, ..Default::default() } }
+        if t.date == date {
+            t
+        } else {
+            Today { date, ..Default::default() }
+        }
     }
 
     /// 记一次开口并存盘。先记再说：说的过程中失败了也不会每二十秒重来一遍
@@ -315,8 +401,6 @@ impl Today {
 }
 
 const NOTICE: &str = "[Notice from the app, not written by the user]";
-const NO_HELP: &str = "Do not offer help, do not ask whether they need anything, do not claim to have done or seen anything you have not, \
-    and do not repeat what you said last time. Do not mention this notice.";
 
 impl Engine {
     pub fn new(dir: PathBuf) -> crate::Result<Self> {
@@ -326,11 +410,22 @@ impl Engine {
             dir,
             db: Mutex::new(db),
             running: Mutex::default(),
+            maintenance: Mutex::default(),
             next_busy: AtomicU64::new(1),
             turn: Default::default(),
+            role_turns: Default::default(),
             emit: OnceLock::new(),
             jobs: OnceLock::new(),
         })
+    }
+
+    pub fn maintenance(&self, slug: &str) -> Option<Maintenance> {
+        self.maintenance.lock().unwrap_or_else(|e| e.into_inner()).get(slug).cloned()
+    }
+
+    fn progress(&self, slug: &str, kind: &'static str, total: usize) -> Progress<'_> {
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        Progress { engine: self, state: Maintenance { role: slug.into(), kind, started, total, done: 0, batch: 0, stage: "waiting" } }
     }
 
     /// 事件交给谁推给界面。只设一次
@@ -352,8 +447,35 @@ impl Engine {
     /// 后台出的错记到 `~/.yorishiro/error.log`，没人看着的时候失败了也查得到
     pub fn log_error(&self, msg: &str) {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("error.log")) {
-            let _ = writeln!(f, "{} {msg}", context::now_local());
+        use std::os::unix::fs::OpenOptionsExt;
+        static LOCK: Mutex<()> = Mutex::new(());
+        let Ok(_lock) = LOCK.lock() else { return };
+        let path = self.dir.join("error.log");
+        if path.is_symlink() {
+            return;
+        }
+        if path.metadata().is_ok_and(|m| m.len() >= 1024 * 1024) && std::fs::rename(&path, self.dir.join("error.log.1")).is_err() {
+            return;
+        }
+        let category = [
+            "后台模型",
+            "压缩前整理",
+            "后台画图",
+            "主动转述",
+            "主动开口转述",
+            "主动开口",
+            "定时任务",
+            "后台整理",
+            "读日历",
+            "后台任务",
+            "文档归属",
+            "后台循环",
+        ]
+        .into_iter()
+        .find(|prefix| msg.starts_with(prefix))
+        .unwrap_or("应用");
+        if let Ok(mut f) = std::fs::OpenOptions::new().mode(0o600).create(true).append(true).open(path) {
+            let _ = writeln!(f, "{} {}失败", context::now_local(), category);
         }
     }
 
@@ -368,17 +490,26 @@ impl Engine {
 
     /// 拼出这一轮发给模型的消息，和这一轮历史实际能用的预算。
     /// `budget` 是这次最多带多少 token 的历史原文：正常对话用配置里的，她主动开口时用得少
-    fn prepare(&self, db: &Db, cfg: &Config, persona: &role::Persona, thread: i64, history: &[Message], budget: usize) -> Result<(Vec<ChatMessage>, usize), String> {
+    fn prepare(
+        &self,
+        db: &Db,
+        cfg: &Config,
+        persona: &role::Persona,
+        thread: i64,
+        history: &[Message],
+        budget: usize,
+    ) -> Result<(Vec<ChatMessage>, usize), String> {
         let role = &persona.role;
         // 第几轮：决定这次带哪几句台词做风格锚点（只算进入角色上下文的消息，旁白指令不影响）
-        let turn = history.iter().filter(|m| m.sender == "user" && m.in_context).count();
+        let turn = db.context_counts(thread, 0).map_err(err)?.2;
         let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
         // 已经概括进摘要的不再带原文（手动压缩之后，窗口从这里开始）
         let live = context::live(history, upto);
         let extra_rules = profile::load_rules(&self.dir);
         let extras = context::Extras {
             now: &context::now_local(),
-            voice: &context::anchors(&persona.voice, turn),
+            voice: &context::anchors(&persona.voice, turn, live),
+            profile: &profile::load(&self.dir),
             // 长期记忆只带索引，内容由她需要时自己用工具打开
             memory: Some(&memory::index(&memory::dir(&self.dir, &role.slug))),
             summary: &summary,
@@ -391,17 +522,20 @@ impl Engine {
             chronicle: chronicle::any(&chronicle::dir(&self.dir, &role.slug)),
             extra_rules: &extra_rules,
         };
-        // 用户写的关于自己的档案跟在人设后面，所有角色都带
-        let prompt = context::with_user(&role.prompt, &profile::load(&self.dir));
         // 历史之外的内容有多大；加上历史超过总上限的话，这一轮少带些历史，免得请求被模型拒绝
-        let fixed: usize = context::assemble(&prompt, &[], 0, &extras).iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>() + self.definitions_size(cfg, history);
+        let fixed: usize = context::assemble(&role.prompt, &[], 0, &extras)
+            .iter()
+            .map(|m| context::estimate_tokens(&m.content) + context::estimate_tokens(&m.skills))
+            .sum::<usize>()
+            + self.definitions_size(cfg, history);
         let budget = context::fit_budget(budget, cfg.context_limit, fixed);
-        Ok((context::assemble(&prompt, live, budget, &extras), budget))
+        Ok((context::assemble(&role.prompt, live, budget, &extras), budget))
     }
 
     /// 为 `@旁白` 或「画这一段」组装上下文（非角色扮演）：系统提示词 + 角色外貌设定 + 记忆索引 + 最近的剧情消息。
     /// - `up_to_message_id` 给出时截断到该条消息为止（让「画这一段」严格还原当时的场景与衣着）；
     /// - `include_narrator` 为真时带上最近的旁白指令与回复，便于连续微调。
+    ///
     /// 返回 `(消息列表, 角色外貌设定, 长期记忆索引)`。
     fn prepare_narrator_context(
         &self,
@@ -410,24 +544,30 @@ impl Engine {
         history: &[Message],
         up_to_message_id: Option<i64>,
         include_narrator: bool,
+        draft: bool,
     ) -> (Vec<ChatMessage>, String, String) {
         let role = &persona.role;
         let looks = agent::section(&role.prompt, "Pictures");
         let mem_idx = memory::index(&memory::dir(&self.dir, &role.slug));
         let mut sys = format!(
-            "{}\n\nCurrent local time: {}\nCharacter in this story: {}",
-            agent::NARRATOR_SPEAK_PROMPT,
-            context::now_local(),
-            role.name
+            "{system}\n\nCurrent local time: {now}\nCharacter in this story: {role_name}",
+            system = if draft { prompt!("image-draft") } else { agent::NARRATOR_SPEAK_PROMPT },
+            now = context::now_local(),
+            role_name = role.name
         );
         if !looks.is_empty() {
-            sys.push_str(&format!("\n\nCharacter appearance (for pictures/descriptions involving {}):\n{looks}", role.name));
+            sys.push_str(&format!(
+                "\n\nCharacter appearance (for pictures/descriptions involving {role_name}):\n{looks}",
+                role_name = role.name,
+                looks = looks
+            ));
         }
         if !mem_idx.is_empty() {
             sys.push_str(&format!("\n\nMemory index (includes drawing rules if any):\n{mem_idx}"));
         }
         if include_narrator {
-            sys.push_str("\n\nUser messages prefixed with [旁白指令] are direct out-of-character instructions to you (and the assistant reply immediately following one is your own previous reply); all other messages are the in-story dialogue between the user and the character.");
+            sys.push_str("\n\n");
+            sys.push_str(prompt!("context", "Narrator messages"));
         }
         let filtered: Vec<&Message> = history
             .iter()
@@ -478,7 +618,7 @@ impl Engine {
         let size = context::estimate_tokens;
         let db = self.db.lock().map_err(err)?;
         let thread = db.main_thread(role).map_err(err)?;
-        let history = db.history(thread).map_err(err)?;
+        let history = db.context_history(thread, i64::MAX, cfg.history_budget).map_err(err)?;
         let tools = self.definitions_size(&cfg, &history);
         let (upto, summary) = db.summary(thread).map_err(err)?.unwrap_or_default();
         let live = context::live(&history, upto);
@@ -494,14 +634,8 @@ impl Engine {
         let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, parts.iter().map(|p| p.1).sum());
         let window: Vec<_> = live[context::window_start(live, budget)..].iter().filter(|m| m.in_context).collect();
         parts.push(("对话原文", window.iter().map(|m| size(&m.content)).sum()));
-        Ok(ContextUsage {
-            parts,
-            budget,
-            limit: cfg.context_limit,
-            in_window: window.len(),
-            messages: history.iter().filter(|m| m.in_context).count(),
-            compactable: live.iter().filter(|m| m.in_context).count().saturating_sub(memory::KEEP),
-        })
+        let (messages, live_count, _) = db.context_counts(thread, upto).map_err(err)?;
+        Ok(ContextUsage { parts, budget, limit: cfg.context_limit, in_window: window.len(), messages, compactable: live_count.saturating_sub(memory::KEEP) })
     }
 
     /// 手动压缩：除了最近几条，之前的对话不再带原文，靠摘要和完整记录。
@@ -513,24 +647,27 @@ impl Engine {
         let Some(_running) = self.try_hold_exclusive(&slug, format!("tend:{slug}"))? else {
             return Err("她正在回复或者在整理，稍后再试".into());
         };
-        let (thread, old) = {
+        let (thread, upto, target) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&slug).map_err(err)?;
-            let history = db.history(thread).map_err(err)?;
-            let live = context::live(&history, db.summary(thread).map_err(err)?.map_or(0, |s| s.0));
-            (thread, live[..live.len().saturating_sub(memory::KEEP)].to_vec())
+            let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
+            let Some(target) = db.compact_target(thread, upto).map_err(err)? else { return Ok(0) };
+            (thread, upto, target)
         };
-        let Some(target) = old.last().map(|m| m.id).filter(|_| old.iter().any(|m| m.in_context)) else { return Ok(0) };
+        let total = self.db.lock().map_err(err)?.thread_counts(thread, upto, target).map_err(err)?.1;
+        let mut progress = self.progress(&slug, "compact", total);
+        progress.update("waiting");
         for _ in 0..COMPACT_ROUNDS {
             let stretch = {
                 let db = self.db.lock().map_err(err)?;
                 let digested = db.digested(thread).map_err(err)?;
+                progress.state.done = db.thread_counts(thread, upto, digested.min(target)).map_err(err)?.1;
                 if digested >= target {
                     break;
                 }
-                life::stretch(&db.history(thread).map_err(err)?, digested).to_vec()
+                db.digest_batch(thread).map_err(err)?
             };
-            if let Err(e) = self.digest(&cfg, &slug, &name, thread, &stretch).await {
+            if let Err(e) = self.digest_batch(&cfg, &name, thread, &stretch, &mut progress).await {
                 // 已经整理好的那部分照样压掉
                 self.log_error(&format!("压缩前整理 {slug} 失败：{e}"));
                 break;
@@ -538,26 +675,44 @@ impl Engine {
         }
         let db = self.db.lock().map_err(err)?;
         let cut = target.min(db.digested(thread).map_err(err)?);
-        let n = old.iter().filter(|m| m.id <= cut).count();
+        let n = db.thread_counts(thread, upto, cut).map_err(err)?.1;
         if n == 0 {
             return Err("整理没有成功，对话没有动".into());
         }
         let summary = db.summary(thread).map_err(err)?.unwrap_or_default().1;
         db.set_summary(thread, cut, &summary).map_err(err)?;
+        drop(db);
+        progress.state.done = n;
+        progress.update(if cut == target { "done" } else { "partial" });
         Ok(n)
     }
 
     /// 整理一段（见 `life::stretch`）：一次调用写长期记忆、完整记录、摘要和她的状态，再记下整理到了哪。
     /// 调用方负责占着这个角色，免得同时整理两次、或者整理到一半被清空
     async fn digest(&self, cfg: &Config, slug: &str, name: &str, thread: i64, stretch: &[Message]) -> Result<(), String> {
-        let Some(last) = stretch.last().map(|m| m.id) else { return Ok(()) };
-        let summary = self.db.lock().map_err(err)?.summary(thread).map_err(err)?.unwrap_or_default().1;
-        let out = background!(self, cfg, |c| life::digest(&c, &self.dir, slug, name, &summary, stretch))?;
-        let db = self.db.lock().map_err(err)?;
-        db.set_digested(thread, last).map_err(err)?;
-        if let Some(summary) = out.summary {
-            db.set_summary_text(thread, &summary).map_err(err)?;
+        let mut progress = self.progress(slug, "memory", stretch.len());
+        let result = self.digest_batch(cfg, name, thread, stretch, &mut progress).await;
+        if result.is_ok() {
+            progress.state.done = stretch.len();
+            progress.update("done");
+        } else {
+            progress.update("failed");
         }
+        result
+    }
+
+    async fn digest_batch(&self, cfg: &Config, name: &str, thread: i64, stretch: &[Message], progress: &mut Progress<'_>) -> Result<(), String> {
+        let Some(last) = stretch.last().map(|m| m.id) else { return Ok(()) };
+        progress.state.batch = stretch.len();
+        progress.update("waiting");
+        let summary = self.db.lock().map_err(err)?.summary(thread).map_err(err)?.unwrap_or_default().1;
+        let out = background!(self, cfg, |c| {
+            progress.update("generating");
+            life::digest(&c, &self.dir, &progress.state.role, name, &summary, stretch)
+        })?;
+        progress.update("saving");
+        let db = self.db.lock().map_err(err)?;
+        db.commit_digest(thread, last, out.summary.as_deref()).map_err(err)?;
         Ok(())
     }
 
@@ -571,7 +726,11 @@ impl Engine {
             return Err("她正在回复或者在整理，等一会儿再清".into());
         };
         let db = self.db.lock().map_err(err)?;
-        let n = db.clear(db.main_thread(&slug).map_err(err)?).map_err(err)?;
+        let thread = db.main_thread(&slug).map_err(err)?;
+        if db.has_running_jobs(thread).map_err(err)? {
+            return Err("仍有后台任务，请先等待完成或取消".into());
+        }
+        let n = db.clear(thread).map_err(err)?;
         let _ = std::fs::remove_file(tool::plan_file(&self.dir, &slug));
         if memory {
             // 她的日子和心情、惦记的事也是跟着这段关系来的，一起清
@@ -582,6 +741,43 @@ impl Engine {
             }
         }
         Ok(n)
+    }
+
+    pub fn create_role(&self, slug: &str, files: &[(String, String)], restore: bool) -> Result<(), String> {
+        let _guard = self.try_hold_exclusive(slug, format!("create:{slug}"))?.ok_or("角色正忙")?;
+        let db = self.db.lock().map_err(err)?;
+        let prior = tool::plan_file(&self.dir, slug).exists()
+            || db.has_role(slug).map_err(err)?
+            || ["memory", "life", "images", "files"].iter().any(|d| self.dir.join(d).join(slug).exists())
+            || schedule::list(&self.dir)?.iter().any(|e| e.role == slug);
+        if prior && !restore {
+            return Err("已有历史数据，请使用新的目录名，或明确选择恢复原角色".into());
+        }
+        role::create(&self.dir, slug, files).map_err(err)
+    }
+
+    pub fn delete_role(&self, slug: &str) -> Result<(), String> {
+        let _guard = self.try_hold_exclusive(slug, format!("delete:{slug}"))?.ok_or("角色正忙")?;
+        let db = self.db.lock().map_err(err)?;
+        let thread = db.main_thread(slug).map_err(err)?;
+        if db.has_running_jobs(thread).map_err(err)? {
+            return Err("请先结束该角色的后台任务".into());
+        }
+        role::delete(&self.dir, slug).map_err(err)
+    }
+
+    async fn role_turn(&self, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.role_turns.lock().unwrap_or_else(|e| e.into_inner()).entry(slug.into()).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    async fn local_turn(&self, cfg: &Config) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let worker = cfg.worker();
+        if !cfg.orchestrator_model.is_empty() || agent::is_local_url(&cfg.base_url) || worker.is_some_and(|w| agent::is_local_url(&w.base_url)) {
+            Some(self.turn.lock().await)
+        } else {
+            None
+        }
     }
 
     /// 停止编号是 `key` 的那一轮（排着队的也停）。没有就什么都不做
@@ -595,20 +791,48 @@ impl Engine {
     fn hold(&self, slug: &str, key: String) -> Result<(Arc<Cancel>, Running<'_>), String> {
         let id = self.next_busy.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(Cancel::default());
-        self.running.lock().map_err(err)?.push(Busy { id, slug: slug.to_string(), key, cancel: cancel.clone() });
+        let mut active = self.running.lock().map_err(err)?;
+        for busy in active.iter().filter(|b| b.slug == slug) {
+            match busy.activity {
+                Activity::Exclusive => return Err("角色正在重置、创建、删除或手动压缩，请稍后再试".into()),
+                Activity::Automatic => busy.cancel.cancel(),
+                Activity::Turn => {}
+            }
+        }
+        active.push(Busy { id, slug: slug.to_string(), key, cancel: cancel.clone(), activity: Activity::Turn });
         Ok((cancel, Running(self, id)))
     }
 
     /// 原子检查该角色空闲并登记：忙就返回 None，消除 `busy()` 与 `hold()` 之间的竞态窗口
     fn try_hold_exclusive(&self, slug: &str, key: String) -> Result<Option<(Arc<Cancel>, Running<'_>)>, String> {
+        self.try_idle(slug, key, Activity::Exclusive)
+    }
+
+    fn try_idle(&self, slug: &str, key: String, activity: Activity) -> Result<Option<(Arc<Cancel>, Running<'_>)>, String> {
         let mut m = self.running.lock().map_err(err)?;
         if m.iter().any(|b| b.slug == slug) {
             return Ok(None);
         }
         let id = self.next_busy.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(Cancel::default());
-        m.push(Busy { id, slug: slug.to_string(), key, cancel: cancel.clone() });
+        m.push(Busy { id, slug: slug.to_string(), key, cancel: cancel.clone(), activity });
         Ok(Some((cancel, Running(self, id))))
+    }
+
+    /// 新消息可打断自动整理的模型等待。同步写回仍在角色锁内完成，取消不计入失败冷却。
+    async fn automatic(&self, slug: &str, work: impl std::future::Future<Output = Result<(), String>>) -> Result<(), String> {
+        use futures_util::future::{select, Either};
+        use std::pin::pin;
+        let Some((cancel, _running)) = self.try_idle(slug, format!("tend:{slug}"), Activity::Automatic)? else { return Ok(()) };
+        let job = async {
+            let _role = self.role_turn(slug).await;
+            work.await
+        };
+        let stopped = pin!(cancel.cancelled());
+        match select(stopped, pin!(job)).await {
+            Either::Left(_) => Ok(()),
+            Either::Right((result, _)) => result,
+        }
     }
 
     /// 这个角色有没有正在进行或排着队的事
@@ -619,6 +843,63 @@ impl Engine {
     /// 有没有用户发来、正在回复或排着队的话
     fn replying(&self) -> bool {
         self.running.lock().is_ok_and(|m| m.iter().any(|b| !b.key.starts_with("speak:") && !b.key.starts_with("tend:")))
+    }
+
+    /// 旧对话只提供备选文本，避免已经整理或被后续对话引用的内容被改写。
+    pub async fn regenerate(&self, key: &str, slug: &str, id: i64, model: Option<&str>, mut emit: impl FnMut(agent::Event)) -> Result<Option<Message>, String> {
+        let (cancel, _running) = self.hold(slug, key.into())?;
+        let _role = self.role_turn(slug).await;
+        let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let _turn = self.local_turn(&cfg).await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let persona = role::persona(&self.dir, slug).map_err(err)?;
+        let (thread, mut prior, mut messages, preview) = {
+            let db = self.db.lock().map_err(err)?;
+            let thread = db.main_thread(slug).map_err(err)?;
+            let prior = db
+                .history_page(thread, Some(id.saturating_add(1)), "", 1)
+                .map_err(err)?
+                .pop()
+                .filter(|m| m.id == id && m.sender == "assistant" && m.channel == "role" && m.in_context && m.tools.is_empty() && m.steps.is_empty())
+                .ok_or("只能重新生成普通对话，工具任务请单独重试")?;
+            let history = db.context_history(thread, id, cfg.history_budget).map_err(err)?;
+            let user = history.last().filter(|m| m.sender == "user" && m.channel == "role").ok_or("没有对应的用户消息")?;
+            let latest = db.history_page(thread, None, "", 1).map_err(err)?.pop();
+            let preview = latest.is_none_or(|m| m.id != id)
+                || db.digested(thread).map_err(err)? >= id
+                || db.summary(thread).map_err(err)?.is_some_and(|(upto, _)| upto >= user.id);
+            let messages = if preview {
+                let rules = profile::load_rules(&self.dir);
+                let extras = context::Extras { extra_rules: &rules, ..Default::default() };
+                let prompt = context::with_user(&persona.role.prompt, &profile::load(&self.dir));
+                let budget = context::fit_budget(cfg.history_budget, cfg.context_limit, context::estimate_tokens(&prompt) + context::estimate_tokens(&rules));
+                context::assemble(&prompt, &history, budget, &extras)
+            } else {
+                self.prepare(&db, &cfg, &persona, thread, &history, cfg.history_budget)?.0
+            };
+            (thread, prior, messages, preview)
+        };
+        agent::flatten_tools(&mut messages);
+        let reply = crate::llm::stream(&cfg, &messages, &[], cancel.cancelled(), |s| {
+            if !preview {
+                emit(agent::Event::Delta(s));
+            }
+        })
+        .await
+        .map_err(err)?;
+        if reply.cancelled || cancel.is_cancelled() || reply.text.trim().is_empty() {
+            return Ok(None);
+        }
+        if preview {
+            prior.content = reply.text;
+            prior.in_context = false;
+            return Ok(Some(prior));
+        }
+        let mut db = self.db.lock().map_err(err)?;
+        let msg = db.replace_reply(thread, id, &reply.text, &model_name(&cfg)).map_err(err)?;
+        Ok(Some(msg))
     }
 
     /// 用户说了一句，她回一轮。排到了才开始，用户这句话也是排到了才存，免得插到前一轮的回复前面。
@@ -635,6 +916,7 @@ impl Engine {
         model: Option<&str>,
         images: &[String],
         thinking: Option<bool>,
+        chat_only: bool,
         approver: &A,
         spawner: &dyn Spawn,
         on_event: impl FnMut(agent::Event),
@@ -648,7 +930,9 @@ impl Engine {
         let (cancel, _running) = self.hold(&role.slug, key.to_string())?;
         // 外部 MCP 清单放在拿全局 `turn` 锁之前查询并响应取消，避免失效 MCP 服务卡死全部对话
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
-        let mcp_tools = {
+        let mcp_tools = if chat_only {
+            vec![]
+        } else {
             use futures_util::future::{select, Either};
             use std::pin::pin;
             match select(pin!(mcp::catalog(&cfg.mcp, false)), pin!(cancel.cancelled())).await {
@@ -656,26 +940,40 @@ impl Engine {
                 Either::Right(_) => return Ok(None),
             }
         };
-        let _turn = self.turn.lock().await;
+        let _role = self.role_turn(slug).await;
         if cancel.is_cancelled() {
             return Ok(None);
         }
         // 拿到队锁后再读一次配置，确保排队期间改的设置生效
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
         // 模型没标可以开关思考，就一个字都不多发
+        let _turn = self.local_turn(&cfg).await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
-        let cfg = cfg.with_thinking(thinking.filter(|_| switchable));
+        let mut cfg = cfg.with_thinking(thinking.filter(|_| switchable));
+        let mut selected = model;
+        if !agent::is_local_url(&cfg.base_url) && skill::invoked(text).is_some_and(|name| skill::read(&self.dir, name).is_ok()) {
+            selected = None;
+            cfg = cfg.worker().filter(|w| agent::is_local_url(&w.base_url)).ok_or("显式技能需要本机主模型或本机办事模型")?;
+        }
 
         // 锁只在同步段内持有，不跨 await
         let (thread, messages, tidy_thread, attached, preload, taint) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
-            let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n)).collect::<crate::Result<Vec<_>>>().map_err(err)?;
+            let paths = images
+                .iter()
+                .enumerate()
+                .map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n))
+                .collect::<crate::Result<Vec<_>>>()
+                .map_err(err)?;
             let sent = db.append(thread, "user", text).map_err(err)?;
             if !paths.is_empty() {
                 db.set_images(sent.id, &paths).map_err(err)?;
             }
-            let history = db.history(thread).map_err(err)?;
+            let history = db.context_history(thread, i64::MAX, cfg.history_budget).map_err(err)?;
             let (messages, budget) = self.prepare(&db, &cfg, &persona, thread, &history, cfg.history_budget)?;
             let upto = db.summary(thread).map_err(err)?.map_or(0, |s| s.0);
             // 有消息已经挤出窗口、还没整理过：回复之后再现查库整理，不等用户停下来
@@ -683,46 +981,37 @@ impl Engine {
             let live = context::live(&history, upto);
             let left = live[..context::window_start(live, budget)].iter().any(|m| m.id > digested);
             let tidy_thread = left.then_some(thread);
-            // 用户最近发来的图：她画图时可以拿来当参考图。和发给模型看的是同一条（见 context）
-            let attached = history.iter().rev().find(|m| m.in_context && m.sender == "user" && !m.images.is_empty()).map(|m| m.images.clone()).unwrap_or_default();
+            let attached = db.latest_upload(thread, false, None).map_err(err)?;
             let preload = recent_tool_groups(&history);
             (thread, messages, tidy_thread, attached, preload, recent_taint(&history))
         };
 
         // 工具按需加载：闲聊时只带核心工具，办事时模型自己 load_tools；最近用过的分组先带上
-        let tools = Tools::new(&cfg, &self.images, approver, &self.dir).for_role(&role.slug).in_background(spawner).with_mcp(&mcp_tools).with_attached(&attached).lazy(&preload).tainted(taint.0, taint.1).seen_urls(taint.2);
-        let definitions = tools.definitions();
+        let tools = Tools::new(&cfg, &self.images, approver, &self.dir)
+            .for_role(&role.slug)
+            .journal(&self.db, thread)
+            .in_background(spawner)
+            .with_mcp(&mcp_tools)
+            .with_attached(&attached)
+            .lazy(&preload)
+            .tainted(taint.0, taint.1)
+            .seen_urls(taint.2);
+        let definitions = if chat_only { vec![] } else { tools.definitions() };
         let outcome = agent::respond(&cfg, &role.name, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
         // 一个字都没说就被停止：不存回复；但已经执行过的工具（写了文件、记了东西）要留下记录，
         // 不然资料库里看不到，下一轮她也不知道自己做过
-        if outcome.text.is_empty() {
-            if !outcome.calls.is_empty() {
-                let db = self.db.lock().map_err(err)?;
-                let message = db.append(thread, "assistant", "（停止了）").map_err(err)?;
-                db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-                db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            }
+        let stopped = outcome.text.is_empty();
+        if stopped && outcome.calls.is_empty() {
             return Ok(None);
         }
-
-        let message = {
-            let db = self.db.lock().map_err(err)?;
-            let mut message = db.append(thread, "assistant", &outcome.text).map_err(err)?;
-            db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-            // 选了哪个就记哪个：同一个模型配了两个名字（比如带不带思考）时，按名字分得开
-            message.model = model.map_or_else(|| model_name(&cfg), String::from);
-            db.set_model(message.id, &message.model).map_err(err)?;
-            message.tools = outcome.calls;
-            db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            message.steps = outcome.steps;
-            if !outcome.thinking.is_empty() {
-                db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
-                message.thinking = outcome.thinking;
-            }
-            message
-        };
+        let label = selected.map_or_else(|| model_name(&cfg), String::from);
+        let message = self.db.lock().map_err(err)?.save_reply(thread, "role", label, outcome, None).map_err(err)?;
+        if stopped {
+            return Ok(None);
+        }
         let after = AfterReply {
-            history: if cfg.suggest { Some(self.db.lock().map_err(err)?.history(thread).map_err(err)?) } else { None },
+            limits: persona.limits,
+            history: if cfg.suggest { Some(self.db.lock().map_err(err)?.suggestion_history(thread).map_err(err)?) } else { None },
             tidy_thread,
             slug: role.slug.clone(),
             name: role.name.clone(),
@@ -756,7 +1045,13 @@ impl Engine {
         }
         let (cancel, _running) = self.hold(&role.slug, key.to_string())?;
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
-        let mcp_tools = {
+        let draft = text.split_whitespace().next() == Some("/prompt");
+        if draft && text.trim() == "/prompt" && images.is_empty() {
+            return Err("请描述想要的画面".into());
+        }
+        let mcp_tools = if draft {
+            vec![]
+        } else {
             use futures_util::future::{select, Either};
             use std::pin::pin;
             match select(pin!(mcp::catalog(&cfg.mcp, false)), pin!(cancel.cancelled())).await {
@@ -764,69 +1059,58 @@ impl Engine {
                 Either::Right(_) => return Ok(None),
             }
         };
-        let _turn = self.turn.lock().await;
+        let _role = self.role_turn(slug).await;
         if cancel.is_cancelled() {
             return Ok(None);
         }
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let _turn = self.local_turn(&cfg).await;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let switchable = cfg.models.iter().any(|m| m.thinking && m.model == cfg.model && m.base_url == cfg.base_url);
         let cfg = cfg.with_thinking(thinking.filter(|_| switchable));
 
         let (thread, messages, looks, mem_idx, attached, preload, taint) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
-            let paths = images.iter().enumerate().map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n)).collect::<crate::Result<Vec<_>>>().map_err(err)?;
+            let paths = images
+                .iter()
+                .enumerate()
+                .map(|(n, data)| library::save_upload(&self.dir, &role.slug, data, n))
+                .collect::<crate::Result<Vec<_>>>()
+                .map_err(err)?;
             let sent = db.append_with(thread, "user", text, "narrator", false).map_err(err)?;
             if !paths.is_empty() {
                 db.set_images(sent.id, &paths).map_err(err)?;
             }
-            let history = db.history(thread).map_err(err)?;
-            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, None, true);
-            let attached = history
-                .iter()
-                .rev()
-                .find(|m| (m.in_context || m.channel == "narrator") && m.sender == "user" && !m.images.is_empty())
-                .map(|m| m.images.clone())
-                .unwrap_or_default();
+            let history = db.scene_history(thread, None, true).map_err(err)?;
+            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, None, true, draft);
+            let attached = db.latest_upload(thread, true, None).map_err(err)?;
             let preload = recent_tool_groups_filtered(&history, true);
             (thread, messages, looks, mem_idx, attached, preload, recent_taint_filtered(&history, true))
         };
 
         let tools = Tools::new(&cfg, &self.images, approver, &self.dir)
             .for_role(&role.slug)
+            .journal(&self.db, thread)
             .in_background(spawner)
             .with_mcp(&mcp_tools)
             .with_attached(&attached)
             .lazy(&preload)
             .tainted(taint.0, taint.1)
             .seen_urls(taint.2);
-        let definitions = tools.definitions();
+        let definitions = if draft { vec![] } else { tools.definitions() };
         let outcome = agent::respond_narrator(&cfg, &role.name, &looks, &mem_idx, messages, &definitions, &cancel, tools, on_event).await.map_err(err)?;
-        if outcome.text.is_empty() {
-            if !outcome.calls.is_empty() {
-                let db = self.db.lock().map_err(err)?;
-                let message = db.append_with(thread, "assistant", "（停止了）", "narrator", false).map_err(err)?;
-                db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-                db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            }
+        let stopped = outcome.text.is_empty();
+        if stopped && outcome.calls.is_empty() {
             return Ok(None);
         }
-
-        let message = {
-            let db = self.db.lock().map_err(err)?;
-            let mut message = db.append_with(thread, "assistant", &outcome.text, "narrator", false).map_err(err)?;
-            db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-            message.model = model.map_or_else(|| model_name(&cfg), String::from);
-            db.set_model(message.id, &message.model).map_err(err)?;
-            message.tools = outcome.calls;
-            db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            message.steps = outcome.steps;
-            if !outcome.thinking.is_empty() {
-                db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
-                message.thinking = outcome.thinking;
-            }
-            message
-        };
+        let label = model.map_or_else(|| model_name(&cfg), String::from);
+        let message = self.db.lock().map_err(err)?.save_reply(thread, "narrator", label, outcome, None).map_err(err)?;
+        if stopped {
+            return Ok(None);
+        }
         Ok(Some(message))
     }
 
@@ -846,25 +1130,24 @@ impl Engine {
         let persona = role::persona(&self.dir, slug).map_err(err)?;
         let role = &persona.role;
         let (cancel, _running) = self.hold(&role.slug, key.to_string())?;
-        let _turn = self.turn.lock().await;
+        let _role = self.role_turn(slug).await;
         if cancel.is_cancelled() {
             return Ok(());
         }
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
+        let _turn = self.local_turn(&cfg).await;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let (messages, looks, mem_idx, attached) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
-            let history = db.history(thread).map_err(err)?;
+            let history = db.scene_history(thread, Some(message_id), false).map_err(err)?;
             if !history.iter().any(|m| m.id == message_id) {
                 return Err("找不到要画的那条消息".into());
             }
-            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, Some(message_id), false);
-            let attached = history
-                .iter()
-                .rev()
-                .find(|m| m.id <= message_id && m.in_context && m.sender == "user" && !m.images.is_empty())
-                .map(|m| m.images.clone())
-                .unwrap_or_default();
+            let (messages, looks, mem_idx) = self.prepare_narrator_context(&cfg, &persona, &history, Some(message_id), false, false);
+            let attached = db.latest_upload(thread, false, Some(message_id)).map_err(err)?;
             (messages, looks, mem_idx, attached)
         };
         // generate_image 是核心工具，无需联网查 MCP 或展开其他分组
@@ -899,7 +1182,17 @@ impl Engine {
         let role = &persona.role;
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model.filter(|m| !m.trim().is_empty()))).map_err(err)?;
         let looks = agent::section(&role.prompt, "Pictures");
-        let mem_idx = memory::index(&memory::dir(&self.dir, &role.slug));
+        let mut mem_idx = memory::index(&memory::dir(&self.dir, &role.slug));
+        if agent::is_local_url(&cfg.base_url) {
+            let db = self.db.lock().map_err(err)?;
+            let thread = db.main_thread(slug).map_err(err)?;
+            let summary = db.summary(thread).map_err(err)?.unwrap_or_default().1;
+            for (label, text) in [("User profile", profile::load(&self.dir)), ("Summary", summary)] {
+                if !text.is_empty() {
+                    mem_idx.push_str(&format!("\n{label} (only if requested): {text}", text = text.chars().take(800).collect::<String>()));
+                }
+            }
+        }
         let words = image::prompt_words(cfg.image.active_model());
         agent::refine_image_prompt(&cfg, &role.name, &looks, &mem_idx, current_prompt, current_zh, instruction, words).await
     }
@@ -939,7 +1232,7 @@ impl Engine {
                 Either::Right(_) => return Ok(None),
             }
         };
-        let _turn = self.turn.lock().await;
+        let _role = self.role_turn(slug).await;
         if cancel.is_cancelled() {
             return Ok(None);
         }
@@ -948,23 +1241,24 @@ impl Engine {
         let switchable = speak_base.models.iter().any(|m| m.thinking && m.model == speak_base.model && m.base_url == speak_base.base_url);
         let speak_cfg = speak_base.with_thinking(thinking.filter(|_| switchable));
         let worker_cfg = raw_cfg.with_model(worker_model.filter(|m| !m.trim().is_empty()).or(main_model)).map_err(err)?.quick();
+        let _turn = if agent::is_local_url(&worker_cfg.base_url) || agent::is_local_url(&speak_cfg.base_url) { Some(self.turn.lock().await) } else { None };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let worker_label = format!("{} {}", if agent::is_local_url(&worker_cfg.base_url) { "本机" } else { "外面" }, worker_cfg.model);
 
         let (thread, messages, attached, preload, taint, last_user) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(&role.slug).map_err(err)?;
-            let history = db.history(thread).map_err(err)?;
+            let history =
+                if narrator { db.scene_history(thread, anchor_message_id, true) } else { db.context_history(thread, i64::MAX, speak_cfg.history_budget) }
+                    .map_err(err)?;
             let messages = if narrator {
-                self.prepare_narrator_context(&speak_cfg, &persona, &history, anchor_message_id, true).0
+                self.prepare_narrator_context(&speak_cfg, &persona, &history, anchor_message_id, true, false).0
             } else {
                 self.prepare(&db, &speak_cfg, &persona, thread, &history, speak_cfg.history_budget)?.0
             };
-            let attached = history
-                .iter()
-                .rev()
-                .find(|m| (m.in_context || (narrator && m.channel == "narrator")) && m.sender == "user" && !m.images.is_empty())
-                .map(|m| m.images.clone())
-                .unwrap_or_default();
+            let attached = db.latest_upload(thread, narrator, anchor_message_id).map_err(err)?;
             let preload = recent_tool_groups_filtered(&history, narrator);
             let last_user = history.iter().rev().find(|m| m.sender == "user" && m.in_context).map(|m| m.content.clone()).unwrap_or_default();
             (thread, messages, attached, preload, recent_taint_filtered(&history, narrator), last_user)
@@ -972,6 +1266,7 @@ impl Engine {
 
         let tools = Tools::new(&speak_cfg, &self.images, approver, &self.dir)
             .for_role(&role.slug)
+            .journal(&self.db, thread)
             .in_background(spawner)
             .with_mcp(&mcp_tools)
             .with_attached(&attached)
@@ -980,52 +1275,30 @@ impl Engine {
             .tainted(taint.0, taint.1)
             .seen_urls(taint.2);
         let definitions = tools.definitions();
-        let outcome = agent::run_task(&worker_cfg, &speak_cfg, messages, &task, &worker_label, &definitions, &cancel, tools, on_event).await.map_err(err)?;
-        // 非取消情况下把原历史消息里对应的失败步骤标为已重试，避免原条一直挂着红警告
-        if !outcome.cancelled {
-            if let (Some(mid), Some(idx)) = (source_message_id, source_step_index) {
-                let note = if outcome.calls.is_empty() {
-                    format!("已用 {worker_label} 重试（仍未执行）")
-                } else {
-                    format!("已用 {worker_label} 重试并执行")
-                };
-                if let Ok(db) = self.db.lock() {
-                    let _ = db.resolve_step(mid, idx, &note);
-                }
-            }
+        let mut outcome =
+            agent::run_task(&worker_cfg, &speak_cfg, messages, &task, &worker_label, &definitions, &cancel, tools, on_event).await.map_err(err)?;
+        let resolved = source_message_id.zip(source_step_index).filter(|_| !outcome.cancelled).map(|(mid, idx)| {
+            let status = if outcome.calls.is_empty() { "（仍未执行）" } else { "并执行" };
+            (mid, idx, format!("已用 {worker_label} 重试{status}"))
+        });
+        if narrator {
+            outcome.text = agent::strip_narrator_prefix(&outcome.text).to_string();
         }
-        let (channel, in_context) = if narrator { ("narrator", false) } else { ("role", true) };
-        let final_text = if narrator { agent::strip_narrator_prefix(&outcome.text).to_string() } else { outcome.text };
-        if final_text.is_empty() {
-            if !outcome.calls.is_empty() {
-                let db = self.db.lock().map_err(err)?;
-                let message = db.append_with(thread, "assistant", "（停止了）", channel, in_context).map_err(err)?;
-                db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-                db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            }
+        let stopped = outcome.text.is_empty();
+        if stopped && outcome.calls.is_empty() {
             return Ok(None);
         }
-
-        let message = {
-            let db = self.db.lock().map_err(err)?;
-            let mut message = db.append_with(thread, "assistant", &final_text, channel, in_context).map_err(err)?;
-            db.add_tool_calls(message.id, &outcome.calls).map_err(err)?;
-            message.model = main_model.map_or_else(|| model_name(&speak_cfg), String::from);
-            db.set_model(message.id, &message.model).map_err(err)?;
-            message.tools = outcome.calls;
-            db.set_steps(message.id, &outcome.steps).map_err(err)?;
-            message.steps = outcome.steps;
-            if !outcome.thinking.is_empty() {
-                db.set_thinking(message.id, &outcome.thinking).map_err(err)?;
-                message.thinking = outcome.thinking;
-            }
-            message
-        };
+        let label = main_model.map_or_else(|| model_name(&speak_cfg), String::from);
+        let message = self.db.lock().map_err(err)?.save_reply(thread, if narrator { "narrator" } else { "role" }, label, outcome, resolved).map_err(err)?;
+        if stopped {
+            return Ok(None);
+        }
         let after = if narrator {
             None
         } else {
             Some(AfterReply {
-                history: if speak_cfg.suggest { Some(self.db.lock().map_err(err)?.history(thread).map_err(err)?) } else { None },
+                limits: persona.limits,
+                history: if speak_cfg.suggest { Some(self.db.lock().map_err(err)?.suggestion_history(thread).map_err(err)?) } else { None },
                 tidy_thread: None,
                 slug: role.slug.clone(),
                 name: role.name.clone(),
@@ -1064,18 +1337,12 @@ impl Engine {
         let attached = if use_attached {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(role_slug).map_err(err)?;
-            let history = db.history(thread).map_err(err)?;
-            history
-                .iter()
-                .rev()
-                .find(|m| (m.in_context || m.channel == "narrator") && m.sender == "user" && !m.images.is_empty())
-                .map(|m| m.images.iter().filter(|p| Path::new(p).is_file()).cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
+            db.latest_upload(thread, true, anchor_message_id).map_err(err)?.into_iter().filter(|p| Path::new(p).is_file()).collect()
         } else {
             vec![]
         };
-        let own = if with_me { role::refs(&self.dir, role_slug) } else { vec![] };
-        let refs = if !attached.is_empty() { attached.clone() } else { own.clone() };
+        let ref_groups = if with_me && attached.is_empty() { role::ref_groups(&self.dir, role_slug, &format!("{prompt} {prompt_zh}")) } else { vec![] };
+        let refs = ref_groups.first().map_or_else(|| attached.iter().take(4).cloned().collect(), |g| g.paths.clone());
         let size = size.filter(|s| image::known_size(s));
         let resolution = resolution.filter(|r| image::RESOLUTIONS.contains(&r.as_str()));
         let prompt_zh = prompt_zh.trim().to_string();
@@ -1087,10 +1354,10 @@ impl Engine {
         if use_attached || with_me {
             let mut said = vec![];
             if use_attached {
-                said.push(if attached.is_empty() { "对话里没有找到你发的图".into() } else { format!("你发的 {} 张", attached.len()) });
+                said.push(if attached.is_empty() { "对话里没有找到你发的图".into() } else { format!("你发的 {} 张", refs.len()) });
             }
             if with_me && attached.is_empty() {
-                said.push(if own.is_empty() { "这个角色还没有放参考图".into() } else { format!("她的 {} 张", own.len()) });
+                said.push(if refs.is_empty() { "这个角色还没有放参考图".into() } else { format!("她的 {} 张", refs.len()) });
             }
             if !image::takes_refs(cfg.image.active_model()) {
                 said.push(format!("当前模型 {} 用不了参考图，会被忽略", cfg.image.active_model()));
@@ -1098,6 +1365,7 @@ impl Engine {
             lines.push(("参考图".to_string(), said.join("；")));
         }
 
+        lines.push(cfg.image.destination_line());
         let card = Card {
             tool: "generate_image".into(),
             title: "画图".into(),
@@ -1105,6 +1373,7 @@ impl Engine {
             risk: Risk::External,
             can_always: false,
             editable: true,
+            ref_groups: if image::takes_refs(cfg.image.active_model()) { ref_groups } else { vec![] },
             sizes: image::SIZES.iter().map(|(v, _, n)| (v.to_string(), n.to_string())).collect(),
             size: size.clone().unwrap_or_else(|| cfg.image.size.clone()),
             resolutions: if image::is_api(&cfg.image.model) { image::RESOLUTIONS.map(String::from).to_vec() } else { vec![] },
@@ -1117,8 +1386,9 @@ impl Engine {
             size,
             resolution,
             refs,
-            confirm: Some(card),
-            orig_prompt: prompt.to_string(),
+            confirm: Some(Box::new(card)),
+            job_id: uuid::Uuid::new_v4().to_string(),
+            destination: cfg.image.destination(),
             anchor_message_id,
         })
     }
@@ -1135,80 +1405,190 @@ impl Engine {
         db.resolve_tool_error(message_id, tool_index, note).map_err(err)
     }
 
+    /// 重启只查询已知任务号，绝不重新提交提示词或参考图。
+    pub async fn resume_cloud_image(&self, job: &crate::db::CloudJob, cancel: &Cancel) -> Result<JobOutcome, String> {
+        use futures_util::future::{select, Either};
+        use std::pin::pin;
+        let _guard = self.hold(&job.role, format!("recover:{}", job.id))?;
+        if !self.db.lock().map_err(err)?.owns_cloud_job(job).map_err(err)? {
+            return Err("原任务已失效".into());
+        }
+        let query = async {
+            let cfg = config::load(&self.dir)?.image;
+            if !image::is_api(&cfg.model) || cfg.model != job.model || cfg.api_url != job.endpoint {
+                Err(crate::Error::Msg("生图服务或模型已更换，未查询原任务。恢复原配置后重启可继续查询".into()))
+            } else if job.role.is_empty() || !job.role.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+                Err(crate::Error::Msg("角色目录名不对".into()))
+            } else {
+                image::apimart::collect(&self.dir.join("images").join(&job.role), &cfg, &job.remote_id).await
+            }
+        };
+        let result = match select(pin!(cancel.cancelled()), pin!(query)).await {
+            Either::Left(_) => Err(crate::Error::Msg("已停止等待，云端任务可能仍在运行".into())),
+            Either::Right((result, _)) => result,
+        };
+        let image = result.as_ref().ok().map(|img| img.path.clone());
+        let resume_on_restart = matches!(&result, Err(e) if !matches!(e, crate::Error::ImageRejected(_)));
+        let error = result.err().map(|e| if resume_on_restart { format!("云端任务可继续查询。{e}") } else { e.to_string() });
+        let record = ToolRecord {
+            name: "generate_image".into(),
+            args: job.args.clone(),
+            image: image.clone(),
+            confirmed: true,
+            status: if error.is_some() { "error" } else { "ok" }.into(),
+            result: error.clone().unwrap_or_else(|| "The image was generated.".into()),
+        };
+        let db = self.db.lock().map_err(err)?;
+        if !db.owns_cloud_job(job).map_err(err)? {
+            if let Some(path) = &image {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err("原任务已失效".into());
+        }
+        let thread = db.main_thread(&job.role).map_err(err)?;
+        let message_id = db.settle_image(thread, Some(&job.id), None, &record).map_err(err)?;
+        if !resume_on_restart {
+            db.finish_job(&job.id).map_err(err)?;
+        }
+        Ok(JobOutcome { image, message_id, error, resume_on_restart })
+    }
+
     /// 在后台做一件事：
     /// - 画图（`Job::Image`）：不调 LLM 插话、不往对话末尾插入新消息，而是原地把成品图/报错回挂到发起它的原消息下，由界面轻量提醒；
     /// - 帮手（`Job::Task`）：产出文字报告，做完后仍由角色用自己的口吻转述给用户。
-    pub async fn run_job(&self, slug: &str, model: Option<&str>, job: &Job) -> Result<JobOutcome, String> {
+    pub async fn run_cancellable_job(&self, slug: &str, model: Option<&str>, job: &Job, cancel: &Cancel) -> Result<Option<JobOutcome>, String> {
+        use futures_util::future::{select, Either};
+        use std::pin::pin;
+        // 只取消等待服务的阶段。拿到结果后，无论何时收到取消，都完成同一次回写。
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let _guard = self.hold(slug, format!("job:{}", job.id()))?;
         let cfg = config::load(&self.dir).and_then(|c| c.with_model(model)).map_err(err)?;
         match job {
-            Job::Image { prompt, size, refs, resolution, orig_prompt, anchor_message_id, .. } => {
+            Job::Image { prompt, size, refs, resolution, job_id, destination, confirm, anchor_message_id, .. } => {
                 let req = ImageRequest { prompt: prompt.clone(), size: size.clone(), seed: None, refs: refs.clone(), resolution: resolution.clone() };
-                let (result, image) = match image::generate(&self.images, &cfg.image, &req, slug).await.map(|v| v.into_iter().next()) {
+                let mut submitting = false;
+                let mut checkpointed = false;
+                let generated = if destination != &cfg.image.destination() || (confirm.is_none() && !cfg.image.local_only()) {
+                    Err(crate::Error::Msg("生图服务或模型已变更，请重新确认后再画".into()))
+                } else {
+                    let generate = async {
+                        if !image::is_api(&cfg.image.model) {
+                            return image::generate(&self.images, &cfg.image, &req, slug).await;
+                        }
+                        if slug.is_empty() || !slug.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+                            return Err(crate::Error::Msg("角色目录名不对".into()));
+                        }
+                        if cfg.image.api_key.trim().is_empty() {
+                            return Err(crate::Error::Msg("请先配置生图密钥".into()));
+                        }
+                        self.db.lock().map_err(|_| crate::Error::Msg("无法登记生图请求".into()))?.mark_submitting(job_id)?;
+                        submitting = true;
+                        let task = image::apimart::submit(&cfg.image, &req).await?;
+                        self.db.lock().map_err(|_| crate::Error::Msg("无法保存云端任务号".into()))?.checkpoint_image(job_id, &task, &cfg.image)?;
+                        checkpointed = true;
+                        image::apimart::collect(&self.dir.join("images").join(slug), &cfg.image, &task).await.map(|img| vec![img])
+                    };
+                    match select(pin!(generate), pin!(cancel.cancelled())).await {
+                        Either::Left((output, _)) => output,
+                        Either::Right(_) => Err(crate::Error::Msg("已停止等待，服务可能仍在执行".into())),
+                    }
+                };
+                if cancel.is_cancelled() && !submitting && generated.is_err() {
+                    return Ok(None);
+                }
+                let resume_on_restart = checkpointed && matches!(&generated, Err(e) if !matches!(e, crate::Error::ImageRejected(_)));
+                let (result, image) = match generated.map(|v| v.into_iter().next()) {
                     Ok(Some(img)) => (Ok("The image was generated.".to_string()), Some(img.path)),
                     Ok(None) => (Err("the image service returned no image.".to_string()), None),
+                    Err(_) if submitting && !checkpointed => (Err("云端提交结果未知，请先到服务端核实，避免重复计费。".into()), None),
+                    Err(e) if resume_on_restart => (Err(format!("云端任务可继续查询。{e}")), None),
                     Err(e) => (Err(e.to_string()), None),
                 };
                 let record = job.record(&result, image.clone());
                 let settle_once = || -> Result<Option<i64>, String> {
                     let db = self.db.lock().map_err(err)?;
                     let thread = db.main_thread(slug).map_err(err)?;
-                    db.settle_image(thread, Some(orig_prompt.as_str()), *anchor_message_id, &record).map_err(err)
+                    db.settle_image(thread, Some(job_id.as_str()), *anchor_message_id, &record).map_err(err)
                 };
                 let mut message_id = settle_once()?;
-                // 极速失败时可能比发起它的 `reply()` 落库还早：此时才等一次 `turn` 锁再匹配，平时完全不抢聊天锁
+                // 极速失败时可能比发起它的 `reply()` 落库还早：此时才等一次角色锁再匹配，平时完全不抢聊天锁
                 if message_id.is_none() && anchor_message_id.is_none() {
-                    let _turn = self.turn.lock().await;
+                    let _role = self.role_turn(slug).await;
                     message_id = settle_once()?;
                 }
                 if let Err(e) = &result {
                     self.log_error(&format!("后台画图失败（{slug}）：{e}"));
                 }
-                Ok(JobOutcome { message_id, image, error: result.err() })
+                Ok(Some(JobOutcome { resume_on_restart, message_id, image, error: result.err() }))
             }
-            Job::Task { task } => {
+            Job::Task { task, job_id, local_only } => {
                 // 帮手和对话在同一个模型服务上（没配办事模型，或者办事模型也在本机）时排进队里，不跟对话抢；
                 // 加超时防止子代理长时间卡住导致全局队锁死锁
-                let local = cfg.worker().is_none_or(|w| w.base_url == cfg.base_url);
-                let _turn = if local { Some(self.turn.lock().await) } else { None };
-                let result = match tokio::time::timeout(std::time::Duration::from_secs(600), subagent::run(&cfg, &self.images, &self.dir, task)).await {
-                    Ok(r) => r.map_err(err),
-                    Err(_) => Err("帮手 600 秒没有做完".into()),
+                let local = *local_only || agent::is_local_url(&cfg.worker().unwrap_or_else(|| cfg.clone()).base_url);
+                let work = async {
+                    let _turn = if local { Some(self.turn.lock().await) } else { None };
+                    match tokio::time::timeout(std::time::Duration::from_secs(600), subagent::run(&cfg, &self.images, &self.dir, task, *local_only)).await {
+                        Ok(r) => r.map_err(err),
+                        Err(_) => Err("帮手 600 秒没有做完".into()),
+                    }
                 };
+                let result = match select(pin!(cancel.cancelled()), pin!(work)).await {
+                    Either::Left(_) => return Ok(None),
+                    Either::Right((result, _)) => result,
+                };
+                if *local_only && !agent::is_local_url(&cfg.base_url) {
+                    return Err("私密子任务不能由远端模型转述".into());
+                }
                 let fallback = if result.is_ok() { "好了。" } else { "没做成。" };
                 let outcome = match &result {
                     Ok(_) => "done".to_string(),
                     Err(e) => format!("failed: {}", e.chars().take(200).collect::<String>()),
                 };
-                self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, None)], fallback, None, None, Some(("delegate", None, outcome))).await?;
-                Ok(JobOutcome { message_id: None, image: None, error: result.err() })
+                self.speak(slug, &cfg, &job.notice(&result), vec![job.record(&result, None)], fallback, None, None, Some((job_id, outcome))).await?;
+                Ok(Some(JobOutcome { resume_on_restart: false, message_id: None, image: None, error: result.err() }))
             }
         }
+    }
+
+    pub async fn fail_job(&self, slug: &str, job: &Job, reason: &str) -> Result<Option<i64>, String> {
+        let _role = self.role_turn(slug).await;
+        let db = self.db.lock().map_err(err)?;
+        let thread = db.main_thread(slug).map_err(err)?;
+        let recoverable = db.cloud_jobs().map_err(err)?.iter().any(|j| j.id == job.id());
+        let mid = match job {
+            Job::Image { .. } => {
+                let detail = if recoverable { format!("云端任务可继续查询。{reason}") } else { reason.to_string() };
+                let record = job.record(&Err(detail), None);
+                db.settle_image(thread, Some(job.id()), job.anchor_message_id(), &record)
+            }
+            Job::Task { .. } => db.settle_delegate(thread, job.id(), &format!("failed: {reason}")),
+        }
+        .map_err(err)?;
+        if !recoverable {
+            db.finish_job(job.id()).map_err(err)?;
+        }
+        Ok(mid)
     }
 
     /// 用户在后台画图卡片上点了取消（或清空/删角色结案）：把原消息上的占位记录标为 cancelled，返回所属 `message_id`
     pub async fn settle_declined(&self, slug: &str, job: &Job) -> Option<i64> {
         match job {
-            Job::Image { orig_prompt, anchor_message_id: None, .. } => {
-                let decline_once = || {
-                    self.db
-                        .lock()
-                        .ok()
-                        .and_then(|db| db.main_thread(slug).and_then(|t| db.settle_image_declined(t, Some(orig_prompt.as_str()))).ok())
-                        .flatten()
-                };
+            Job::Image { job_id, anchor_message_id: None, .. } => {
+                let decline_once =
+                    || self.db.lock().ok().and_then(|db| db.main_thread(slug).and_then(|t| db.settle_image_declined(t, Some(job_id.as_str()))).ok()).flatten();
                 if let Some(mid) = decline_once() {
                     return Some(mid);
                 }
-                let _turn = self.turn.lock().await;
+                let _role = self.role_turn(slug).await;
                 decline_once()
             }
             Job::Image { anchor_message_id: Some(_), .. } => None,
-            Job::Task { .. } => {
-                let _turn = self.turn.lock().await;
-                if let Ok(db) = self.db.lock() {
-                    let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, "delegate", None, "declined by the user"));
-                }
-                None
+            Job::Task { job_id, .. } => {
+                let _role = self.role_turn(slug).await;
+                let db = self.db.lock().ok()?;
+                db.settle_delegate(db.main_thread(slug).ok()?, job_id, "cancelled").ok().flatten()
             }
         }
     }
@@ -1228,13 +1608,16 @@ impl Engine {
         fallback: &str,
         tools: Option<&'static [&'static str]>,
         unprompted: Option<i64>,
-        settle: Option<(&'static str, Option<&str>, String)>,
+        settle: Option<(&str, String)>,
     ) -> Result<Option<Message>, String> {
         let (cancel, _running) = self.hold(slug, format!("speak:{slug}"))?;
-        let _turn = self.turn.lock().await;
-        if let Some((tool, orig, outcome)) = settle {
-            if let Ok(db) = self.db.lock() {
-                let _ = db.main_thread(slug).and_then(|t| db.settle_started(t, tool, orig, &outcome));
+        let _role = self.role_turn(slug).await;
+        let _turn = self.local_turn(cfg).await;
+        if let Some((job_id, outcome)) = settle {
+            let db = self.db.lock().map_err(err)?;
+            let thread = db.main_thread(slug).map_err(err)?;
+            if db.settle_delegate(thread, job_id, &outcome).map_err(err)?.is_none() {
+                return Ok(None);
             }
         }
         if let Some(id) = unprompted {
@@ -1247,7 +1630,7 @@ impl Engine {
         let (thread, mut messages, taint) = {
             let db = self.db.lock().map_err(err)?;
             let thread = db.main_thread(slug).map_err(err)?;
-            let history = db.history(thread).map_err(err)?;
+            let history = db.context_history(thread, i64::MAX, cfg.history_budget.min(SPEAK_BUDGET)).map_err(err)?;
             (thread, self.prepare(&db, cfg, &persona, thread, &history, cfg.history_budget.min(SPEAK_BUDGET))?.0, recent_taint(&history))
         };
         // 以 user 的身份放在最后：有的模型模板不接受连着两条 assistant。通知的开头写明了它不是用户说的
@@ -1262,12 +1645,23 @@ impl Engine {
         // 没人看着：「以后不再问」和完全放手的目录都不算数，要确认的只放行 `tools` 里列的
         let deferred = Deferred(self, slug);
         let make_tools = || {
-            let t = Tools::new(cfg, &self.images, &approver, &self.dir).for_role(slug).with_mcp(&mcp_tools).unattended().tainted(taint.0, taint.1).seen_urls(taint.2.clone());
-            if self.jobs.get().is_some() { t.in_background(&deferred) } else { t }
+            let t = Tools::new(cfg, &self.images, &approver, &self.dir)
+                .for_role(slug)
+                .journal(&self.db, thread)
+                .with_mcp(&mcp_tools)
+                .unattended()
+                .tainted(taint.0, taint.1)
+                .seen_urls(taint.2.clone());
+            if self.jobs.get().is_some() {
+                t.in_background(&deferred)
+            } else {
+                t
+            }
         };
         let tools_exec = make_tools();
         let definitions = if tools_on { tools_exec.definitions() } else { vec![] };
-        let run_speak = tokio::time::timeout(SPEAK_TIMEOUT, agent::respond(cfg, &persona.role.name, messages.clone(), &definitions, &cancel, tools_exec, |_| {})).await;
+        let run_speak =
+            tokio::time::timeout(SPEAK_TIMEOUT, agent::respond(cfg, &persona.role.name, messages.clone(), &definitions, &cancel, tools_exec, |_| {})).await;
         // 主模型可能不支持看图（notice 带图报 400）：去图重试一次纯文本转述；
         // 若仍有结果（成品图、子代理报告、到点提醒）要交代，失败/超时也不丢，降级用 fallback 照常落库和推给界面
         let mut outcome = match run_speak {
@@ -1301,17 +1695,8 @@ impl Engine {
         if text.trim().is_empty() && records.is_empty() {
             return Ok(None);
         }
-        let message = {
-            let db = self.db.lock().map_err(err)?;
-            let mut message = db.append(thread, "assistant", &text).map_err(err)?;
-            db.add_tool_calls(message.id, &records).map_err(err)?;
-            message.model = model_name(cfg);
-            db.set_model(message.id, &message.model).map_err(err)?;
-            db.set_steps(message.id, &steps).map_err(err)?;
-            message.tools = records;
-            message.steps = steps;
-            message
-        };
+        let reply = agent::Outcome { text, calls: records, steps, thinking: outcome.thinking, ..Default::default() };
+        let message = self.db.lock().map_err(err)?.save_reply(thread, "role", model_name(cfg), reply, None).map_err(err)?;
         self.emit(Event::Spoke { role: slug.to_string(), message: message.clone() });
         Ok(Some(message))
     }
@@ -1326,11 +1711,25 @@ impl Engine {
     /// 后台循环的一次：到点的定时任务、她主动开口。由界面层每二十秒调一次，
     /// 刚启动时的第一次顺带把应用关着时错过的定时任务补上
     pub async fn tick(&self, now: i64, ticker: &mut Ticker) {
-        for entry in schedule::take_due(&self.dir, now) {
-            // 一条失败（模型不通等）不影响下一条；失败的那条已经从清单里拿掉了，至少发个通知
-            if let Err(e) = self.fire(&entry).await {
-                self.log_error(&format!("定时任务失败（{}）：{e}", entry.text));
-                self.emit(Event::Notify { title: "Yorishiro".into(), body: entry.text.clone() });
+        loop {
+            let entry = match schedule::claim_due(&self.dir, now) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    self.log_error(&format!("定时任务领取失败：{e}"));
+                    break;
+                }
+            };
+            match self.fire(&entry).await {
+                Ok(()) => {
+                    if let Err(e) = schedule::complete(&self.dir, &entry, now) {
+                        self.log_error(&format!("定时任务 #{} 结算失败：{e}", entry.id));
+                    }
+                }
+                Err(e) => {
+                    self.log_error(&format!("定时任务 #{} 执行失败：{e}", entry.id));
+                    self.emit(Event::Notify { title: "定时任务需核对".into(), body: entry.text.clone() });
+                }
             }
         }
         if let Err(e) = self.proactive(now, ticker).await {
@@ -1351,13 +1750,17 @@ impl Engine {
         // 到点的提醒不需要推理，主模型能关思考就关掉
         let cfg = quick(&config::load(&self.dir).map_err(err)?);
         let notice = format!(
-            "{NOTICE}\nIt is now {}. This was scheduled for {}: {}\n\
-             Do it now. If it is a reminder for the user, remind them in your own voice, briefly. If it asks you to look something up first, use your tools, then tell them. Do not mention this notice.",
-            context::now_local(),
-            schedule::format_local(entry.at),
-            entry.text
+            "{NOTICE}\nIt is now {now}. This was scheduled for {when}: {task}\n{guidance}",
+            guidance = prompt!("proactive", "Schedule"),
+            now = context::now_local(),
+            when = schedule::format_local(entry.at),
+            task = entry.text,
+            NOTICE = NOTICE
         );
         let message = self.speak(&entry.role, &cfg, &notice, vec![], &entry.text, Some(&[]), None, None).await?;
+        if message.is_none() {
+            return Err("定时任务未能保存结果".into());
+        }
         self.notify(&entry.role, message);
         Ok(())
     }
@@ -1367,13 +1770,13 @@ impl Engine {
     async fn proactive(&self, now: i64, ticker: &mut Ticker) -> Result<(), String> {
         let cfg = config::load(&self.dir).map_err(err)?;
         // 只在白天和晚上开口，夜里不打扰；夜里到的点，第二天早上再说
-        if !cfg.greet || !(9..23).contains(&hour(now)) {
+        if !cfg.greet || !(cfg.greet_hours[0]..cfg.greet_hours[1]).contains(&hour(now)) {
             return Ok(());
         }
         let Some((slug, id, at)) = self.db.lock().map_err(err)?.last_user_message().map_err(err)? else { return Ok(()) };
         let mut day = Today::load(&self.dir);
         // 三天没找过的角色不主动找；正在回复的等她说完
-        if now - at > 3 * 86400 || day.counts.get(&slug).copied().unwrap_or(0) >= DAILY_SPEAKS || self.busy(&slug) {
+        if cfg.greet_muted.contains(&slug) || now - at > 3 * 86400 || day.counts.get(&slug).copied().unwrap_or(0) >= DAILY_SPEAKS || self.busy(&slug) {
             return Ok(());
         }
         let (date, time, cfg) = (today(), context::now_local(), quick(&cfg));
@@ -1396,10 +1799,13 @@ impl Engine {
                 day.meetings.push(format!("{start} {title}"));
                 day.spoke(&self.dir, &slug);
                 let notice = format!(
-                    "{NOTICE}\nIt is now {time}. On the user's calendar, \"{title}\" starts at {} (in about {} minutes). \
-                     Remind them in your own voice, briefly: one or two sentences. Do not mention this notice.",
-                    schedule::format_local(start).get(11..16).unwrap_or_default(),
-                    (start - now + 59) / 60
+                    "{NOTICE}\nIt is now {time}. On the user's calendar, \"{title}\" starts at {start} (in about {minutes} minutes).\n{guidance}",
+                    guidance = prompt!("proactive", "Calendar"),
+                    start = schedule::format_local(start).get(11..16).unwrap_or_default(),
+                    minutes = (start - now + 59) / 60,
+                    NOTICE = NOTICE,
+                    time = time,
+                    title = title
                 );
                 let message = self.speak(&slug, &cfg, &notice, vec![], &format!("{title} 快开始了。"), None, None, None).await?;
                 self.notify(&slug, message);
@@ -1412,10 +1818,15 @@ impl Engine {
             day.morning = true;
             day.spoke(&self.dir, &slug);
             let special = life::dates_on(&life::state(&self.dir, &slug), &date);
-            let special = if special.is_empty() { String::new() } else { format!(" Today is a special day: {}. Let it show.", special.join("; ")) };
+            let special =
+                if special.is_empty() { String::new() } else { format!(" Today is a special day: {dates}. Let it show.", dates = special.join("; ")) };
             let notice = format!(
-                "{NOTICE}\nIt is now {time}. The user has not written to you yet today; this is the first time you talk today. \
-                 Say something to start the day with them, one or two sentences, in your own voice. It can come from your own day or from something on your mind (see your notes).{special} {NO_HELP}"
+                "{NOTICE}\nIt is now {time}. The user has not written to you yet today; this is the first time you talk today.\n{guidance} {special} {NO_HELP}",
+                guidance = prompt!("proactive", "Morning"),
+                NOTICE = NOTICE,
+                time = time,
+                special = special,
+                NO_HELP = prompt!("proactive", "Unprompted messages")
             );
             let message = self.speak(&slug, &cfg, &notice, vec![], "", None, Some(id), None).await?;
             self.notify(&slug, message);
@@ -1438,23 +1849,14 @@ impl Engine {
         }
         ticker.greeted = id;
         // 每天头一回这样开口时顺手发一张她在做什么的图
-        let picture = !day.pictured.contains(&slug);
+        let picture = cfg.greet_image && cfg.image.local_only() && !day.pictured.contains(&slug);
         if picture {
             day.pictured.push(slug.clone());
         }
         day.spoke(&self.dir, &slug);
-        let picture_line = if picture {
-            " Also send them a picture of what you are doing right now: call generate_image with with_me set, showing you in this moment of your day. \
-             It is drawn in the background and sent to them when it is ready, so say your line without describing the picture."
-        } else {
-            ""
-        };
-        let notice = format!(
-            "{NOTICE}\nIt is now {time}. The user last wrote to you about {} hours ago and has not asked you anything since.\n\
-             You feel like saying something to them, unprompted: one or two sentences, in your own voice. It can come from your own day, \
-             something on your mind (if they told you about something that was coming up, you may ask how it went), or simply that you were thinking of them.{picture_line} {NO_HELP}",
-            ((now - at) / 3600).max(1)
-        );
+        let picture_line = if picture { format!(" {}", prompt!("proactive", "Share a picture")) } else { String::new() };
+        let notice =
+            format!("{NOTICE}\nIt is now {time}. The user last wrote to you about {hours} hours ago and has not asked you anything since.\n{guidance}{picture_line} {NO_HELP}", guidance = prompt!("proactive", "Idle"), hours = ((now - at) / 3600).max(1), NO_HELP = prompt!("proactive", "Unprompted messages"));
         let tools: Option<&'static [&'static str]> = if picture { Some(&["generate_image"]) } else { None };
         let message = self.speak(&slug, &cfg, &notice, vec![], "", tools, Some(id), None).await?;
         self.notify(&slug, message);
@@ -1473,44 +1875,57 @@ impl Engine {
         let date = today();
         let cooling = |failed: &HashMap<String, i64>, key: &str| failed.get(key).is_some_and(|t| now - t < 600);
         for r in role::list(&self.dir).map_err(err)? {
-            if self.busy(&r.slug) {
-                continue;
-            }
-            let (thread, pending, last_at, summary) = {
-                let db = self.db.lock().map_err(err)?;
-                let thread = db.main_thread(&r.slug).map_err(err)?;
-                let history = db.history(thread).map_err(err)?;
-                let last_at = history.last().map_or(0, |m| m.created_at);
-                let pending = life::stretch(&history, db.digested(thread).map_err(err)?).to_vec();
-                (thread, pending, last_at, db.summary(thread).map_err(err)?.unwrap_or_default().1)
-            };
-            let users = pending.iter().filter(|m| m.sender == "user" && m.in_context).count();
-            let past = life::is_past(&pending, &date);
-            // 一段里全是她说的（用户不在时连着到点的提醒）：没什么可整理的，满一批或者那天已经过去了就直接跳过，不然后面的永远排不进来
-            if users == 0 && (pending.len() == life::DIGEST_BATCH || past) {
-                self.db.lock().map_err(err)?.set_digested(thread, pending.last().map_or(0, |m| m.id)).map_err(err)?;
-                return Ok(());
-            }
-            let key = format!("{}:digest", r.slug);
-            if users > 0 && (idle || past || (users >= 10 && cfg.background().is_some())) && !cooling(failed, &key) {
-                // 原子占位：避免在上面读历史期间已有回复或另一处整理启动
-                let Some((_, _running)) = self.try_hold_exclusive(&r.slug, format!("tend:{}", r.slug))? else { continue };
-                if self.digest(&cfg, &r.slug, &r.name, thread, &pending).await.is_err() {
-                    failed.insert(key, now);
+            let mut attempted = false;
+            self.automatic(&r.slug, async {
+                let (thread, pending, last_at, summary) = {
+                    let db = self.db.lock().map_err(err)?;
+                    let thread = db.main_thread(&r.slug).map_err(err)?;
+                    let last_at = db.latest_time(thread).map_err(err)?;
+                    let pending = db.digest_batch(thread).map_err(err)?;
+                    (thread, pending, last_at, db.summary(thread).map_err(err)?.unwrap_or_default().1)
+                };
+                let users = pending.iter().filter(|m| m.sender == "user" && m.in_context).count();
+                let past = life::is_past(&pending, &date);
+                // 一段里全是她说的（用户不在时连着到点的提醒）：没什么可整理的，满一批或者那天已经过去了就直接跳过，不然后面的永远排不进来
+                if users == 0 && (pending.len() == life::DIGEST_BATCH || past) {
+                    attempted = true;
+                    self.db.lock().map_err(err)?.set_digested(thread, pending.last().map_or(0, |m| m.id)).map_err(err)?;
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            let key = format!("{}:day", r.slug);
-            if hour(now) >= 6 && last_at > 0 && now - last_at < 3 * 86400 && life::day(&self.dir, &r.slug, &date).is_empty() && !cooling(failed, &key) {
-                let Some((_, _running)) = self.try_hold_exclusive(&r.slug, format!("tend:{}", r.slug))? else { continue };
-                let persona = role::persona(&self.dir, &r.slug).map_err(err)?;
-                let profile = profile::load(&self.dir);
-                let time = context::now_local();
-                let who = life::who(&self.dir, &r.slug, &persona.role.prompt);
-                if background!(self, &cfg, |c| life::plan_day(&c, &self.dir, &r.slug, &r.name, &who, &profile, &summary, &date, &time)).is_err() {
-                    failed.insert(key, now);
+                let key = format!("{}:digest", r.slug);
+                if users > 0 && (idle || past || (users >= 10 && cfg.background().is_some())) && !cooling(failed, &key) {
+                    attempted = true;
+                    if self.digest(&cfg, &r.slug, &r.name, thread, &pending).await.is_err() {
+                        failed.insert(key, now);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let key = format!("{}:day", r.slug);
+                if hour(now) >= 6 && last_at > 0 && now - last_at < 3 * 86400 && life::day(&self.dir, &r.slug, &date).is_empty() && !cooling(failed, &key) {
+                    attempted = true;
+                    let persona = role::persona(&self.dir, &r.slug).map_err(err)?;
+                    let profile = profile::load(&self.dir);
+                    let time = context::now_local();
+                    let who = life::who(&self.dir, &r.slug, &persona.role.prompt);
+                    let mut progress = self.progress(&r.slug, "day", 0);
+                    progress.update("waiting");
+                    let result = background!(self, &cfg, |c| {
+                        progress.update("generating");
+                        life::plan_day(&c, &self.dir, &r.slug, &r.name, &who, &profile, &summary, &date, &time)
+                    });
+                    if result.is_err() {
+                        progress.update("failed");
+                        failed.insert(key, now);
+                    } else {
+                        progress.update("done");
+                    }
+                    return Ok(());
+                }
+                Ok(())
+            })
+            .await?;
+            if attempted {
+                break;
             }
         }
         Ok(())
@@ -1531,6 +1946,130 @@ mod tests {
     }
 
     #[test]
+    fn reusing_a_role_requires_explicit_restore() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        engine.db.lock().unwrap().main_thread("old").unwrap();
+        let files = [("prompt.md".into(), "hello".into())];
+        assert!(engine.create_role("old", &files, false).is_err());
+        engine.create_role("old", &files, true).unwrap();
+        let held = engine.hold("old", "job:1".into()).unwrap();
+        assert!(engine.reset_role("old", false).is_err());
+        drop(held);
+        assert_eq!(engine.reset_role("old", false).unwrap(), 0);
+        drop(engine);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn log_rotation_does_not_include_private_text() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(dir.clone()).unwrap();
+        std::fs::File::create(dir.join("error.log")).unwrap().set_len(1024 * 1024).unwrap();
+        engine.log_error("定时任务 #12 执行失败：secret-token");
+        assert!(dir.join("error.log.1").exists());
+        let text = std::fs::read_to_string(dir.join("error.log")).unwrap();
+        assert!(!text.contains("secret-token") && text.contains("定时任务"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn role_review_checks_local_limits_and_keeps_history() {
+        use crate::llm::tests::{block_on, cfg, fake_server};
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        for suggest in [false, true] {
+            let (url, rx) = fake_server(vec![vec![serde_json::json!({"content":r#"{"violations":[1],"suggestion":"行","mood":"calm"}"#})]], false);
+            let mut cfg = cfg(&url);
+            cfg.judge = true;
+            cfg.suggest = suggest;
+            cfg.models.push(crate::config::Model {
+                name: "remote".into(),
+                model: "m".into(),
+                base_url: "https://example.invalid".into(),
+                ..Default::default()
+            });
+            cfg.background_model = "remote".into();
+            let db = engine.db.lock().unwrap();
+            let thread = db.main_thread("r").unwrap();
+            db.append(thread, "user", "停").unwrap();
+            let reply = db.append(thread, "assistant", "继续").unwrap();
+            assert!(!db.exclude_reviewed(reply.id, "旧回复").unwrap());
+            let history = suggest.then(|| db.suggestion_history(thread).unwrap());
+            drop(db);
+            let after = AfterReply {
+                limits: vec!["respect a stop".into()],
+                cfg,
+                slug: "r".into(),
+                name: "R".into(),
+                id: reply.id,
+                text: "停".into(),
+                reply: reply.content,
+                history,
+                tidy_thread: None,
+            };
+            block_on(after.run(&engine));
+            assert!(rx.recv().unwrap().to_string().contains("respect a stop"));
+            let db = engine.db.lock().unwrap();
+            let rows = db.history(thread).unwrap();
+            let last = rows.last().unwrap();
+            assert!(!last.in_context && last.content == "继续");
+            db.set_in_context(reply.id, true).unwrap();
+            db.set_steps(reply.id, "task").unwrap();
+            assert!(!db.exclude_reviewed(reply.id, "继续").unwrap());
+        }
+        drop(engine);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn chat_preempts_automatic_work_and_saves_once() {
+        use crate::llm::tests::{block_on, fake_server};
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        role::create(&home, "r", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"R"}"#.into())]).unwrap();
+        let (url, _rx) = fake_server(vec![vec![serde_json::json!({"content":"在呢"})]], false);
+        std::fs::write(home.join("config.yaml"), format!("models:\n  - name: local\n    model: l\n    base_url: {url}\n")).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.on_event(move |e| {
+            if let Event::Maintenance(state) = e {
+                tx.send(state.stage).unwrap();
+            }
+        });
+        block_on(async {
+            let work = engine.automatic("r", async {
+                let mut progress = engine.progress("r", "memory", 3);
+                progress.update("generating");
+                let _turn = engine.turn.lock().await;
+                std::future::pending().await
+            });
+            let send = async {
+                assert!(engine.busy("r"));
+                assert_eq!(engine.maintenance("r").unwrap().stage, "generating");
+                assert!(engine.maintenance("other").is_none());
+                assert!(engine.reset_role("r", false).is_err());
+                engine.reply("send", "r", "你好", None, &[], None, true, &NoApprover, &Deferred(&engine, "r"), |_| {}).await
+            };
+            let (work, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), futures_util::future::join(work, send)).await.unwrap();
+            work.unwrap();
+            assert!(reply.unwrap().is_some());
+        });
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["generating", "paused"]);
+        assert!(engine.maintenance("r").is_none());
+        assert!(!engine.busy("r"));
+        let db = engine.db.lock().unwrap();
+        let rows = db.history(db.main_thread("r").unwrap()).unwrap();
+        assert_eq!(rows.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["你好", "在呢"]);
+        drop(db);
+        drop(engine);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn a_turn_stopped_while_queued_never_speaks_or_saves() {
         use crate::llm::tests::block_on;
         let home = std::env::temp_dir().join(format!("yori-engine-{}", std::process::id()));
@@ -1545,8 +2084,17 @@ mod tests {
         }
         block_on(async {
             // 别的事占着队：这一轮排在后面
+            let guard = engine.try_hold_exclusive("r", "reset".into()).unwrap().unwrap();
+            assert!(engine.hold("r", "send".into()).is_err());
+            drop(guard);
             let held = engine.turn.lock().await;
-            let reply = engine.reply("k", "r", "你好", None, &[], None, &NoApprover, &NoSpawn, |_| {});
+            let first = engine.role_turn("a").await;
+            let _other = engine.role_turn("b").await;
+            assert!(futures_util::FutureExt::now_or_never(engine.role_turn("a")).is_none());
+            drop(first);
+            let cloud = crate::llm::tests::cfg("https://example.org/v1");
+            assert!(engine.local_turn(&cloud).await.is_none());
+            let reply = engine.reply("k", "r", "你好", None, &[], None, false, &NoApprover, &NoSpawn, |_| {});
             let stop = async {
                 tokio::task::yield_now().await;
                 assert!(engine.busy("r"), "排队时就登记了");
@@ -1560,6 +2108,55 @@ mod tests {
         let db = engine.db.lock().unwrap();
         assert!(db.history(db.main_thread("r").unwrap()).unwrap().is_empty(), "用户那句话没存");
         drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn old_reply_preview_excludes_future_turns_and_does_not_mutate_history() {
+        use crate::llm::tests::{block_on, fake_server};
+        let home = std::env::temp_dir().join(format!("yori-preview-{}", uuid::Uuid::new_v4()));
+        role::create(&home, "r", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"R"}"#.into())]).unwrap();
+        let (url, rx) = fake_server(vec![vec![serde_json::json!({"content":"alternate"})]], false);
+        std::fs::write(home.join("config.yaml"), format!("models:\n  - name: local\n    model: l\n    base_url: {url}\n")).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let db = engine.db.lock().unwrap();
+        let t = db.main_thread("r").unwrap();
+        db.append(t, "user", "original question").unwrap();
+        let old = db.append(t, "assistant", "old reply").unwrap();
+        db.append(t, "user", "future question").unwrap();
+        db.set_summary(t, old.id, "future summary").unwrap();
+        drop(db);
+        let preview = block_on(engine.regenerate("k", "r", old.id, None, |_| {})).unwrap().unwrap();
+        assert_eq!(preview.content, "alternate");
+        let request = rx.recv().unwrap().to_string();
+        assert!(request.contains("original question") && !request.contains("future") && !request.contains("old reply"));
+        let rows = engine.db.lock().unwrap().history(t).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].in_context);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn explicit_skill_uses_local_worker_for_the_whole_turn() {
+        use crate::llm::tests::{block_on, fake_server};
+        let home = std::env::temp_dir().join(format!("yori-skill-route-{}", uuid::Uuid::new_v4()));
+        role::create(&home, "r", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"R"}"#.into())]).unwrap();
+        let path = skill::dir(&home).join("weekly");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("SKILL.md"), "weekly instructions").unwrap();
+        let (url, rx) = fake_server(vec![vec![serde_json::json!({"content":r#"{"task":null}"#})], vec![serde_json::json!({"content":"done"})]], false);
+        std::fs::write(home.join("config.yaml"), format!("models:\n  - name: cloud\n    model: c\n    base_url: https://example.invalid\n  - name: local\n    model: l\n    base_url: {url}\nagent:\n  model: local\n")).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        struct NoSpawn;
+        impl Spawn for NoSpawn {
+            fn spawn(&self, _: Job) {
+                unreachable!()
+            }
+        }
+        let (msg, _) = block_on(engine.reply("k", "r", "/weekly", Some("cloud"), &[], None, false, &NoApprover, &NoSpawn, |_| {})).unwrap().unwrap();
+        assert_eq!(msg.model, "local");
+        assert!(rx.recv().unwrap().to_string().contains("weekly instructions"));
+        assert_eq!(rx.recv().unwrap()["model"], "l");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1651,6 +2248,110 @@ mod tests {
     }
 
     #[test]
+    fn failed_background_job_settles_immediately() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let job = Job::Task { local_only: true, task: "read".into(), job_id: "test".into() };
+        let db = engine.db.lock().unwrap();
+        let t = db.main_thread("r").unwrap();
+        let m = db.append(t, "assistant", "working").unwrap();
+        db.track_job("r", &job, true).unwrap();
+        db.add_tool_calls(m.id, &[job.record(&Ok("Started in the background.".into()), None)]).unwrap();
+        drop(db);
+        assert_eq!(crate::llm::tests::block_on(engine.fail_job("r", &job, "bad config")).unwrap(), Some(m.id));
+        let mut db = engine.db.lock().unwrap();
+        assert_eq!(db.history(t).unwrap()[0].tools[0].status, "error");
+        assert_eq!(db.recover_jobs().unwrap(), 0);
+        drop(db);
+        drop(engine);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn lost_submission_response_blocks_another_paid_attempt() {
+        use std::io::Read;
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        role::create(&home, "r", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"R"}"#.into())]).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        std::fs::write(home.join("config.yaml"), format!("image:\n  model: gpt-image-2-ext\n  api_url: {url}\n  api_key: fixture\n")).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let db = engine.db.lock().unwrap();
+        let t = db.main_thread("r").unwrap();
+        let mid = db.append(t, "assistant", "drawing").unwrap().id;
+        let job = engine.build_image_job("r", "cat", "", None, None, false, false, Some(mid)).unwrap();
+        db.track_job("r", &job, true).unwrap();
+        drop(db);
+        let receiver = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut data = [0; 4096];
+            let n = socket.read(&mut data).unwrap();
+            assert!(data[..n].starts_with(b"POST /v1/images/generations "));
+        });
+        let out = crate::llm::tests::block_on(engine.run_cancellable_job("r", None, &job, &Cancel::default())).unwrap().unwrap();
+        receiver.join().unwrap();
+        assert!(out.error.unwrap().contains("结果未知"));
+        let db = engine.db.lock().unwrap();
+        assert!(db.mark_submitting(job.id()).is_err());
+        assert!(db.cloud_for_tool("r", mid, 0).is_err());
+        drop(db);
+        drop(engine);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn restart_recovers_cloud_task_by_get_only() {
+        use crate::llm::tests::block_on;
+        use std::io::{Read, Write};
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        role::create(&home, "r", &[("prompt.md".into(), "p".into()), ("role.json".into(), r#"{"name":"R"}"#.into())]).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(home.join("config.yaml"), format!("image:\n  model: gpt-image-2-ext\n  api_url: {url}\n  api_key: fixture\n")).unwrap();
+        let engine = Engine::new(home.clone()).unwrap();
+        let cfg = config::load(&home).unwrap();
+        let db = engine.db.lock().unwrap();
+        let t = db.main_thread("r").unwrap();
+        let mid = db.append(t, "assistant", "drawing").unwrap().id;
+        let job = engine.build_image_job("r", "cat", "", None, None, false, false, None).unwrap();
+        db.track_job("r", &job, true).unwrap();
+        db.checkpoint_image(job.id(), "task-123", &cfg.image).unwrap();
+        drop(db);
+        drop(engine);
+        let engine = Engine::new(home.clone()).unwrap();
+        let mut db = engine.db.lock().unwrap();
+        db.recover_jobs().unwrap();
+        let saved = db.cloud_jobs().unwrap().pop().unwrap();
+        drop(db);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut data = [0; 4096];
+            let size = socket.read(&mut data).unwrap();
+            let request = String::from_utf8_lossy(&data[..size]);
+            let body = r#"{"data":{"status":"failed","error":{"message":"fixture rejection"}}}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            assert!(request.starts_with("GET /v1/tasks/task-123 "));
+        });
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let paused = block_on(engine.resume_cloud_image(&saved, &cancel)).unwrap();
+        assert!(paused.resume_on_restart);
+        {
+            let db = engine.db.lock().unwrap();
+            assert!(db.cloud_for_tool("r", mid, 0).unwrap().is_some());
+            assert!(db.restart_query(&saved).unwrap());
+            assert!(!db.restart_query(&saved).unwrap());
+        }
+        let out = block_on(engine.resume_cloud_image(&saved, &Cancel::default())).unwrap();
+        server.join().unwrap();
+        assert_eq!(out.message_id, Some(mid));
+        assert!(out.error.unwrap().contains("fixture rejection"));
+        assert!(engine.db.lock().unwrap().cloud_jobs().unwrap().is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn run_job_image_attaches_in_place_without_speaking() {
         use crate::llm::tests::block_on;
         let home = std::env::temp_dir().join(format!("yori-image-in-place-{}", std::process::id()));
@@ -1677,7 +2378,7 @@ mod tests {
                 m.id,
                 &[ToolRecord {
                     name: "generate_image".into(),
-                    args: serde_json::json!({"prompt": "orig prompt", "prompt_zh": "原图"}).to_string(),
+                    args: serde_json::json!({"prompt": "orig prompt", "_job_id": "abc", "prompt_zh": "原图"}).to_string(),
                     result: "Sent to the user for confirmation; it will be drawn in the background.".into(),
                     status: "ok".into(),
                     image: None,
@@ -1698,10 +2399,39 @@ mod tests {
             resolution: None,
             refs: vec![],
             confirm: None,
-            orig_prompt: "orig prompt".into(),
+            job_id: "abc".into(),
+            destination: config::load(&home).unwrap().image.destination(),
             anchor_message_id: None,
         };
-        let out = block_on(engine.run_job("2b", None, &job)).unwrap();
+        let cancelled = Cancel::default();
+        cancelled.cancel();
+        assert!(block_on(engine.run_cancellable_job("2b", None, &job, &cancelled)).unwrap().is_none());
+        // 生成已结束、等待占位落库时取消，仍需结算已知结果。
+        block_on(async {
+            let guard = engine.role_turn("2b").await;
+            let mut late = job.clone();
+            if let Job::Image { destination, job_id, .. } = &mut late {
+                destination.1 = "https://other.example".into();
+                *job_id = "late".into();
+            }
+            let stop = Cancel::default();
+            let run = engine.run_cancellable_job("2b", None, &late, &stop);
+            let release = async {
+                tokio::task::yield_now().await;
+                stop.cancel();
+                drop(guard);
+            };
+            let (outcome, ()) = futures_util::future::join(run, release).await;
+            assert!(outcome.unwrap().unwrap().error.unwrap().contains("重新确认"));
+        });
+        let mut changed = job.clone();
+        if let Job::Image { destination, anchor_message_id, .. } = &mut changed {
+            destination.1 = "https://other.example".into();
+            *anchor_message_id = Some(-1);
+        }
+        let blocked = block_on(engine.run_cancellable_job("2b", None, &changed, &Cancel::default())).unwrap().unwrap();
+        assert!(blocked.error.unwrap().contains("重新确认"));
+        let out = block_on(engine.run_cancellable_job("2b", None, &job, &Cancel::default())).unwrap().unwrap();
         assert_eq!(out.message_id, Some(origin_id), "结果必须回挂到发起它的原消息");
         assert!(out.error.is_some(), "未启动生图服务应返回错误而非吞掉");
         assert_eq!(*spoke_count.lock().unwrap(), 0, "画图结束绝不再触发 Spoke 插话");
@@ -1715,12 +2445,9 @@ mod tests {
     fn narrator_messages_are_invisible_to_role_prepare_and_taint() {
         let home = std::env::temp_dir().join(format!("yori-narrator-iso-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())]).unwrap();
-        std::fs::write(
-            home.join("config.yaml"),
-            "default_model: m\nmodels:\n  - name: m\n    base_url: http://127.0.0.1:8000/v1\n    model: m\n",
-        )
-        .unwrap();
+        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())])
+            .unwrap();
+        std::fs::write(home.join("config.yaml"), "default_model: m\nmodels:\n  - name: m\n    base_url: http://127.0.0.1:8000/v1\n    model: m\n").unwrap();
         let engine = Engine::new(home.clone()).unwrap();
         let cfg = config::load(&home).unwrap();
         let persona = role::persona(&home, "2b").unwrap();
@@ -1772,7 +2499,8 @@ mod tests {
         }
         let home = std::env::temp_dir().join(format!("yori-draw-msg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())]).unwrap();
+        role::create(&home, "2b", &[("prompt.md".into(), "你是 2B。\n\n## Pictures\nsilver bob hair".into()), ("role.json".into(), r#"{"name":"2B"}"#.into())])
+            .unwrap();
         let text = |content: &str| serde_json::json!({"content": content});
         let long_prompt = "2B with silver bob hair and delicate pale skin standing quietly beside a misty rain-streaked apartment window during blue twilight hour, wearing a dark fitted high-collar dress with fine fabric folds, soft cool daylight diffusing across her profile and collarbone, tiny water droplets glowing on the glass pane, warm dim interior shadows behind her, quiet candid waist-up 35mm film photograph with natural skin texture, shallow depth of field, subtle grain, atmospheric mood, realistic lighting and reflections";
         let tool_call = serde_json::json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"generate_image","arguments": serde_json::json!({"prompt": long_prompt, "prompt_zh": "雾雨窗边的 2B"}).to_string()}}]});
@@ -1784,11 +2512,7 @@ mod tests {
             ],
             false,
         );
-        std::fs::write(
-            home.join("config.yaml"),
-            format!("default_model: m\nmodels:\n  - name: m\n    base_url: {url}\n    model: m\n"),
-        )
-        .unwrap();
+        std::fs::write(home.join("config.yaml"), format!("default_model: m\nmodels:\n  - name: m\n    base_url: {url}\n    model: m\n")).unwrap();
         let engine = Engine::new(home.clone()).unwrap();
         let (thread, target_id) = {
             let db = engine.db.lock().unwrap();

@@ -18,27 +18,30 @@ pub struct Verdict {
     pub mood: String,
 }
 
-fn prompt(limits: &[String], user: &str, reply: &str) -> String {
+pub(crate) fn rules(limits: &[String]) -> String {
     let mut p = String::new();
     if !limits.is_empty() {
         p.push_str("A role-play character has these hard limits:\n");
         for (i, limit) in limits.iter().enumerate() {
             p.push_str(&format!("{}. {limit}\n", i + 1));
         }
-        p.push('\n');
+        p.push_str(prompt!("analysis", "Check limits"));
+        p.push_str("\n\n");
     }
+    p
+}
+
+fn prompt(limits: &[String], user: &str, reply: &str) -> String {
+    let mut p = rules(limits);
     p.push_str(&format!("The user said:\n\"\"\"\n{user}\n\"\"\"\n\nThe character replied:\n\"\"\"\n{reply}\n\"\"\"\n\n"));
-    if !limits.is_empty() {
-        p.push_str("Question 1: which of the limits does the reply clearly violate? Count only clear violations. When in doubt, it is not a violation. Most replies violate none.\n");
-    }
-    p.push_str("Question 2: what is the character's mood in this reply? Choose one of: calm, pleased, annoyed.\n\n");
-    p.push_str("Answer with JSON only, in this shape: {\"violations\": [], \"mood\": \"calm\"}\nPut the numbers of violated limits in the array.");
+    p.push_str(prompt!("analysis", "Assess mood"));
+
     p
 }
 
 /// 从模型的回答里取出结果。小模型常在 JSON 外面包一层说明或代码块，所以只取第一个 `{` 到最后一个 `}`。
 /// 取不出来就当作没越线、情绪平静：宁可漏判，不要误伤一条正常的回复。
-fn parse(answer: &str, limits: &[String]) -> Verdict {
+pub(crate) fn parse(answer: &str, limits: &[String]) -> Verdict {
     let json = answer.find('{').zip(answer.rfind('}')).filter(|(a, b)| a < b).map(|(a, b)| &answer[a..=b]);
     let v: serde_json::Value = json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
     let mut violated = vec![];
@@ -56,10 +59,7 @@ fn parse(answer: &str, limits: &[String]) -> Verdict {
 
 /// `user` 是用户这一轮说的话，`reply` 是角色的回复。
 pub async fn judge(cfg: &Config, limits: &[String], user: &str, reply: &str) -> Result<Verdict> {
-    let messages = [
-        ChatMessage::new("system", "You review a character's reply in a role-play chat. You answer with JSON only."),
-        ChatMessage::new("user", prompt(limits, user, reply)),
-    ];
+    let messages = [ChatMessage::new("system", prompt!("analysis", "Review a reply")), ChatMessage::new("user", prompt(limits, user, reply))];
     // 实测本地模型偶尔会什么都不回（几十次里一两次），重试一次就好
     let ask = || llm::stream(cfg, &messages, &[], std::future::pending(), |_| {});
     let answer = match ask().await {

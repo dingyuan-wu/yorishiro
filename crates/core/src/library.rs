@@ -3,9 +3,9 @@
 //! 不另外存：全部从这条对话线的工具调用记录里现算，所以和对话天然是关联的。
 
 use crate::db::{Message, ToolRecord};
-use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Item {
@@ -22,7 +22,11 @@ pub struct Item {
 
 fn short(s: &str, n: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s }
+    if s.chars().count() > n {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    } else {
+        s
+    }
 }
 
 const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
@@ -38,6 +42,45 @@ pub fn saved_names(calls: &[(i64, i64, ToolRecord)]) -> Vec<String> {
     calls.iter().filter(|c| c.2.name == "write_document" && c.2.status == "ok").filter_map(|c| name(&c.2)).collect()
 }
 
+/// 旧文件只在副本逐字节相同后归档。同名冲突保留两边，供用户核对。
+pub(crate) fn verified_copy(source: &Path, target: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, BufReader};
+    let parent = target.parent().unwrap();
+    if source.is_symlink() || parent.is_symlink() || target.is_symlink() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent)?;
+    if !target.try_exists()? {
+        let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let copied = std::fs::copy(source, &temp).and_then(|_| std::fs::hard_link(&temp, target));
+        let _ = std::fs::remove_file(temp);
+        copied?;
+    }
+    if !target.is_file() {
+        return Ok(false);
+    }
+    let mut a = BufReader::new(std::fs::File::open(source)?);
+    let mut b = BufReader::new(std::fs::File::open(target)?);
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if n == 0 {
+            return Ok(x.is_empty() && y.is_empty());
+        }
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+pub(crate) fn archive(source: &Path, target: &Path) {
+    if verified_copy(source, target).unwrap_or(false) {
+        let _ = std::fs::remove_file(source);
+    }
+}
+
 /// 文档原来是所有角色共用的，直接放在 `files/` 下。改成每个角色一个子目录之后，把旧文件分下去：
 /// `owners` 是（角色，它存过的文件名）。谁存过就归谁；没人存过的不知道是谁的，给每个角色各抄一份。
 /// 已经有同名的不覆盖，原件挪到 `backups/files-shared/`。没有旧文件时什么都不做，所以每次启动都可以调。
@@ -50,17 +93,18 @@ pub fn migrate(home: &Path, owners: &[(String, Vec<String>)]) {
     let _ = std::fs::create_dir_all(&backup);
     for path in old {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+        let mut placed = !owners.is_empty();
         if !name.starts_with('.') {
             let known = owners.iter().any(|(_, names)| names.contains(&name));
             for (role, _) in owners.iter().filter(|(_, names)| !known || names.contains(&name)) {
                 let to = files_dir(home, role);
-                if std::fs::create_dir_all(&to).is_ok() && !to.join(&name).exists() {
-                    let _ = std::fs::copy(&path, to.join(&name));
-                }
+                placed &= verified_copy(&path, &to.join(&name)).unwrap_or(false);
             }
         }
         // 挪不走就留在原地：下次启动再试，已经抄过的不会被覆盖
-        let _ = std::fs::rename(&path, backup.join(&name));
+        if placed {
+            archive(&path, &backup.join(&name));
+        }
     }
 }
 
@@ -74,18 +118,18 @@ pub fn migrate_images(home: &Path, db: &crate::db::Db) {
         if name.starts_with('.') {
             continue;
         }
-        let roles = db.image_roles(&from).unwrap_or_default();
+        let Ok(roles) = db.image_roles(&from) else { continue };
         let mut placed = true;
         for role in &roles {
             let dir = home.join("images").join(role);
             let to = dir.join(&name);
-            placed &= std::fs::create_dir_all(&dir).is_ok() && (to.exists() || std::fs::copy(&path, &to).is_ok()) && db.rename_image(role, &from, &to.display().to_string()).is_ok();
+            placed &= verified_copy(&path, &to).unwrap_or(false) && db.rename_image(role, &from, &to.display().to_string()).is_ok();
         }
         // 有一处没弄好就先留在原地，下次启动再试；已经抄过的不会重复抄
         if placed {
             let backup = home.join("backups").join("images-shared");
             let _ = std::fs::create_dir_all(&backup);
-            let _ = std::fs::rename(&path, backup.join(&name));
+            archive(&path, &backup.join(&name));
         }
     }
 }
@@ -101,10 +145,7 @@ fn document_name(name: &str) -> Result<String, String> {
     // 只能存文字：起名 .png 存进去的也只是一行字，资料库里会多出一个打不开的「图片」
     const BINARY: [&str; 14] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "pdf", "docx", "xlsx", "pptx", "zip", "mp3", "mp4"];
     if let Some(ext) = clean.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| BINARY.contains(&e.as_str())) {
-        return Err(format!(
-            "write_document saves text only, so it cannot make a .{ext} file. Pictures you draw with generate_image are put in the library by themselves; \
-             there is no tool to copy another image or binary file into it. Tell the user where the file is instead."
-        ));
+        return Err(format!("write_document saves text only, so it cannot make a .{ext} file. {}", prompt!("tools", "Unsupported document")));
     }
     // 只认常见的文字格式：资料库里点开时交给系统默认的程序，.command、.terminal、.py 这类点开就会执行
     const TEXT: [&str; 17] = ["md", "markdown", "txt", "html", "htm", "csv", "tsv", "json", "yaml", "yml", "xml", "css", "svg", "log", "tex", "rtf", "ics"];
@@ -127,7 +168,7 @@ pub fn save_document(home: &Path, role: &str, name: &str, content: &str) -> Resu
     let dir = files_dir(home, role);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(&name), content).map_err(|e| e.to_string())?;
-    Ok(format!("Saved as `{name}`. It is now in the user's library (资料库) in the app, where they can open it. Tell them it is there; do not paste the content again and do not give a file path."))
+    Ok(format!("Saved as `{name}`. {}", prompt!("tools", "Document saved")))
 }
 
 /// 用户随消息发来的图片最多几张、每张最大多少
@@ -162,9 +203,18 @@ pub fn save_upload(home: &Path, role: &str, data_url: &str, n: usize) -> crate::
 pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path, role: &str) -> Vec<Item> {
     let mut out: Vec<Item> = messages
         .iter()
-        .flat_map(|m| m.images.iter().map(move |path| Item { kind: "media", title: "你发的图片".into(), target: path.clone(), created_at: m.created_at, message_id: m.id }))
+        .flat_map(|m| {
+            m.images.iter().map(move |path| Item {
+                kind: "media",
+                title: "你发的图片".into(),
+                target: path.clone(),
+                created_at: m.created_at,
+                message_id: m.id,
+            })
+        })
         .collect();
     let uploads = out.len();
+    let mut seen: std::collections::HashSet<String> = out.iter().map(|i| i.target.clone()).collect();
     for (message_id, created_at, call) in calls.iter().rev().filter(|c| c.2.status == "ok") {
         let args: Value = serde_json::from_str(&call.args).unwrap_or_default();
         let s = |k: &str| args[k].as_str().unwrap_or_default();
@@ -182,7 +232,7 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
             ("fetch_url", _) => ("page", short(s("url").trim_start_matches("https://").trim_start_matches("http://"), 60), s("url").to_string()),
             _ => continue,
         };
-        if !target.is_empty() && out.iter().all(|i| i.target != target) {
+        if !target.is_empty() && seen.insert(target.clone()) {
             out.push(Item { kind, title, target, created_at: *created_at, message_id: *message_id });
         }
     }
@@ -191,7 +241,7 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
     for entry in std::fs::read_dir(files_dir(home, role)).into_iter().flatten().filter_map(|e| e.ok()) {
         let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_string());
         let target = path.display().to_string();
-        if path.is_file() && !name.starts_with('.') && out.iter().all(|i| i.target != target) {
+        if path.is_file() && !name.starts_with('.') && seen.insert(target.clone()) {
             let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
             out.push(Item { kind: "file", title: name, target, created_at: modified.map_or(0, |d| d.as_secs() as i64), message_id: 0 });
         }
@@ -206,6 +256,20 @@ pub fn items(calls: &[(i64, i64, ToolRecord)], messages: &[Message], home: &Path
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migration_preserves_conflicting_target_and_original() {
+        let d = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(d.join("files/a")).unwrap();
+        std::fs::write(d.join("files/x.md"), "old").unwrap();
+        std::fs::write(d.join("files/a/x.md"), "new").unwrap();
+        for _ in 0..2 {
+            migrate(&d, &[("a".into(), vec![])]);
+        }
+        assert_eq!(std::fs::read_to_string(d.join("files/x.md")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(d.join("files/a/x.md")).unwrap(), "new");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn documents_are_plain_text_formats_only() {
         assert_eq!(document_name("周报").unwrap(), "周报.md");
@@ -255,7 +319,19 @@ mod tests {
         let path = save_upload(&home, "yori", "data:image/jpeg;base64,YWJj", 0).unwrap();
         assert!(path.starts_with(&home.join("images/yori").display().to_string()) && path.ends_with("-0.jpg") && std::fs::read(&path).unwrap() == b"abc");
         assert!(save_upload(&home, "yori", "data:image/gif;base64,YWJj", 0).is_err() && save_upload(&home, "yori", "data:text/plain;base64,YWJj", 0).is_err());
-        let sent = Message { id: 9, sender: "user".into(), content: String::new(), in_context: true, created_at: 25, tools: vec![], images: vec![path.clone()], thinking: String::new(), model: String::new(), steps: String::new(), channel: "role".into() };
+        let sent = Message {
+            id: 9,
+            sender: "user".into(),
+            content: String::new(),
+            in_context: true,
+            created_at: 25,
+            tools: vec![],
+            images: vec![path.clone()],
+            thinking: String::new(),
+            model: String::new(),
+            steps: String::new(),
+            channel: "role".into(),
+        };
         let got: Vec<_> = items(&calls, &[sent], &home, "yori").into_iter().map(|i| (i.title, i.message_id)).collect();
         assert_eq!(got[..3], [("周报.md".to_string(), 4), ("雨里的 黑猫".to_string(), 3), ("你发的图片".to_string(), 9)]);
 
@@ -263,7 +339,11 @@ mod tests {
         assert!(save_document(&home, "yori", "../../etc/黎曼 猜想.html", "<h1>x</h1>").unwrap().contains("Saved as `黎曼 猜想.html`"));
         assert_eq!(std::fs::read_to_string(home.join("files/yori/黎曼 猜想.html")).unwrap(), "<h1>x</h1>", "只取文件名，出不了这个目录");
         assert!(save_document(&home, "yori", "笔记", "内容").unwrap().contains("`笔记.md`"), "没写扩展名的补上");
-        assert!(save_document(&home, "yori", "  ", "x").is_err() && save_document(&home, "yori", "a.md", " ").is_err() && save_document(&home, "yori", "..", "x").is_err());
+        assert!(
+            save_document(&home, "yori", "  ", "x").is_err()
+                && save_document(&home, "yori", "a.md", " ").is_err()
+                && save_document(&home, "yori", "..", "x").is_err()
+        );
         assert!(save_document(&home, "yori", "test.PNG", "/tmp/a.png").unwrap_err().contains("text only"), "图片之类的二进制文件存不了");
         assert!(!home.join("files/yori/test.PNG").exists());
         let saved = [(5, 50, call("write_document", r#"{"name":"黎曼 猜想.html","content":"<h1>x</h1>"}"#, "ok", None))];

@@ -8,19 +8,23 @@ use crate::db::Message;
 use crate::{llm, Result};
 
 /// 看最近几条消息来猜
-const RECENT: usize = 6;
+pub(crate) const RECENT: usize = 6;
 const MAX_CHARS: usize = 40;
 
-fn prompt(role: &str, history: &[Message]) -> String {
+fn prompt(role: &str, history: &[Message], judge: bool) -> String {
     let recent: Vec<&Message> = history.iter().filter(|m| m.in_context).collect();
     let mut p = format!("Below is the end of a chat between a user and a character named {role}.\n\n");
     for m in &recent[recent.len().saturating_sub(RECENT)..] {
         p.push_str(&format!("{}: {}\n", if m.sender == "user" { "User" } else { role }, m.content));
     }
-    p.push_str(
-        "\nWrite the one message the USER is most likely to send next, in the user's own voice and language, as they have been writing above. \
-         Keep it short and natural: one line, at most 20 Chinese characters. Do not write the character's reply. Output only the message, with no quotes and no explanation.",
-    );
+    p.push('\n');
+    p.push_str(prompt!("analysis", "Predict the next message"));
+    p.push(' ');
+    if judge {
+        p.push_str(prompt!("analysis", "Include mood"));
+    } else {
+        p.push_str(prompt!("analysis", "Message only"));
+    }
     p
 }
 
@@ -29,16 +33,25 @@ fn clean(answer: &str) -> String {
     let line = answer.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     let line = line.trim_start_matches("User:").trim_start_matches("用户：").trim_start_matches("用户:");
     let line = line.trim().trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」' | '\''));
-    if line.chars().count() > MAX_CHARS { String::new() } else { line.to_string() }
+    if line.chars().count() > MAX_CHARS {
+        String::new()
+    } else {
+        line.to_string()
+    }
 }
 
 /// `history` 是到刚才这条回复为止的对话。没什么可猜的返回空串。
 pub async fn suggest(cfg: &Config, role: &str, history: &[Message]) -> Result<String> {
-    let chat = [
-        ChatMessage::new("system", "You predict what a user will type next in a chat. You output only that message."),
-        ChatMessage::new("user", prompt(role, history)),
-    ];
+    let chat = [ChatMessage::new("system", prompt!("analysis", "Suggest a message")), ChatMessage::new("user", prompt(role, history, false))];
     Ok(clean(&llm::stream(cfg, &chat, &[], std::future::pending(), |_| {}).await?.text))
+}
+
+pub async fn with_mood(cfg: &Config, role: &str, history: &[Message], limits: &[String]) -> Result<(String, crate::judge::Verdict)> {
+    let chat = [ChatMessage::new("user", crate::judge::rules(limits) + &prompt(role, history, true))];
+    let answer = llm::stream(cfg, &chat, &[], std::future::pending(), |_| {}).await?.text;
+    let value: serde_json::Value = serde_json::from_str(answer.trim())?;
+    let verdict = crate::judge::parse(&answer, limits);
+    Ok((clean(value["suggestion"].as_str().unwrap_or_default()), verdict))
 }
 
 #[cfg(test)]
@@ -47,8 +60,31 @@ mod tests {
     use crate::llm::tests::{block_on, cfg, fake_server};
     use serde_json::json;
 
+    #[test]
+    fn one_request_for_suggestion_and_mood() {
+        let (url, rx) = fake_server(vec![vec![json!({"content": r#"{"suggestion":"好呀","mood":"pleased","violations":[1]}"#})]], false);
+        let (text, verdict) = block_on(with_mood(&cfg(&url), "A", &[], &["avoid clichés".into()])).unwrap();
+        assert_eq!((text.as_str(), verdict.mood.as_str()), ("好呀", "pleased"));
+        assert_eq!(verdict.violated, ["avoid clichés"]);
+        let requests = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].to_string().contains("avoid clichés"));
+    }
+
     fn msg(id: i64, sender: &str, content: &str, in_context: bool) -> Message {
-        Message { id, sender: sender.into(), content: content.into(), in_context, created_at: 0, tools: vec![], images: vec![], thinking: String::new(), model: String::new(), steps: String::new(), channel: "role".into() }
+        Message {
+            id,
+            sender: sender.into(),
+            content: content.into(),
+            in_context,
+            created_at: 0,
+            tools: vec![],
+            images: vec![],
+            thinking: String::new(),
+            model: String::new(),
+            steps: String::new(),
+            channel: "role".into(),
+        }
     }
 
     #[test]

@@ -32,8 +32,7 @@ pub struct Entry {
 /// 编号只能是 `YYYY-MM-DD-NN` 这种样子，界面和模型传什么都出不了这个目录
 fn file(dir: &Path, id: &str) -> Result<PathBuf, String> {
     let b = id.as_bytes();
-    let ok = (13..=14).contains(&b.len())
-        && b.iter().enumerate().all(|(i, c)| if [4, 7, 10].contains(&i) { *c == b'-' } else { c.is_ascii_digit() });
+    let ok = (13..=14).contains(&b.len()) && b.iter().enumerate().all(|(i, c)| if [4, 7, 10].contains(&i) { *c == b'-' } else { c.is_ascii_digit() });
     if ok {
         Ok(dir.join(format!("{id}.md")))
     } else {
@@ -57,9 +56,11 @@ fn parse(id: String, text: &str) -> Entry {
     e
 }
 
-fn save(path: &Path, e: &Entry) -> Result<(), String> {
+fn save(path: &Path, e: &Entry, marker: Option<&str>) -> Result<(), String> {
+    let prefix = marker.map(|v| format!("{v}\n")).unwrap_or_default();
     let title: String = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    std::fs::write(path, format!("---\ntitle: {title}\nfrom: {}\nto: {}\n---\n\n{}\n", e.from, e.to, e.content.trim())).map_err(|e| e.to_string())
+    crate::config::atomic_write(path, &format!("---\n{prefix}title: {title}\nfrom: {}\nto: {}\n---\n\n{}\n", e.from, e.to, e.content.trim()))
+        .map_err(|e| e.to_string())
 }
 
 /// 全部记录，从早到晚
@@ -85,6 +86,10 @@ pub fn any(dir: &Path) -> bool {
 
 /// 追加一段。`from`、`to` 是 `YYYY-MM-DD HH:MM`，编号按 `from` 那天往后排。返回编号
 pub fn add(dir: &Path, title: &str, content: &str, from: &str, to: &str) -> Result<String, String> {
+    add_inner(dir, title, content, from, to, None)
+}
+
+fn add_inner(dir: &Path, title: &str, content: &str, from: &str, to: &str, marker: Option<&str>) -> Result<String, String> {
     if content.trim().is_empty() {
         return Err("the entry is empty.".into());
     }
@@ -94,8 +99,21 @@ pub fn add(dir: &Path, title: &str, content: &str, from: &str, to: &str) -> Resu
     let n = list(dir).iter().filter(|e| e.id.starts_with(date)).filter_map(|e| e.id[11..].parse::<u32>().ok()).max().unwrap_or(0) + 1;
     let id = format!("{date}-{n:02}");
     let content: String = content.trim().chars().take(MAX_CHARS).collect();
-    save(&file(dir, &id)?, &Entry { id: id.clone(), title: title.trim().into(), from: from.into(), to: to.into(), content })?;
+    save(&file(dir, &id)?, &Entry { id: id.clone(), title: title.trim().into(), from: from.into(), to: to.into(), content }, marker)?;
     Ok(id)
+}
+
+/// 同一批次的文件先于数据库提交，重试时按消息区间复用。
+pub fn add_batch(dir: &Path, title: &str, content: &str, from: &str, to: &str, batch: &str) -> Result<String, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let marker = format!("batch: {batch}");
+    for e in list(dir) {
+        let raw = std::fs::read_to_string(file(dir, &e.id)?).map_err(|e| e.to_string())?;
+        if raw.lines().nth(1) == Some(&marker) {
+            return Ok(e.id);
+        }
+    }
+    add_inner(dir, title, content, from, to, Some(&marker))
 }
 
 /// 改一段的内容；`title` 为 None 时标题不动。时间不变
@@ -110,7 +128,7 @@ pub fn update(dir: &Path, id: &str, title: Option<&str>, content: &str) -> Resul
         e.title = t.trim().into();
     }
     e.content = content.trim().chars().take(MAX_CHARS).collect();
-    save(&path, &e)?;
+    save(&path, &e, text.lines().nth(1).filter(|line| line.starts_with("batch: ")))?;
     Ok(format!("Chronicle entry `{id}` updated."))
 }
 

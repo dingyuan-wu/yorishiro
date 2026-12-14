@@ -148,6 +148,7 @@ pub(super) async fn web_search(endpoint: &str, key: &str, query: &str) -> Result
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "web_search_exa", "arguments": {"query": query, "numResults": SEARCH_RESULTS}}});
     let resp = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?
         .post(endpoint)
@@ -222,9 +223,8 @@ pub(super) fn html_to_text(html: &str) -> String {
             i += end;
         }
     }
-    let out = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")]
-        .iter()
-        .fold(out, |s, (from, to)| s.replace(from, to));
+    let out =
+        [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")].iter().fold(out, |s, (from, to)| s.replace(from, to));
     // 每行去掉首尾空白，丢掉空行
     out.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
@@ -236,10 +236,30 @@ mod private_tests {
     #[test]
     fn local_and_private_addresses_are_refused() {
         for ip in [
-            "127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "0.1.2.3",
-            "192.0.0.1", "198.18.0.5", "198.19.255.1", "240.0.0.1",
-            "::1", "fe80::1", "fec0::1", "fd00::1", "::127.0.0.1", "::ffff:192.168.1.1", "::ffff:0:127.0.0.1",
-            "64:ff9b::7f00:1", "64:ff9b:1::1", "2002:7f00:1::1", "2001::1", "100::1",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.5",
+            "198.19.255.1",
+            "240.0.0.1",
+            "::1",
+            "fe80::1",
+            "fec0::1",
+            "fd00::1",
+            "::127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2001::1",
+            "100::1",
         ] {
             assert!(private(ip.parse().unwrap()), "{ip}");
         }

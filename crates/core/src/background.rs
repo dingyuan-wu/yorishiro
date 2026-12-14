@@ -15,7 +15,7 @@ pub enum Job {
     /// `prompt_zh` 是提示词的中文，给人看的；用户改过英文的提示词就是空的（对不上了）
     /// `resolution` 只对云端模型有用
     /// `confirm` 为 Some 时先在后台发全局卡片等用户确认再画；None 表示免确认直接画（每天头一回主动开口顺手发图）
-    /// `orig_prompt` 是发起时的原始英文提示词：用户改写 prompt 后仍按它匹配原消息上的 `tool_call` 记录
+    /// `job_id` 用于唯一匹配原消息上的 `tool_call` 记录
     /// `anchor_message_id` 为 Some 时（如跳过模型直接画图、失败重画），画完后直接挂回指定历史消息
     Image {
         prompt: String,
@@ -23,17 +23,19 @@ pub enum Job {
         size: Option<String>,
         resolution: Option<String>,
         refs: Vec<String>,
-        confirm: Option<Card>,
-        orig_prompt: String,
+        confirm: Option<Box<Card>>,
+        job_id: String,
+        destination: (String, String),
         anchor_message_id: Option<i64>,
     },
     /// 交给子代理的一件事
-    Task { task: String },
+    Task { task: String, job_id: String, local_only: bool },
 }
 
 /// 后台任务结束时的结果摘要：供界面层更新对应历史消息并展示轻量提醒
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JobOutcome {
+    pub resume_on_restart: bool,
     /// 图片回挂到的原消息 id（供前端局部刷新和「跳到原对话」）
     pub message_id: Option<i64>,
     /// 成功生成的图片本机路径（供前端直接「看大图」）
@@ -45,10 +47,13 @@ pub struct JobOutcome {
 impl Job {
     /// 把用户在确认卡片上改过的内容应用到画图任务里。
     /// 英文改过了且没带新中文时，旧中文就对不上了，清空；带了新中文（例如「AI 补充」生成）则同步更新；
-    /// `orig_prompt` 保持原值用于后续回填数据库记录。
+    /// `job_id` 保持原值用于后续回填数据库记录。
     pub fn apply_edit(&mut self, edit: Option<&Value>, default_size: &str) {
-        let Job::Image { prompt, prompt_zh, size, resolution, .. } = self else { return };
+        let Job::Image { prompt, prompt_zh, size, resolution, refs, confirm, .. } = self else { return };
         let edit = edit.unwrap_or(&Value::Null);
+        if let Some(group) = confirm.as_ref().and_then(|card| crate::tool::selected_group(&card.ref_groups, edit)) {
+            *refs = group.paths.clone();
+        }
         let edit_zh = edit["prompt_zh"].as_str().map(str::trim);
         if let Some(p) = edit["prompt"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
             if p != prompt {
@@ -85,7 +90,7 @@ impl Job {
     pub fn title(&self) -> String {
         match self {
             Job::Image { prompt, prompt_zh, .. } => if prompt_zh.is_empty() { prompt } else { prompt_zh }.chars().take(40).collect(),
-            Job::Task { task } => task.chars().take(40).collect(),
+            Job::Task { task, .. } => task.chars().take(40).collect(),
         }
     }
     /// 界面上点开后看的全部参数，一行一项，没有的项不写
@@ -101,9 +106,15 @@ impl Job {
                 lines.extend(refs.iter().map(|r| format!("参考图：{r}")));
                 lines.join("\n")
             }
-            Job::Task { task } => task.clone(),
+            Job::Task { task, .. } => task.clone(),
         }
     }
+    pub fn id(&self) -> &str {
+        match self {
+            Job::Image { job_id, .. } | Job::Task { job_id, .. } => job_id,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Job::Image { .. } => "image",
@@ -116,8 +127,11 @@ impl Job {
     /// 做完之后挂到她那条回复上的工具记录：资料库靠它收录图片，调用记录里也看得到。
     pub fn record(&self, result: &Result<String, String>, image: Option<String>) -> ToolRecord {
         let (name, args) = match self {
-            Job::Image { prompt, prompt_zh, size, resolution, refs, .. } => ("generate_image", json!({"prompt": prompt, "prompt_zh": prompt_zh, "size": size, "resolution": resolution, "with_me": !refs.is_empty()})),
-            Job::Task { task } => ("delegate", json!({"task": task})),
+            Job::Image { prompt, prompt_zh, size, resolution, refs, .. } => (
+                "generate_image",
+                json!({"_job_id": self.id(), "prompt": prompt, "prompt_zh": prompt_zh, "size": size, "resolution": resolution, "with_me": !refs.is_empty()}),
+            ),
+            Job::Task { task, .. } => ("delegate", json!({"_job_id": self.id(), "task": task})),
         };
         let (status, result) = match result {
             Ok(text) => ("ok", text.clone()),
@@ -131,20 +145,10 @@ impl Job {
     /// 所以开头写明这不是用户说的。
     pub fn notice(&self, result: &Result<String, String>) -> String {
         let body = match (self, result) {
-            (Job::Image { prompt, .. }, Ok(_)) => format!(
-                "The picture you started drawing earlier is finished and is now shown to the user; it is attached here so you can see it. It was drawn from this description: {prompt}\n\
-                 Look at it and react the way you would when showing someone a picture you just made for them: one or two sentences, in your own voice, about something you actually see in it or how it turned out, \
-                 tied to what the two of you were talking about. Do not just announce that it is done, and do not reuse a sentence you already said earlier in this conversation. Do not mention a file path."
-            ),
-            (Job::Image { .. }, Err(e)) => format!(
-                "The picture you started drawing earlier could not be drawn: {e}\n\
-                 Tell the user briefly that it did not work and why, and ask if they want to try drawing it again."
-            ),
-            (Job::Task { task }, Ok(report)) => format!(
-                "The task you handed to a helper earlier is finished. The task was: {task}\nThe helper's report:\n{report}\n\
-                 Tell the user the result, in your own voice. Keep every fact, number and address exact. If it could not be done, say so."
-            ),
-            (Job::Task { task }, Err(e)) => format!("The task you handed to a helper earlier failed. The task was: {task}\nError: {e}\nTell the user briefly that it did not work."),
+            (Job::Image { prompt, .. }, Ok(_)) => format!("The picture you started drawing earlier is finished and is now shown to the user; it is attached here so you can see it. It was drawn from this description: {prompt}\n{guidance}", guidance = prompt!("proactive", "Image Ready")),
+            (Job::Image { .. }, Err(e)) => format!("The picture you started drawing earlier could not be drawn: {e}\n{guidance}", guidance = prompt!("proactive", "Image Failed")),
+            (Job::Task { task, .. }, Ok(report)) => format!("The task you handed to a helper earlier is finished. The task was: {task}\nThe helper's report:\n{report}\n{guidance}", guidance = prompt!("proactive", "Task Ready")),
+            (Job::Task { task, .. }, Err(e)) => format!("The task you handed to a helper earlier failed. The task was: {task}\nError: {e}\n{guidance}", guidance = prompt!("proactive", "Task Failed")),
         };
         format!("[Notice from the app, not written by the user]\n{body}")
     }
@@ -168,8 +172,9 @@ mod tests {
             size: Some("1024x1536".into()),
             resolution: None,
             refs: vec!["/a.png".into()],
-            confirm,
-            orig_prompt: "a cat".into(),
+            confirm: confirm.map(Box::new),
+            job_id: "a cat".into(),
+            destination: Default::default(),
             anchor_message_id: None,
         }
     }
@@ -181,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_edit_updates_fields_and_preserves_orig_prompt() {
+    fn apply_edit_updates_fields_and_preserves_job_id() {
         let card = Card {
             tool: "generate_image".into(),
             title: "画图".into(),
@@ -189,6 +194,7 @@ mod tests {
             risk: Risk::External,
             can_always: false,
             editable: true,
+            ref_groups: vec![],
             sizes: vec![],
             size: "1024x1024".into(),
             resolutions: vec![],
@@ -197,8 +203,8 @@ mod tests {
         let mut job = image_job(Some(card));
         job.apply_edit(Some(&json!({"prompt": "a dog", "size": "768x1344", "resolution": "4K"})), "1024x1024");
         match &job {
-            Job::Image { prompt, prompt_zh, size, resolution, orig_prompt, .. } => {
-                assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str()), ("a dog", "", "a cat"));
+            Job::Image { prompt, prompt_zh, size, resolution, job_id, .. } => {
+                assert_eq!((prompt.as_str(), prompt_zh.as_str(), job_id.as_str()), ("a dog", "", "a cat"));
                 assert_eq!((size.as_deref(), resolution.as_deref()), (Some("768x1344"), Some("4K")));
             }
             _ => unreachable!(),
@@ -207,8 +213,8 @@ mod tests {
         // 带 prompt_zh（如 AI 补充）时保留新中文
         job.apply_edit(Some(&json!({"prompt": "a golden retriever", "prompt_zh": "一只金毛寻回犬"})), "1024x1024");
         match &job {
-            Job::Image { prompt, prompt_zh, orig_prompt, .. } => {
-                assert_eq!((prompt.as_str(), prompt_zh.as_str(), orig_prompt.as_str()), ("a golden retriever", "一只金毛寻回犬", "a cat"));
+            Job::Image { prompt, prompt_zh, job_id, .. } => {
+                assert_eq!((prompt.as_str(), prompt_zh.as_str(), job_id.as_str()), ("a golden retriever", "一只金毛寻回犬", "a cat"));
             }
             _ => unreachable!(),
         }
@@ -223,7 +229,8 @@ mod tests {
             resolution: None,
             refs: vec![],
             confirm: None,
-            orig_prompt: "a \"cat\"".into(),
+            job_id: "a \"cat\"".into(),
+            destination: Default::default(),
             anchor_message_id: None,
         };
         let done = job.record(&Ok("ok".into()), Some("/h/images/1.png".into()));
@@ -232,7 +239,7 @@ mod tests {
         let notice = job.notice(&Err("服务没起来".into()));
         assert!(notice.starts_with("[Notice from the app, not written by the user]\nThe picture you started drawing earlier could not be drawn: 服务没起来"));
         assert!(notice.contains("ask if they want to try drawing it again"), "{notice}");
-        let task = Job::Task { task: "查年糕的做法".into() };
+        let task = Job::Task { local_only: false, task: "查年糕的做法".into(), job_id: "a".into() };
         assert_eq!((task.kind(), job.kind(), task.record(&Ok("报告".into()), None).name.as_str()), ("task", "image", "delegate"));
         assert!(task.notice(&Ok("蒸二十分钟".into())).contains("The helper's report:\n蒸二十分钟"));
     }

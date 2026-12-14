@@ -10,7 +10,11 @@ pub fn plan_file(home: &Path, role: &str) -> PathBuf {
 /// 还没做完的任务清单；没有清单或者都做完了就是空串。
 pub fn open_plan(home: &Path, role: &str) -> String {
     let text = std::fs::read_to_string(plan_file(home, role)).unwrap_or_default();
-    if text.lines().any(|l| l.starts_with("[ ]")) { text.trim().to_string() } else { String::new() }
+    if text.lines().any(|l| l.starts_with("[ ]")) {
+        text.trim().to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// 清掉任务清单（用户放弃了、在别处做完了，或者在界面上关掉）。本来就没有也算清掉
@@ -44,6 +48,9 @@ pub(super) fn write_plan(home: &Path, role: &str, steps: &str) -> Result<String,
     std::fs::create_dir_all(file.parent().unwrap_or(home)).map_err(|e| e.to_string())?;
     std::fs::write(&file, lines.join("\n")).map_err(|e| e.to_string())?;
     let left = lines.iter().filter(|l| l.starts_with("[ ]")).count();
-    Ok(if left == 0 { "All steps are done. Tell the user the result.".into() } else { format!("Saved. {left} of {} steps left. Next: {}", lines.len(), lines.iter().find(|l| l.starts_with("[ ]")).map_or("", |l| l[3..].trim())) })
+    Ok(if left == 0 {
+        prompt!("responses", "Plan complete").into()
+    } else {
+        format!("Saved. {left} of {} steps left. Next: {}", lines.len(), lines.iter().find(|l| l.starts_with("[ ]")).map_or("", |l| l[3..].trim()))
+    })
 }
-

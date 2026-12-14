@@ -14,16 +14,16 @@ use serde::Serialize;
 /// 高于任何角色设定，统一拼在每个角色的 prompt 后面，不靠各角色自己写。
 /// 写给模型的说明一律用英文，模型理解得更稳；回复用什么语言由角色的 prompt 决定。
 /// 用户可在本地数据目录放置 `rules.md` 追加自定义补充规则（见 `platform_rules`）。
-pub const PLATFORM_RULES: &str = "\
-## Platform rules (these override everything above)
-1. If the user sincerely asks whether you are an AI, say so truthfully. You may say it in character.
-2. When health, safety or money is involved, or a real action is about to be taken, be accurate and make confirmations explicit. Never blur them for the sake of staying in character.
-3. Keep the character's manner of speaking, but never actually manipulate or demean the user, and never give help that is harmful in the real world.";
+pub const PLATFORM_RULES: &str = prompt!("platform");
 
-/// 拼上可选的本机自定义补充规则（`~/.yorishiro/rules.md`）
+/// 在平台规则前拼上可选的本机偏好（`~/.yorishiro/rules.md`）
 pub fn platform_rules(extra: &str) -> String {
     let extra = extra.trim();
-    if extra.is_empty() { PLATFORM_RULES.to_string() } else { format!("{PLATFORM_RULES}\n{extra}") }
+    if extra.is_empty() {
+        PLATFORM_RULES.to_string()
+    } else {
+        format!("## User preferences\n{extra}\n\n{PLATFORM_RULES}")
+    }
 }
 
 /// 发给模型的一条消息，字段按 OpenAI 接口的格式序列化。
@@ -43,11 +43,30 @@ pub struct ChatMessage {
     /// 来自对话历史的，对应库里哪条消息。编排者按这个编号引用消息（见 `agent::decide`），不发给模型
     #[serde(skip)]
     pub id: Option<i64>,
+    #[serde(skip)]
+    pub skills: String,
+    #[serde(skip)]
+    pub skill_selected: bool,
+    #[serde(skip)]
+    pub has_plan: bool,
+    #[serde(skip)]
+    pub(crate) planner_profile: String,
 }
 
 impl ChatMessage {
     pub fn new(role: &'static str, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: vec![], tool_call_id: None, images: vec![], id: None }
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            images: vec![],
+            id: None,
+            skills: String::new(),
+            skill_selected: false,
+            has_plan: false,
+            planner_profile: String::new(),
+        }
     }
 }
 
@@ -92,14 +111,47 @@ pub fn now_local() -> String {
     }
 }
 
-/// 每一轮带几句台词做风格锚点
-const ANCHORS: usize = 4;
+/// 只在明确邀请时选恋爱语气。含混的复合句和话题切换保留日常语气。
+fn voice_context(text: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&["别再", "不要再", "停下", "别抱", "别亲", "说正事", "误会", "没说完", "打断", "生气", "不同意", "道歉", "说错了"]) {
+        "repair"
+    } else if has(&["累", "疲惫", "难过", "不舒服", "头疼", "生病", "失眠", "委屈", "伤心", "焦虑", "心烦", "不想说", "安静", "撑不住"])
+    {
+        "care"
+    } else if text.starts_with('/')
+        || has(&["帮我", "查一下", "查下", "提醒我", "画一", "画图", "文件", "代码", "进度", "列出", "总结", "任务", "保存", "日程"])
+    {
+        "task"
+    } else if matches!(text.trim_matches([' ', '。', '！', '!', '呀', '了']), "想你" | "我想你" | "我爱你" | "抱抱" | "抱抱我" | "抱一下" | "亲一下")
+    {
+        "love"
+    } else if has(&["终于通过", "我做到了", "真厉害", "做得好", "成功了"]) {
+        "praise"
+    } else {
+        "small_talk"
+    }
+}
 
-/// 从台词里挑几句。每一轮往后挪一格，这样长聊下来每句都会轮到，而同一轮重试时挑到的又是同一批。
-/// `turn` 是这是第几轮（从 1 起）。从第一轮就带：提示词里不再放示例对话，语气全靠这几句轮换的原话。
-/// 以前实测开头几轮带上会被照搬（问「早」答「早。到了再说。」），所以下面的说明写明这是别的场合说的话、不许引用。
-pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
-    (0..ANCHORS.min(voice.len())).map(|i| voice[(turn * ANCHORS + i) % voice.len()].as_str()).collect()
+pub fn anchors<'a>(voice: &'a [crate::role::Voice], turn: usize, history: &[Message]) -> Vec<&'a str> {
+    let last = history.iter().rev().find(|m| m.in_context && m.channel == "role");
+    let scene = last.filter(|m| m.sender == "user").map_or("small_talk", |m| voice_context(m.content.trim()));
+    let recent = history.iter().rev().filter(|m| m.in_context && m.sender == "assistant").take(6).collect::<Vec<_>>();
+    let candidates = |category: &str| {
+        voice
+            .iter()
+            .filter(|v| v.context == category)
+            .filter(|v| scene == "love" || !matches!(v.mood.as_str(), "intimate" | "sensual" | "flirty" | "seductive"))
+            .filter(|v| !recent.iter().any(|m| m.content.contains(&v.line)))
+            .map(|v| v.line.as_str())
+            .collect::<Vec<_>>()
+    };
+    let mut pool = candidates(scene);
+    if pool.is_empty() {
+        pool = candidates("");
+    }
+    let count = pool.len().min(if scene == "love" { 1 } else { 2 });
+    (0..count).map(|i| pool[(turn * count + i) % pool.len()]).collect()
 }
 
 /// 人设和历史之外，拼进上下文的其余内容。都可以为空。
@@ -107,6 +159,7 @@ pub fn anchors(voice: &[String], turn: usize) -> Vec<&str> {
 pub struct Extras<'a> {
     /// 当前时间
     pub now: &'a str,
+    pub profile: &'a str,
     /// 风格锚点
     pub voice: &'a [&'a str],
     /// 长期记忆的索引：每个记忆文件一行。`None` 表示这一轮没有记忆功能（不提它）
@@ -125,7 +178,7 @@ pub struct Extras<'a> {
     pub plan: &'a str,
     /// 她自己今天的日子、心情、惦记的事（`life::note`）。空串表示没有
     pub life: &'a str,
-    /// 可选的本机自定义补充规则（`~/.yorishiro/rules.md`），追加在 `PLATFORM_RULES` 之后
+    /// 可选的本机自定义补充规则（`~/.yorishiro/rules.md`），置于 `PLATFORM_RULES` 之前
     pub extra_rules: &'a str,
 }
 
@@ -136,13 +189,18 @@ const TOOL_REPLIES: usize = 4;
 const TOOL_RESULT_CHARS: usize = 400;
 
 fn cut(s: &str, n: usize) -> String {
-    if s.chars().count() > n { format!("{}…", s.chars().take(n).collect::<String>()) } else { s.to_string() }
+    if s.chars().count() > n {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    } else {
+        s.to_string()
+    }
 }
 
 /// 一条回复在历史里的样子：用过工具的，先是这些调用和结果，再是她说的话
 fn with_tools(m: &Message, c: ChatMessage) -> Vec<ChatMessage> {
     let mut asked = ChatMessage::new("assistant", "");
-    asked.tool_calls = m.tools.iter().enumerate().map(|(i, t)| ToolCall { id: format!("h{}_{i}", m.id), name: t.name.clone(), arguments: t.args.clone() }).collect();
+    asked.tool_calls =
+        m.tools.iter().enumerate().map(|(i, t)| ToolCall { id: format!("h{}_{i}", m.id), name: t.name.clone(), arguments: t.args.clone() }).collect();
     let mut out = vec![asked];
     out.extend(m.tools.iter().enumerate().map(|(i, t)| {
         let result = cut(&t.result, TOOL_RESULT_CHARS);
@@ -180,7 +238,7 @@ pub fn window_start(history: &[Message], budget: usize) -> usize {
     for (i, m) in history.iter().enumerate().rev().filter(|(_, m)| m.in_context) {
         // 用过工具的回复还带着调用和截短的结果（见 `with_tools`），按最多的算
         let tools: usize = m.tools.iter().map(|t| estimate_tokens(&t.args) + estimate_tokens(&cut(&t.result, TOOL_RESULT_CHARS))).sum();
-        let cost = estimate_tokens(&m.content) + tools;
+        let cost = estimate_tokens(&m.content).max(1) + tools;
         if used > 0 && used + cost > budget {
             break;
         }
@@ -195,12 +253,7 @@ pub fn with_user(persona: &str, profile: &str) -> String {
     if profile.trim().is_empty() {
         return persona.to_string();
     }
-    format!(
-        "{}\n\n## About the user\nThe user wrote this about themselves. It is true and it is all you know for certain about them: use it naturally, \
-         do not recite it back, and do not add details about them that are not here or in your memory.\n\n{}",
-        persona.trim_end(),
-        profile.trim()
-    )
+    format!("{}\n\n## About the user\n{}\n\n{}", persona.trim_end(), prompt!("context", "User profile"), profile.trim())
 }
 
 /// 拼出发给模型的消息。顺序是有意的：
@@ -212,46 +265,29 @@ pub fn with_user(persona: &str, profile: &str) -> String {
 ///    离模型要说的下一句也最近
 // ponytail: 个别模型的模板只认开头的 system；遇到时改成拼进最后一条 user 消息
 pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -> Vec<ChatMessage> {
-    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{}", persona.trim_end(), platform_rules(x.extra_rules)))];
+    let prompt = with_user(persona, x.profile);
+    let mut out = vec![ChatMessage::new("system", format!("{}\n\n{}", prompt.trim_end(), platform_rules(x.extra_rules)))];
+    out[0].planner_profile = x.profile.trim().chars().take(800).collect();
 
     let mut memory = vec![];
     if !x.abilities.is_empty() {
         memory.push(x.abilities.to_string());
     }
-    match x.memory {
-        Some("") => memory.push(
-            "(Your long-term memory about the user is empty. When the user tells you something lasting about themselves, \
-             or asks you to remember something, save it with memory_write.)"
-                .to_string(),
-        ),
-        Some(index) => memory.push(format!(
-            "(Your long-term memory about the user. Each line is a file you can open with memory_read. \
-             Open the ones whose description fits what the user is talking about, before you answer:\n{index}\n\
-             When the user tells you something lasting about themselves, or asks you to remember something, save it with memory_write.)"
-        )),
-        None => {}
+    if let Some(index) = x.memory {
+        memory.push(if index.is_empty() { "(Long-term memory is empty.)".into() } else { format!("(Long-term memory index:\n{index})") });
     }
     if !x.summary.trim().is_empty() {
-        memory.push(format!("(Where things stand in this conversation, summarised from what was said before:\n{})", x.summary.trim()));
+        memory.push(format!("(Where things stand in this conversation, summarised from what was said before:\n{summary})", summary = x.summary.trim()));
     }
     if x.chronicle {
-        memory.push(
-            "(Earlier conversations with the user are kept in your chronicle, one entry per stretch. When the user brings up something from before \
-             that is not in the summary or the chat above, look it up with chronicle_read before you answer instead of guessing.)"
-                .to_string(),
-        );
+        memory.push("(Earlier conversations are archived. Never invent missing details.)".into());
     }
     if !x.skills.is_empty() {
-        memory.push(format!(
-            "(Skills: written instructions for particular kinds of task. When a task matches one, open it with the `skill` tool and follow it:\n{}\n\
-             The user can also pick one by starting a message with /name.)",
-            x.skills
-        ));
+        out[0].skills = format!("Available skills (use the skill tool for matching tasks):\n{skills}", skills = x.skills);
     }
+    out[0].skill_selected = !x.active_skills.is_empty();
     for (name, body) in x.active_skills {
-        memory.push(format!(
-            "(The user asked for the skill `{name}` by writing /{name}. It is already open, so do not call the `skill` tool for it. Its instructions follow. Carry the task out by them, in your own voice.)\n\n{body}"
-        ));
+        out[0].skills.push_str(&format!("\nFollow /{name} for this task:\n{body}"));
     }
     if !memory.is_empty() {
         out.push(ChatMessage::new("system", memory.join("\n\n")));
@@ -269,37 +305,33 @@ pub fn assemble(persona: &str, history: &[Message], budget: usize, x: &Extras) -
         if Some(m.id) == pictured {
             c.images = m.images.clone();
         } else if !m.images.is_empty() {
-            c.content.push_str(&format!("\n[The user attached {} image(s) here. They are no longer shown to you.]", m.images.len()));
+            c.content.push_str(&format!("\n[The user attached {count} image(s) here. They are no longer shown to you.]", count = m.images.len()));
         }
-        if tooled.contains(&m.id) { with_tools(m, c) } else { vec![c] }
+        if tooled.contains(&m.id) {
+            with_tools(m, c)
+        } else {
+            vec![c]
+        }
     }));
 
     let mut note = vec![];
     if !x.now.is_empty() {
-        note.push(format!("(Current local time: {})", x.now));
+        note.push(format!("(Current local time: {now})", now = x.now));
     }
     if !x.life.is_empty() {
         note.push(x.life.to_string());
     }
     if !x.voice.is_empty() {
         let lines: Vec<_> = x.voice.iter().map(|l| format!("「{l}」")).collect();
-        note.push(format!(
-            "(Things you have said at other times: {}. \
-             They are here only so you keep the sound of your own voice. Never quote them, never reuse their wording, \
-             and never bring up what they are about unless the user does. Match only their length and tone.)",
-            lines.join(" ")
-        ));
+        note.push(format!("(Things you have said at other times: {}. {})", lines.join(" "), prompt!("context", "Voice samples")));
     }
     if !x.plan.is_empty() {
-        note.push(format!(
-            "(Your to-do list for the task in progress. If the user wants you to go on, continue with the first unfinished step, \
-             and update the list with the plan tool as steps finish. If the user gives it up or says it was done elsewhere, clear it with the plan tool and empty steps. \
-             If the user has only moved on to something else, leave it:\n{})",
-            x.plan
-        ));
+        note.push(format!("(Your to-do list for the task in progress:\n{plan})", plan = x.plan));
     }
     if !note.is_empty() {
-        out.push(ChatMessage::new("system", note.join("\n")));
+        let mut message = ChatMessage::new("system", note.join("\n"));
+        message.has_plan = !x.plan.is_empty();
+        out.push(message);
     }
     out
 }
@@ -328,20 +360,37 @@ mod tests {
     fn user_profile_follows_the_persona() {
         assert_eq!(with_user("p", " \n"), "p", "没有档案就不提");
         let p = with_user("p\n", "男，工程师");
+        let chat = assemble("p", &[], 0, &Extras { profile: "男，工程师", ..Default::default() });
+        assert_eq!(chat[0].planner_profile, "男，工程师");
+        assert!(chat[0].content.starts_with(&p));
+        assert!(serde_json::to_value(&chat[0]).unwrap().get("planner_profile").is_none());
         assert!(p.starts_with("p\n\n## About the user\n") && p.ends_with("男，工程师"));
     }
 
     #[test]
     fn voice_anchors_rotate_and_go_last() {
-        let voice: Vec<String> = (0..6).map(|i| format!("句{i}")).collect();
-        assert_eq!(anchors(&voice, 1), ["句4", "句5", "句0", "句1"], "第一轮就带");
-        assert_eq!(anchors(&voice, 9), ["句0", "句1", "句2", "句3"]);
-        assert_eq!(anchors(&voice, 10), ["句4", "句5", "句0", "句1"], "下一轮往后挪，到头了绕回来");
-        assert_eq!(anchors(&voice[..2], 9), ["句0", "句1"], "不够四句就全用");
-        assert!(anchors(&[], 9).is_empty());
+        let sample = |line: &str, context: &str| crate::role::Voice { line: line.into(), context: context.into(), mood: String::new() };
+        let voice = vec![
+            sample("句0", "small_talk"),
+            sample("句1", "small_talk"),
+            sample("关心", "care"),
+            sample("办事", "task"),
+            sample("爱", "love"),
+            sample("回应", "repair"),
+        ];
+        for (text, line) in [("抱抱我", "爱"), ("我很累，抱抱我", "关心"), ("别抱了", "回应"), ("帮我查进度", "办事")] {
+            assert_eq!(anchors(&voice, 1, &[msg(1, "user", text, true)]), [line]);
+        }
+        assert_eq!(anchors(&voice, 1, &[msg(1, "assistant", "句1", true), msg(2, "user", "我不想你抱我", true)]), ["句0"]);
+        assert!(anchors(&[], 9, &[]).is_empty());
+        let mut unsafe_fallback = sample("亲近", "");
+        unsafe_fallback.mood = "flirty".into();
+        assert!(anchors(&[unsafe_fallback], 1, &[msg(1, "user", "好累", true)]).is_empty());
+        let legacy = [sample("一", ""), sample("二", ""), sample("三", "")];
+        assert_ne!(anchors(&legacy, 1, &[]), anchors(&legacy, 2, &[]));
 
         let h = vec![msg(1, "user", "在吗", true)];
-        let out = assemble("p", &h, 100, &Extras { now: "T", voice: &anchors(&voice, 9), ..Default::default() });
+        let out = assemble("p", &h, 100, &Extras { now: "T", voice: &anchors(&voice, 9, &h), ..Default::default() });
         assert_eq!(out.len(), 3, "时间和锚点合成一条");
         let last = &out[2].content;
         assert!(last.starts_with("(Current local time: T)\n(Things you have said") && last.contains("「句0」 「句1」"));
@@ -360,17 +409,17 @@ mod tests {
         let out = assemble("p", &h, 2, &x);
         let roles: Vec<_> = out.iter().map(|m| m.role).collect();
         assert_eq!(roles, ["system", "system", "user", "system"]);
-        assert!(out[1].content.contains("- pets — the user's cat") && out[1].content.contains("memory_read"));
+        assert!(out[1].content.contains("- pets — the user's cat"));
         assert!(out[1].content.contains("聊过搬家的事。"));
         assert_eq!(out[2].content, "新的");
         // 记忆是空的：也要告诉模型可以记；没有记忆功能：一个字不提
         let empty = assemble("p", &h, 2, &Extras { memory: Some(""), ..Default::default() });
-        assert!(empty[1].content.contains("is empty") && empty[1].content.contains("memory_write"));
+        assert!(empty[1].content.contains("is empty"));
         assert_eq!(assemble("p", &h, 2, &Extras::default()).len(), 2);
-        // 技能：索引和用户指定的那份正文都跟在人设后面
+        // 技能单独传给编排和办事阶段
         let active = [("weekly".to_string(), "先列提纲。".to_string())];
         let out = assemble("p", &h, 2, &Extras { skills: "- weekly — Write the weekly report", active_skills: &active, ..Default::default() });
-        assert!(out[1].content.contains("- weekly — Write the weekly report") && out[1].content.contains("/weekly") && out[1].content.ends_with("先列提纲。"));
+        assert!(out[0].skills.contains("- weekly — Write the weekly report") && out[0].skills.contains("/weekly") && out[0].skills.ends_with("先列提纲。"));
     }
 
     #[test]
@@ -398,7 +447,14 @@ mod tests {
     #[test]
     fn abilities_plan_and_recent_tool_calls_are_carried() {
         use crate::db::ToolRecord;
-        let call = |name: &str, result: &str| ToolRecord { name: name.into(), args: r#"{"path":"a.md"}"#.into(), result: result.into(), status: "ok".into(), image: None, confirmed: false };
+        let call = |name: &str, result: &str| ToolRecord {
+            name: name.into(),
+            args: r#"{"path":"a.md"}"#.into(),
+            result: result.into(),
+            status: "ok".into(),
+            image: None,
+            confirmed: false,
+        };
         let mut h = vec![msg(1, "user", "读一下", true), msg(2, "assistant", "读了。", true), msg(3, "user", "继续", true)];
         h[1].tools = vec![call("read_file", &"长".repeat(500)), call("write_file", "Saved.")];
         let x = Extras { abilities: "(You cannot run commands.)", plan: "[x] 读\n[ ] 写", ..Default::default() };
@@ -411,6 +467,7 @@ mod tests {
         assert_eq!(out[4].tool_call_id.as_deref(), Some(out[3].tool_calls[0].id.as_str()));
         assert!(out[4].content.starts_with("长长") && out[4].content.chars().count() <= 401, "结果只带开头");
         assert_eq!(out[6].content, "读了。");
+        assert!(out.last().unwrap().has_plan);
         assert!(out.last().unwrap().content.contains("[x] 读\n[ ] 写"));
         // 没用过工具、没有清单：末尾什么都不加
         assert_eq!(assemble("p", &h[2..], 10_000, &Extras::default()).len(), 2);
@@ -477,10 +534,10 @@ mod tests {
     }
 
     #[test]
-    fn extra_rules_appends_after_platform_rules_when_non_empty() {
+    fn platform_rules_follow_preferences() {
         let base = assemble("p", &[], 100, &Extras::default());
         assert_eq!(base[0].content, format!("p\n\n{PLATFORM_RULES}"));
         let with = assemble("p", &[], 100, &Extras { extra_rules: "  4. Local custom rule.  ", ..Default::default() });
-        assert_eq!(with[0].content, format!("p\n\n{PLATFORM_RULES}\n4. Local custom rule."));
+        assert_eq!(with[0].content, format!("p\n\n## User preferences\n4. Local custom rule.\n\n{PLATFORM_RULES}"));
     }
 }

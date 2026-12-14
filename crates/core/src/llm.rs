@@ -16,7 +16,12 @@ enum Event {
     /// 思考过程的一段（会思考的模型在正文之前给出）
     Thinking(String),
     /// 工具调用的一个分片：第几个调用（有的服务不带 index），以及这一片带来的 id / 名字 / 参数片段
-    Tool { index: Option<usize>, id: String, name: String, args: String },
+    Tool {
+        index: Option<usize>,
+        id: String,
+        name: String,
+        args: String,
+    },
     /// 服务端在 HTTP 200 SSE 流里返回的错误帧
     Error(String),
     Done,
@@ -72,12 +77,7 @@ fn parse_line(line: &str) -> Vec<Event> {
     for (i, call) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let index = call["index"].as_u64().and_then(|n| usize::try_from(n).ok()).or_else(|| (i > 0).then_some(i));
-        out.push(Event::Tool {
-            index,
-            id: s(&call["id"]),
-            name: s(&call["function"]["name"]),
-            args: s(&call["function"]["arguments"]),
-        });
+        out.push(Event::Tool { index, id: s(&call["id"]), name: s(&call["function"]["name"]), args: s(&call["function"]["arguments"]) });
     }
     out
 }
@@ -129,7 +129,8 @@ fn request(cfg: &Config, mut body: Value) -> Result<reqwest::RequestBuilder> {
             }
         }
     }
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(READ_TIMEOUT);
+    let mut builder =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).read_timeout(READ_TIMEOUT);
     if is_loopback(&cfg.base_url) {
         builder = builder.no_proxy();
     }
@@ -166,7 +167,13 @@ pub async fn ping(cfg: &Config) -> Result<()> {
 
 /// 图片文件的类型，按扩展名。
 pub(crate) fn mime(path: &str) -> &'static str {
-    if path.ends_with(".jpg") || path.ends_with(".jpeg") { "image/jpeg" } else if path.ends_with(".webp") { "image/webp" } else { "image/png" }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
 }
 
 /// 消息的请求格式。带图片的消息，内容换成「文字 + 图片」的数组，图片读成 data URL。
@@ -197,7 +204,13 @@ pub enum Piece<'a> {
 }
 
 /// 调一次模型，只关心正文。每收到一段文字调一次 `on_delta`。
-pub async fn stream(cfg: &Config, messages: &[ChatMessage], tools: &[Value], cancel: impl Future<Output = ()>, mut on_delta: impl FnMut(&str)) -> Result<Reply> {
+pub async fn stream(
+    cfg: &Config,
+    messages: &[ChatMessage],
+    tools: &[Value],
+    cancel: impl Future<Output = ()>,
+    mut on_delta: impl FnMut(&str),
+) -> Result<Reply> {
     stream_pieces(cfg, messages, tools, cancel, |p| {
         if let Piece::Text(t) = p {
             on_delta(t)
@@ -437,7 +450,12 @@ pub(crate) mod tests {
     #[test]
     fn drops_reasoning_and_leading_blank_lines() {
         let (url, rx) = fake_server(
-            vec![vec![json!({"reasoning_content": "用户在问我在不在"}), json!({"content": "\n"}), json!({"content": "\n在。"}), json!({"content": "\n\n说。"})]],
+            vec![vec![
+                json!({"reasoning_content": "用户在问我在不在"}),
+                json!({"content": "\n"}),
+                json!({"content": "\n在。"}),
+                json!({"content": "\n\n说。"}),
+            ]],
             false,
         );
         let mut config = cfg(&url);
@@ -474,14 +492,19 @@ pub(crate) mod tests {
         only.images = with.images[..1].to_vec();
         let v = wire(&[ChatMessage::new("system", "p"), with, only]);
         assert_eq!(v[0]["content"], "p", "没图的消息还是一段文字");
-        assert_eq!(v[1]["content"], json!([{"type": "text", "text": "看这张"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,YWJj"}}]), "读不到的那张跳过");
+        assert_eq!(
+            v[1]["content"],
+            json!([{"type": "text", "text": "看这张"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,YWJj"}}]),
+            "读不到的那张跳过"
+        );
         assert_eq!(v[2]["content"].as_array().unwrap().len(), 1, "只有图没有字");
         std::fs::remove_file(file).unwrap();
     }
 
     #[test]
     fn thinking_is_streamed_apart_from_the_text() {
-        let (url, _rx) = fake_server(vec![vec![json!({"reasoning_content": "\n用户问"}), json!({"reasoning": "一加一。"}), json!({"content": "\n\n二。"})]], false);
+        let (url, _rx) =
+            fake_server(vec![vec![json!({"reasoning_content": "\n用户问"}), json!({"reasoning": "一加一。"}), json!({"content": "\n\n二。"})]], false);
         let mut seen = vec![];
         let reply = block_on(stream_pieces(&cfg(&url), &[ChatMessage::new("user", "1+1")], &[], std::future::pending(), |p| {
             seen.push(match p {

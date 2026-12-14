@@ -104,7 +104,9 @@ fn init_params() -> Value {
 fn pick(body: &str, id: u64) -> Result<Value, String> {
     let candidates = body.lines().map(|l| l.strip_prefix("data:").unwrap_or(l).trim()).filter(|l| l.starts_with('{'));
     let found = candidates.filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["id"].as_u64() == Some(id));
-    let v = found.or_else(|| serde_json::from_str::<Value>(body.trim()).ok().filter(|v| v["id"].as_u64() == Some(id))).ok_or("the service sent no usable reply.")?;
+    let v = found
+        .or_else(|| serde_json::from_str::<Value>(body.trim()).ok().filter(|v| v["id"].as_u64() == Some(id)))
+        .ok_or("the service sent no usable reply.")?;
     if !v["error"].is_null() {
         let msg = v["error"]["message"].as_str().map(String::from).unwrap_or_else(|| v["error"].to_string());
         return Err(format!("the service reported an error: {msg}"));
@@ -127,11 +129,7 @@ async fn read_body(resp: reqwest::Response) -> Result<String, String> {
 
 /// HTTP：握手，然后发一个请求。禁用自动重定向，防止自定义密钥头随跨站跳转泄露
 async fn http(server: &Server, method: &str, params: Value) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
     let post = |body: Value, session: Option<&str>| {
         let mut req = client.post(&server.url).header("Accept", "application/json, text/event-stream").header("MCP-Protocol-Version", PROTOCOL).json(&body);
         for (k, v) in &server.headers {
@@ -228,7 +226,14 @@ pub async fn list(server: &Server) -> Result<Vec<Tool>, String> {
             let schema = if t["inputSchema"].is_object() { t["inputSchema"].clone() } else { json!({"type": "object", "properties": {}}) };
             // 说明太长的截短：有的服务一个工具写上千字，十几个工具就把上下文占满了
             let description: String = t["description"].as_str().unwrap_or_default().chars().take(400).collect();
-            Some(Tool { name, server: server.name.clone(), remote, description, schema, read_only: t["annotations"]["readOnlyHint"].as_bool().unwrap_or(false) })
+            Some(Tool {
+                name,
+                server: server.name.clone(),
+                remote,
+                description,
+                schema,
+                read_only: t["annotations"]["readOnlyHint"].as_bool().unwrap_or(false),
+            })
         })
         .take(MAX_TOOLS_PER_SERVER)
         .collect())
@@ -239,7 +244,11 @@ pub async fn call(server: &Server, remote: &str, args: &Value) -> Result<String,
     let result = request(server, "tools/call", json!({"name": remote, "arguments": args})).await?;
     let text: Vec<&str> = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
     let text = if text.is_empty() { result["structuredContent"].to_string() } else { text.join("\n") };
-    if result["isError"].as_bool() == Some(true) { Err(text) } else { Ok(text) }
+    if result["isError"].as_bool() == Some(true) {
+        Err(text)
+    } else {
+        Ok(text)
+    }
 }
 
 type Cache = HashMap<String, (Instant, Result<Vec<Tool>, String>)>;
@@ -340,15 +349,26 @@ mod tests {
         // 回应是 SSE，正文前面还夹着一条通知
         let sse = format!("event: message\ndata: {}\n\ndata: {tools}\n\n", json!({"jsonrpc": "2.0", "method": "notifications/progress"}));
         let (url, rx) = fake_http(vec![("mcp-session-id: s1\r\n", init.clone()), ("", String::new()), ("", sse)]);
-        let server = Server { name: "docs".into(), url, headers: BTreeMap::from([("Authorization".into(), "Bearer k".into())]), tools: vec!["search.docs".into(), "delete".into()], ..Default::default() };
+        let server = Server {
+            name: "docs".into(),
+            url,
+            headers: BTreeMap::from([("Authorization".into(), "Bearer k".into())]),
+            tools: vec!["search.docs".into(), "delete".into()],
+            ..Default::default()
+        };
         let got = block_on(list(&server)).unwrap();
-        assert_eq!(got.iter().map(|t| (t.name.as_str(), t.read_only)).collect::<Vec<_>>(), [("mcp_docs_search_docs", true), ("mcp_docs_delete", false)], "名字里的点换掉，没列进白名单的不接");
+        assert_eq!(
+            got.iter().map(|t| (t.name.as_str(), t.read_only)).collect::<Vec<_>>(),
+            [("mcp_docs_search_docs", true), ("mcp_docs_delete", false)],
+            "名字里的点换掉，没列进白名单的不接"
+        );
         assert_eq!(got[1].description.chars().count(), 400, "太长的说明截短");
         let requests: Vec<_> = rx.iter().take(3).collect();
         assert_eq!((requests[0].1["method"].as_str(), requests[2].1["method"].as_str()), (Some("initialize"), Some("tools/list")));
         assert!(requests[0].0.contains("authorization: bearer k") && requests[2].0.contains("mcp-session-id: s1"), "带上密钥和握手拿到的会话号");
 
-        let called = json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "找到两篇"}, {"type": "text", "text": "第二段"}]}}).to_string();
+        let called =
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "找到两篇"}, {"type": "text", "text": "第二段"}]}}).to_string();
         let (url, rx) = fake_http(vec![("", init.clone()), ("", String::new()), ("", called)]);
         let server = Server { name: "docs".into(), url, ..Default::default() };
         assert_eq!(block_on(call(&server, "search.docs", &json!({"q": "年糕"}))).unwrap(), "找到两篇\n第二段");

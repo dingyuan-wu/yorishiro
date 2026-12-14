@@ -110,15 +110,17 @@ pub struct Config {
     #[serde(default)]
     pub default_model: String,
     /// 后台的事（摘要、猜下一句、情绪、整理记忆、写她的一天）用的模型，`models` 里的一个名字。
-    /// 为空就跟以前一样：有办事模型用办事模型，没有用主模型
+    /// 为空就跟以前一样：跟随主模型
     #[serde(default)]
     pub background_model: String,
+    #[serde(default)]
+    pub orchestrator_model: String,
     #[serde(default = "default_history_budget")]
     pub history_budget: usize,
     /// 一次发给模型的全部内容的上限（估算 token）
     #[serde(default = "default_context_limit")]
     pub context_limit: usize,
-    /// 回复之后判断情绪，反映到立绘上。每轮多一次模型调用（底线检查只在评测里用）
+    /// 回复之后判断情绪，本机模型同时检查角色底线。可和输入建议共用一次请求。
     #[serde(default = "yes")]
     pub judge: bool,
     /// 回复之后猜用户下一句想说什么，显示在输入框里。每轮多一次模型调用
@@ -128,12 +130,22 @@ pub struct Config {
     #[serde(default = "yes")]
     pub greet: bool,
     #[serde(default)]
+    pub greet_image: bool,
+    #[serde(default)]
+    pub greet_muted: Vec<String>,
+    #[serde(default = "greet_hours")]
+    pub greet_hours: [u32; 2],
+    #[serde(default)]
     pub image: crate::image::ImageConfig,
     #[serde(default)]
     pub agent: AgentConfig,
     /// 接进来的 MCP 服务（`[[mcp]]`）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<crate::mcp::Server>,
+}
+
+fn greet_hours() -> [u32; 2] {
+    [9, 23]
 }
 
 fn default_context_limit() -> usize {
@@ -175,7 +187,17 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { model: String::new(), allowed_dirs: vec![], trusted_dirs: vec![], auto_approve: vec![], shell: false, search_url: "https://mcp.exa.ai/mcp".into(), search_key: String::new(), calendar: true, feishu_cli: String::new() }
+        Self {
+            model: String::new(),
+            allowed_dirs: vec![],
+            trusted_dirs: vec![],
+            auto_approve: vec![],
+            shell: false,
+            search_url: "https://mcp.exa.ai/mcp".into(),
+            search_key: String::new(),
+            calendar: true,
+            feishu_cli: String::new(),
+        }
     }
 }
 
@@ -235,27 +257,35 @@ impl Config {
         self.clone().with_thinking(switchable.then_some(false))
     }
 
-    /// 后台模型（配了且和主模型不是同一个时），没配退回办事模型。
+    /// 后台模型（配了且和主模型不是同一个时），没配跟随主模型。
     pub fn background(&self) -> Option<Config> {
         let mut cfg = self.clone();
         if cfg.select(&self.background_model) {
             return ((cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str())).then_some(cfg);
         }
-        self.worker()
+        None
+    }
+
+    pub fn orchestrator(&self) -> Result<Config> {
+        if self.orchestrator_model.is_empty() {
+            return Ok(self.quick());
+        }
+        let cfg = self.with_model(Some(&self.orchestrator_model))?;
+        if !crate::agent::is_local_url(&cfg.base_url) {
+            return Err(Error::Msg("独立编排模型须使用本机回环地址".into()));
+        }
+        Ok(cfg.quick())
     }
 
     pub fn worker(&self) -> Option<Config> {
         let mut cfg = self.clone();
-        (cfg.select(&self.agent.model) && (cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str()))
-            .then_some(cfg)
+        (cfg.select(&self.agent.model) && (cfg.base_url.as_str(), cfg.model.as_str()) != (self.base_url.as_str(), self.model.as_str())).then_some(cfg)
     }
 }
 
 /// `~/.yorishiro`：放在主目录的隐藏目录里，配置、角色、对话都在这一处。可用 `YORISHIRO_HOME` 覆盖。
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("YORISHIRO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".yorishiro"))
+    std::env::var_os("YORISHIRO_HOME").map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".yorishiro"))
 }
 
 /// 读 config.toml；不存在时先写一份模板。
@@ -289,13 +319,20 @@ fn to_yaml(table: &toml::Table) -> Result<String> {
     Ok(out)
 }
 
+pub(crate) fn atomic_write(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    Ok(result?)
+}
+
 fn write(dir: &Path, text: &str) -> Result<()> {
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, text)?;
-    // 里面有密钥，只让本人读写
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    Ok(std::fs::rename(tmp, dir.join(FILE))?)
+    atomic_write(&dir.join(FILE), text)
 }
 
 /// 读出配置文件的原文。文件不存在时：有旧版的 TOML 就转过来，没有就写一份模板。
@@ -312,13 +349,20 @@ fn read(dir: &Path) -> Result<String> {
             std::fs::set_permissions(&legacy, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
             std::fs::rename(&legacy, dir.join(format!("{LEGACY}.bak")))?;
         } else {
-            std::fs::write(&path, TEMPLATE)?;
+            write(dir, TEMPLATE)?;
         }
     }
     Ok(std::fs::read_to_string(path)?)
 }
 
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn load(dir: &Path) -> Result<Config> {
+    let _guard = CONFIG_LOCK.lock().map_err(|_| Error::Msg("配置锁异常".into()))?;
+    load_locked(dir)
+}
+
+fn load_locked(dir: &Path) -> Result<Config> {
     Ok(serde_saphyr::from_str::<Config>(&read(dir)?).map_err(yaml_error)?.normalize())
 }
 
@@ -327,13 +371,18 @@ pub fn load(dir: &Path) -> Result<Config> {
 pub struct Patch {
     /// 整个模型列表。给了就整体替换
     pub models: Option<Vec<Model>>,
+    pub previous_models: Option<Vec<Model>>,
     pub default_model: Option<String>,
     pub background_model: Option<String>,
+    pub orchestrator_model: Option<String>,
     pub history_budget: Option<usize>,
     pub context_limit: Option<usize>,
     pub judge: Option<bool>,
     pub suggest: Option<bool>,
     pub greet: Option<bool>,
+    pub greet_image: Option<bool>,
+    pub greet_muted: Option<Vec<String>>,
+    pub greet_hours: Option<[u32; 2]>,
     /// 整个 MCP 服务列表，给了就整体替换
     pub mcp: Option<Vec<crate::mcp::Server>>,
     pub image_url: Option<String>,
@@ -348,7 +397,13 @@ pub struct Patch {
     pub agent_allowed_dirs: Option<Vec<String>>,
     pub agent_trusted_dirs: Option<Vec<String>>,
     pub agent_auto_approve: Option<Vec<String>>,
+    pub revoke_approval: Option<String>,
+    pub image_key_endpoint: Option<String>,
     pub agent_shell: Option<bool>,
+    pub agent_calendar: Option<bool>,
+    pub agent_search_url: Option<String>,
+    pub agent_search_key: Option<String>,
+    pub agent_feishu_cli: Option<String>,
 }
 
 fn check_models(models: &[Model]) -> Result<()> {
@@ -367,11 +422,140 @@ fn check_models(models: &[Model]) -> Result<()> {
     Ok(())
 }
 
-/// 只改 `patch` 里给出的键，文件里其余的键原样保留。
-// ponytail: 注释会丢；要保留就换 toml_edit
+// 用解析器定位注释，避免把密钥里的 # 或多行字符串误当作注释。
+fn preserve_comments(original: &str, generated: &str) -> Result<String> {
+    use granit_parser::{Event, Parser, Placement};
+    if !original.contains('#') {
+        return Ok(generated.into());
+    }
+    let mut lines: Vec<String> = generated.lines().map(String::from).collect();
+    let old: Vec<_> = original.lines().collect();
+    let mut above = vec![Vec::new(); lines.len() + 1];
+    let header = old.iter().take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#')).count();
+    let destinations = yaml_keys(generated);
+    let mut keys = vec![None; old.len()];
+    for (path, line) in yaml_keys(original) {
+        keys[line] = destinations.get(&path).copied();
+    }
+    for next in Parser::new_from_str(original) {
+        let (event, span) = next.map_err(yaml_error)?;
+        let Event::Comment(text, placement) = event else { continue };
+        let i = span.start.line() - 1;
+        let at = keys[i..].iter().flatten().next().copied().unwrap_or(lines.len());
+        if placement == Placement::Right && keys[i].is_some() {
+            lines[at].push_str(&format!(" #{text}"));
+        } else {
+            let indent = old[i].len() - old[i].trim_start().len();
+            let at = if i < header { 0 } else { at };
+            above[at].push(format!("{}#{text}", " ".repeat(indent)));
+        }
+    }
+    let mut out = String::new();
+    for (i, comments) in above.into_iter().enumerate() {
+        for line in comments.iter().chain(lines.get(i)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+// 同名字段按父级区分，列表项按名字关联，调整模型顺序后注释仍跟随原模型。
+fn yaml_keys(text: &str) -> std::collections::HashMap<Vec<String>, usize> {
+    let mut keys = std::collections::HashMap::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let item = trimmed.strip_prefix("- ");
+        let Some((key, value)) = item.unwrap_or(trimmed).split_once(':') else { continue };
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let level = indent + if item.is_some() { 2 } else { 0 };
+        while stack.last().is_some_and(|(n, _)| *n >= level) {
+            stack.pop();
+        }
+        if item.is_some() {
+            while stack.last().is_some_and(|(n, _)| *n > indent) {
+                stack.pop();
+            }
+            let name = value.split(" #").next().unwrap_or("").trim().trim_matches(['"', '\'']);
+            stack.push((indent + 1, format!("[{name}]")));
+        }
+        stack.push((level, key.to_owned()));
+        keys.insert(stack.iter().map(|(_, k)| k.clone()).collect(), i);
+    }
+    keys
+}
+
+fn same_endpoint(a: &str, b: &str) -> bool {
+    let parse = |s: &str| reqwest::Url::parse(s.trim().trim_end_matches('/')).ok();
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+pub fn check_key(cfg: &Config, url: &str, key: &str) -> Result<()> {
+    if !key.trim().is_empty()
+        && cfg.models.iter().any(|m| m.api_key.trim() == key.trim())
+        && !cfg.models.iter().any(|m| m.api_key.trim() == key.trim() && same_endpoint(url, &m.base_url))
+    {
+        return Err(Error::Msg("服务地址已变化，请清空旧密钥并为新服务填写密钥".into()));
+    }
+    Ok(())
+}
+
+pub fn approve_tool(dir: &Path, tool: &str) -> Result<()> {
+    let _guard = CONFIG_LOCK.lock().map_err(|_| Error::Msg("配置锁异常".into()))?;
+    let mut list = load_locked(dir)?.agent.auto_approve;
+    if !list.iter().any(|name| name == tool) {
+        list.push(tool.into());
+        save_locked(dir, &Patch { agent_auto_approve: Some(list), ..Default::default() })?;
+    }
+    Ok(())
+}
+
 pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
-    let current = load(dir)?; // 保证文件存在且当前内容合法
-    let mut t: toml::Table = serde_saphyr::from_str(&read(dir)?).map_err(yaml_error)?;
+    let _guard = CONFIG_LOCK.lock().map_err(|_| Error::Msg("配置锁异常".into()))?;
+    save_locked(dir, patch)
+}
+
+fn save_locked(dir: &Path, patch: &Patch) -> Result<Config> {
+    if let Some(url) = patch.agent_search_url.as_ref().filter(|s| !s.is_empty()) {
+        if !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.has_host()) {
+            return Err(Error::Msg("搜索地址须为 HTTP 或 HTTPS 网址".into()));
+        }
+    }
+    if patch.agent_feishu_cli.as_ref().is_some_and(|s| !s.is_empty() && !Path::new(s).is_absolute()) {
+        return Err(Error::Msg("请填写飞书 CLI 的绝对路径".into()));
+    }
+    let original = read(dir)?;
+    let current = serde_saphyr::from_str::<Config>(&original).map_err(yaml_error)?.normalize();
+    let image_changed = patch.image_api_url.as_ref().is_some_and(|url| !same_endpoint(url, &current.image.api_url));
+    let image_key = if image_changed { Some(String::new()) } else { patch.image_api_key.clone() };
+    if image_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+        && !patch.image_key_endpoint.as_deref().is_some_and(|url| same_endpoint(url, &current.image.api_url))
+    {
+        return Err(Error::Msg("生图地址已变化，请刷新设置后重新填写密钥".into()));
+    }
+    let approvals = patch
+        .revoke_approval
+        .as_ref()
+        .map(|name| current.agent.auto_approve.iter().filter(|v| *v != name).cloned().collect::<Vec<_>>())
+        .or_else(|| patch.agent_auto_approve.clone());
+    if patch.previous_models.as_ref().is_some_and(|previous| previous != &current.models) {
+        return Err(Error::Msg("模型列表已经变化，请重新打开设置后再编辑".into()));
+    }
+    if let Some(models) = &patch.models {
+        for m in models {
+            check_key(&current, &m.base_url, &m.api_key)?;
+        }
+    }
+    let changed_endpoint = patch.agent_search_url.as_ref().is_some_and(|url| url != &current.agent.search_url);
+    let search_key = patch.agent_search_key.clone().or_else(|| changed_endpoint.then(String::new));
+    let mut t: toml::Table = serde_saphyr::from_str(&original).map_err(yaml_error)?;
     // 文件统一写成新格式：模型都在 models 里，顶层不再留旧版的三项
     let models = patch.models.clone().unwrap_or(current.models);
     check_models(&models)?;
@@ -380,6 +564,9 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     }
     t.insert("models".into(), toml::Value::try_from(&models).map_err(|e| Error::Msg(e.to_string()))?);
     t.insert("default_model".into(), patch.default_model.clone().unwrap_or(current.default_model).into());
+    if let Some(name) = &patch.orchestrator_model {
+        t.insert("orchestrator_model".into(), name.clone().into());
+    }
     if let Some(name) = &patch.background_model {
         t.insert("background_model".into(), name.clone().into());
     }
@@ -394,6 +581,18 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     }
     if let Some(on) = patch.greet {
         t.insert("greet".into(), on.into());
+    }
+    if let Some(on) = patch.greet_image {
+        t.insert("greet_image".into(), on.into());
+    }
+    if let Some(muted) = &patch.greet_muted {
+        t.insert("greet_muted".into(), muted.clone().into());
+    }
+    if let Some([start, end]) = patch.greet_hours {
+        if start >= end || end > 24 {
+            return Err(Error::Msg("主动开口时段须在 0 至 24 点内，结束时间须晚于开始时间".into()));
+        }
+        t.insert("greet_hours".into(), vec![start as i64, end as i64].into());
     }
     if let Some(servers) = &patch.mcp {
         for (i, s) in servers.iter().enumerate() {
@@ -420,21 +619,25 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
     if patch.image_model.as_deref().is_some_and(|m| m != crate::image::LOCAL && !crate::image::is_api(m)) {
         return Err(Error::Msg("不是可选的生图模型".into()));
     }
-    let nested: [(&str, &str, Option<toml::Value>); 13] = [
+    let nested: [(&str, &str, Option<toml::Value>); 17] = [
         ("image", "url", patch.image_url.clone().map(Into::into)),
         // 这两项总按迁移后的值写回，免得文件里旧格式的 model 又把 local_model 盖掉
         ("image", "model", Some(patch.image_model.clone().unwrap_or(current.image.model.clone()).into())),
         ("image", "local_model", Some(patch.image_local_model.clone().unwrap_or(current.image.local_model.clone()).into())),
         ("image", "size", patch.image_size.clone().map(Into::into)),
         ("image", "resolution", patch.image_resolution.clone().map(Into::into)),
-        ("image", "api_key", patch.image_api_key.clone().map(|k| k.trim().to_string().into())),
+        ("image", "api_key", image_key.map(|k| k.trim().to_string().into())),
         ("image", "api_url", patch.image_api_url.clone().map(|u| u.trim().to_string().into())),
         ("image", "autostart", patch.image_autostart.map(Into::into)),
         ("agent", "model", patch.agent_model.clone().map(Into::into)),
         ("agent", "allowed_dirs", patch.agent_allowed_dirs.clone().map(Into::into)),
         ("agent", "trusted_dirs", patch.agent_trusted_dirs.clone().map(Into::into)),
-        ("agent", "auto_approve", patch.agent_auto_approve.clone().map(Into::into)),
+        ("agent", "auto_approve", approvals.map(Into::into)),
         ("agent", "shell", patch.agent_shell.map(Into::into)),
+        ("agent", "calendar", patch.agent_calendar.map(Into::into)),
+        ("agent", "search_url", patch.agent_search_url.clone().map(Into::into)),
+        ("agent", "search_key", search_key.map(Into::into)),
+        ("agent", "feishu_cli", patch.agent_feishu_cli.clone().map(Into::into)),
     ];
     for (section, k, v) in nested {
         let Some(v) = v else { continue };
@@ -444,8 +647,19 @@ pub fn save(dir: &Path, patch: &Patch) -> Result<Config> {
             .ok_or_else(|| Error::Msg(format!("{FILE} 里的 {section} 下面应该是一组键值")))?
             .insert(k.into(), v);
     }
-    write(dir, &format!("# Yorishiro 配置，由设置页写入。可以手改，但注释不会保留。\n{}", to_yaml(&t)?))?;
-    load(dir)
+    let body = to_yaml(&t)?;
+    let next: Config = serde_saphyr::from_str(&body).map_err(yaml_error)?;
+    next.orchestrator()?;
+    let body = preserve_comments(&original, &body)?;
+    let parsed: toml::Table = serde_saphyr::from_str(&body).map_err(yaml_error)?;
+    if parsed != t {
+        return Err(Error::Msg("配置回读不一致，原文件未改动".into()));
+    }
+    if read(dir)? != original {
+        return Err(Error::Msg("配置已被外部修改，请刷新后重试".into()));
+    }
+    write(dir, &body)?;
+    load_locked(dir)
 }
 
 #[cfg(test)]
@@ -463,6 +677,67 @@ mod tests {
     }
     fn model(name: &str, url: &str) -> Model {
         Model { name: name.into(), base_url: url.into(), model: format!("{name}-id"), ..Default::default() }
+    }
+
+    #[test]
+    fn endpoint_credentials_and_concurrent_writes() {
+        let d = dir("endpoint-guard", TEMPLATE);
+        let mut m = model("a", "http://127.0.0.1:10101/v1");
+        m.api_key = "fixture".into();
+        let old = load(&d).unwrap();
+        let c = save(
+            &d,
+            &Patch { models: Some(vec![m.clone()]), image_api_key: Some("old".into()), image_key_endpoint: Some(old.image.api_url), ..Default::default() },
+        )
+        .unwrap();
+        m.base_url = "http://127.0.0.1:10102/v1".into();
+        assert!(check_key(&c, &m.base_url, &m.api_key).is_err());
+        assert!(save(&d, &Patch { models: Some(vec![m.clone()]), ..Default::default() }).is_err());
+        std::thread::scope(|scope| {
+            scope.spawn(|| approve_tool(&d, "one").unwrap());
+            scope.spawn(|| approve_tool(&d, "two").unwrap());
+            scope.spawn(|| save(&d, &Patch { image_api_url: Some(m.base_url.clone()), ..Default::default() }).unwrap());
+        });
+        let next = load(&d).unwrap();
+        assert!(save(&d, &Patch { previous_models: Some(old.models), models: Some(next.models.clone()), ..Default::default() }).is_err());
+        assert!(next.image.api_key.is_empty());
+        assert_eq!(next.agent.auto_approve.len(), 2);
+        assert!(save(&d, &Patch { image_api_key: Some("old".into()), image_key_endpoint: Some(c.image.api_url), ..Default::default() }).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn changing_search_endpoint_drops_previous_credentials() {
+        let d = dir("search-key", TEMPLATE);
+        save(&d, &Patch { agent_search_key: Some("previous".into()), ..Default::default() }).unwrap();
+        let cfg = save(&d, &Patch { agent_search_url: Some("https://example.org/search".into()), ..Default::default() }).unwrap();
+        assert!(cfg.agent.search_key.is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn model_comments_follow_names_after_reordering() {
+        let raw = "models:\n  - name: a\n    api_key: 'x # private' # alpha\n  - name: b\n    api_key: y # beta\n";
+        let out = preserve_comments(raw, "models:\n  - name: b\n    api_key: z\n  - name: a\n    api_key: w\n").unwrap();
+        assert!(out.contains("api_key: w # alpha") && out.contains("api_key: z # beta") && !out.contains("private"), "{out}");
+    }
+
+    #[test]
+    fn nested_comments_remain_with_their_section() {
+        let raw = "agent:\n  model: a # worker\nimage:\n  model: local # picture\n";
+        let out = preserve_comments(raw, "image:\n  model: local\nagent:\n  model: b\n").unwrap();
+        assert!(out.contains("model: b # worker") && out.contains("model: local # picture"));
+    }
+
+    #[test]
+    fn annotated_yaml_survives_settings_changes() {
+        let raw = "# my comment\ngreet: true # default\nmodels:\n  - name: local\n    model: m\n    base_url: http://localhost/v1\n";
+        let d = dir("annotated", raw);
+        save(&d, &Patch { greet: Some(false), ..Default::default() }).unwrap();
+        let saved = read(&d).unwrap();
+        assert!(saved.starts_with("# my comment\n") && saved.contains("greet: false # default"), "{saved}");
+        assert!(!d.join("config.annotated.yaml").exists());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -511,6 +786,8 @@ mod tests {
         assert_eq!((c.default_model.as_str(), c.model.as_str()), ("qwen", "qwen"));
 
         assert!(c.judge && c.suggest, "没写就是开");
+        assert!(!c.greet_image);
+        assert_eq!(c.greet_hours, [9, 23]);
         let c = save(&d, &Patch { history_budget: Some(8000), image_autostart: Some(false), judge: Some(false), ..Default::default() }).unwrap();
         assert!(!c.judge);
         assert_eq!((c.history_budget, c.models.len(), c.api_key.as_str()), (8000, 1, "k"));
@@ -519,7 +796,10 @@ mod tests {
         let file = std::fs::read_to_string(d.join(FILE)).unwrap();
         // 顶层（没有缩进的行）不再有旧版的三项，模型都在 models 下面
         let top: Vec<&str> = file.lines().filter(|l| !l.starts_with([' ', '-', '#'])).collect();
-        assert!(file.contains("\nmodels:\n- name: qwen") && top.iter().all(|l| !l.starts_with("base_url") && !l.starts_with("api_key") && !l.starts_with("model:")), "{file}");
+        assert!(
+            file.contains("\nmodels:\n- name: qwen") && top.iter().all(|l| !l.starts_with("base_url") && !l.starts_with("api_key") && !l.starts_with("model:")),
+            "{file}"
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -538,7 +818,7 @@ mod tests {
         let file = std::fs::read_to_string(d.join(FILE)).unwrap();
         assert!(file.contains("default_model: qwen\nhistory_budget: 8000\n\nagent:\n  shell: true\n"), "{file}");
         assert!(file.contains("\nmodels:\n- name: qwen\n  base_url: http://a/v1\n  model: q\n"), "名字排到第一行，其余的先后不变：{file}");
-        assert!( file.contains("    chat_template_kwargs:\n      enable_thinking: false"), "{file}");
+        assert!(file.contains("    chat_template_kwargs:\n      enable_thinking: false"), "{file}");
         // 再读一次不再转；在设置里保存之后还是 YAML，没改的内容不动
         std::fs::write(d.join(LEGACY), "default_model = \"别的\"").unwrap();
         assert_eq!(load(&d).unwrap().default_model, "qwen", "已经有 YAML 了，旧文件不再管");
@@ -560,7 +840,9 @@ mod tests {
         assert_eq!(c.mcp, [exa.clone(), files]);
         assert_eq!(load(&d).unwrap().mcp.len(), 2, "写进文件、读得回来");
         assert!(save(&d, &Patch { mcp: Some(vec![exa.clone(), exa.clone()]), ..Default::default() }).unwrap_err().to_string().contains("都叫 exa"));
-        assert!(save(&d, &Patch { mcp: Some(vec![Server { name: "Bad".into(), url: "http://x".into(), ..Default::default() }]), ..Default::default() }).is_err());
+        assert!(
+            save(&d, &Patch { mcp: Some(vec![Server { name: "Bad".into(), url: "http://x".into(), ..Default::default() }]), ..Default::default() }).is_err()
+        );
         // 不带 mcp 的保存不动它；清空就把这一节去掉
         assert_eq!(save(&d, &Patch { judge: Some(false), ..Default::default() }).unwrap().mcp.len(), 2);
         assert!(save(&d, &Patch { mcp: Some(vec![]), ..Default::default() }).unwrap().mcp.is_empty());
@@ -581,6 +863,16 @@ mod tests {
     }
 
     #[test]
+    fn worker_and_background_do_not_select_each_other() {
+        let mut c = serde_saphyr::from_str::<Config>(TEMPLATE).unwrap().normalize();
+        c.models.push(model("second", &c.base_url));
+        c.agent.model = "second".into();
+        assert!(c.worker().is_some() && c.background().is_none());
+        c.background_model = std::mem::take(&mut c.agent.model);
+        assert!(c.worker().is_none() && c.background().is_some());
+    }
+
+    #[test]
     fn several_models_default_switch_and_worker() {
         let d = dir("multi", "");
         let models = vec![model("local", "http://localhost:11434/v1"), model("deepseek", "https://api.deepseek.com/v1")];
@@ -594,6 +886,10 @@ mod tests {
 
         // 办事模型：没配时没有；配成别的模型时有；和当前主模型是同一个时不算
         assert!(c.worker().is_none());
+        assert!(save(&d, &Patch { greet_hours: Some([23, 9]), ..Default::default() }).is_err());
+        let saved = save(&d, &Patch { greet_hours: Some([10, 18]), greet_image: Some(true), agent_calendar: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(saved.greet_hours, [10, 18]);
+        assert!(saved.greet_image && !saved.agent.calendar);
         let c = save(&d, &Patch { agent_model: Some("deepseek".into()), agent_allowed_dirs: Some(vec!["~/Documents".into()]), ..Default::default() }).unwrap();
         assert!(c.worker().is_none(), "主模型就是它，不必两次调用");
         assert_eq!(c.with_model(Some("local")).unwrap().worker().unwrap().model, "deepseek-id");

@@ -53,6 +53,8 @@ const ART_FILES = [
   ["refs/2.png", "画她时的参考图 2"],
   ["refs/3.png", "画她时的参考图 3"],
   ["refs/4.png", "画她时的参考图 4"],
+  ...Object.entries({ identity: "肖像", daily: "日常", classic: "经典", illustration: "插画", private: "私密（手选）" })
+    .flatMap(([group, title]) => (group === "private" ? [1, 2, 3, 4, 5, 6, 7, 8] : [1, 2, 3, 4]).map((n) => [`refs/${group}/${n}.png`, `${title} · 参考图 ${n}`] as const)),
 ] as const;
 
 export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, toast }: Props) {
@@ -66,15 +68,20 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   const [current, setCurrent] = useState("prompt.md");
   const [avatar, setAvatar] = useState<string>();
   const [newName, setNewName] = useState("");
+  const [restore, setRestore] = useState(false);
   const [newSlug, setNewSlug] = useState("");
   const [armed, arm] = useArmed();
   const fail = (e: unknown) => toast(String(e));
   /** 生成立绘：null 表示没在填提示词 */
+  const [useIdle, setUseIdle] = useState(false);
+  const canUseIdle = binaries.includes("sprites/idle.png");
   const [artPrompt, setArtPrompt] = useState<string | null>(null);
   const [drawing, setDrawing] = useState(false);
   const upload = useRef<HTMLInputElement>(null);
   /** 上传或生成的图存成哪一张 */
+  const [skinName, setSkinName] = useState("");
   const [artFile, setArtFile] = useState<string>(ART_FILES[0][0]);
+  const artTarget = skinName && artFile.startsWith("sprites/") ? artFile.replace("sprites/", "skins/" + skinName + "/") : artFile;
   const [saving, setSaving] = useState(false);
   const openSeq = useRef(0);
   const editingRef = useRef<Editing | null>(null);
@@ -91,10 +98,10 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   }
   async function draw(roleSlug: string) {
     if (!artPrompt?.trim() || drawing) return;
-    const targetFile = artFile;
+    const targetFile = artTarget;
     setDrawing(true);
     try {
-      const [image] = await api.generateImage(artPrompt, "1024x1024");
+      const [image] = await api.generateImage(artPrompt, "1024x1024", undefined, canUseIdle && useIdle ? roleSlug : undefined);
       if (!image?.b64) throw new Error("没有生成出图片");
       await saveAvatar(roleSlug, targetFile, Uint8Array.from(atob(image.b64), (c) => c.charCodeAt(0)));
       if (editingRef.current?.mode === "edit" && editingRef.current.slug === roleSlug) setArtPrompt(null);
@@ -138,6 +145,9 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
       setBinaries(paths.filter(isBinary));
       setCurrent("prompt.md" in loaded ? "prompt.md" : (paths[0] ?? "prompt.md"));
       setAvatar(avatarBytes ? URL.createObjectURL(new Blob([avatarBytes], { type: "image/png" })) : undefined);
+      setSkinName("");
+      setUseIdle(false);
+      setArtPrompt(null);
       setEditing({ mode: "edit", slug: roleSlug });
     } catch (e) {
       if (openSeq.current === seq) fail(e);
@@ -153,6 +163,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
     setAvatar(undefined);
     setNewName("");
     setNewSlug("");
+    setRestore(false);
     setEditing({ mode: "new" });
   }
 
@@ -162,7 +173,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
     try {
       if (editing.mode === "new") {
         if (!newName.trim() || !newSlug || slugBad) return toast("先填名字和目录名");
-        await api.createRole(newSlug, Object.entries(files));
+        await api.createRole(newSlug, Object.entries(files), restore);
         await reloadRoles();
         setSaved(files);
         setEditing({ mode: "edit", slug: newSlug });
@@ -192,7 +203,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
   }
 
   // ---- 文件下拉：从路径生成树，任意层子目录都行
-  const checks = useMemo(() => check(files), [files]);
+  const checks = useMemo(() => check(files, binaries), [files, binaries]);
   const paths = useMemo(() => [...Object.keys(files), ...binaries].sort(), [files, binaries]);
   const rows = useMemo<Row[]>(() => {
     const filled = (p: string) => isBinary(p) || !!files[p].trim();
@@ -358,7 +369,8 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
           <div className={slugBad ? "field bad" : "field"}>
             <label htmlFor="slug">目录名</label>
             <div className="in">
-              <input id="slug" value={newSlug} placeholder="rin" onChange={(e) => setNewSlug(e.target.value)} />
+              <input id="slug" value={newSlug} placeholder="rin" onChange={(e) => {setRestore(false); setNewSlug(e.target.value);}} />
+              <label><input type="checkbox" checked={restore} onChange={(e) => setRestore(e.target.checked)} /> 恢复同目录名角色的对话、记忆和定时任务</label>
             </div>
             <span className="err">只能用小写字母、数字和连字符</span>
           </div>
@@ -506,8 +518,14 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
           {editing.mode === "edit" && (
             <>
               <select className="re-art-file" aria-label="存成哪一张" value={artFile} onChange={(e) => setArtFile(e.target.value)}>
-                {ART_FILES.map(([file, label]) => <option key={file} value={file}>{label}</option>)}
+                {ART_FILES.map(([file, label]) => <option key={file} value={file}>{label}{binaries.includes(file) && file.startsWith("refs/") ? " ✓" : ""}</option>)}
               </select>
+              {artFile.startsWith("sprites/") && <div className="field">
+                <label htmlFor="skin-name">皮肤目录（留空为默认，新皮肤先存 idle.png）</label>
+                <input id="skin-name" list="skin-names" value={skinName} maxLength={64}
+                  onChange={(e) => { if (/^[a-zA-Z0-9_-]*$/.test(e.target.value)) setSkinName(e.target.value); }} />
+                <datalist id="skin-names">{[...new Set(binaries.filter((p) => p.startsWith("skins/")).map((p) => p.split("/")[1]))].map((id) => <option key={id} value={id} />)}</datalist>
+              </div>}
               <div className="re-art">
                 <button className="btn" onClick={() => upload.current?.click()}>上传</button>
                 <button className="btn ink" disabled={drawing} onClick={() => setArtPrompt(artPrompt === null ? "" : null)}>
@@ -523,12 +541,13 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
                     e.target.value = "";
                     if (!file) return;
                     if (file.size > MAX_IMAGE_BYTES) return toast("图片超过 10 MB");
-                    saveAvatar(editing.slug, artFile, new Uint8Array(await file.arrayBuffer())).catch(fail);
+                    saveAvatar(editing.slug, artTarget, new Uint8Array(await file.arrayBuffer())).catch(fail);
                   }}
                 />
               </div>
               {artPrompt !== null && (
                 <form className="field" onSubmit={(e) => { e.preventDefault(); draw(editing.slug); }}>
+                  {canUseIdle && <label><input type="checkbox" checked={useIdle} onChange={(e) => setUseIdle(e.target.checked)} /> 将 idle.png 发给当前生图服务作为参考图（可能为云端）</label>}
                   <textarea
                     autoFocus
                     rows={3}
@@ -543,6 +562,7 @@ export default function RoleEditor({ roles, slug, busy, onSwitch, reloadRoles, t
                       }
                     }}
                   />
+                  <button type="submit" className="btn" disabled={drawing || !artPrompt.trim()}>生成并保存</button>
                 </form>
               )}
             </>
